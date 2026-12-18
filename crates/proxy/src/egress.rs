@@ -1,0 +1,290 @@
+use crate::config::{match_rule, RuleAction, DEFAULT_CRED_TARGET};
+use crate::system_proxy::SystemProxySnapshot;
+use anyhow::{anyhow, Context, Result};
+use log::{info, warn};
+use pearl_core::cred::CredStore;
+use pearl_core::redact::redact_url_userinfo;
+use pearl_core::state::{NetworkState, NetworkStatus, StatusReason};
+use reqwest::{Client, Proxy, Response};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+/// Single egress controller: every outbound HTTP(S) request goes through `Egress::get`
+/// or `Egress::client_for(host)`; no other crate builds a bare reqwest client for traffic.
+#[derive(Clone)]
+pub struct Egress {
+    config: crate::config::ProxyConfig,
+    system: SystemProxySnapshot,
+    generation: u64,
+    direct: Client,
+    proxy: Option<Client>,
+}
+
+impl Egress {
+    pub fn build(
+        config: crate::config::ProxyConfig,
+        creds: &dyn CredStore,
+        system: SystemProxySnapshot,
+        generation: u64,
+    ) -> Result<Self> {
+        config.validate().map_err(|e| anyhow!(e.to_string()))?;
+        let timeout = Duration::from_millis(config.timeout_ms);
+        let direct = Client::builder()
+            .no_proxy()
+            .timeout(timeout)
+            .connect_timeout(timeout.min(Duration::from_secs(8)))
+            .build()
+            .context("build direct client")?;
+
+        let proxy_url: Option<String> = match config.mode {
+            crate::config::ProxyMode::Direct => None,
+            crate::config::ProxyMode::System => system
+                .proxy_for("music.youtube.com", true)
+                .map(|s| s.to_string()),
+            crate::config::ProxyMode::Manual => config.url.clone(),
+        };
+
+        let proxy = if let Some(raw_url) = proxy_url {
+            let safe_for_log = redact_url_userinfo(&raw_url);
+            let proxy = build_proxy(&raw_url, &config, creds)
+                .with_context(|| format!("build proxy client for {}", safe_for_log))?;
+            let builder = Client::builder()
+                .no_proxy()
+                .timeout(timeout)
+                .connect_timeout(timeout.min(Duration::from_secs(8)))
+                .proxy(proxy);
+            let client = builder.build().context("build proxy http client")?;
+            info!(
+                "egress built: generation={} mode={:?} proxy={}",
+                generation, config.mode, safe_for_log
+            );
+            Some(client)
+        } else {
+            info!(
+                "egress built: generation={} mode={:?} (direct)",
+                generation, config.mode
+            );
+            None
+        };
+
+        Ok(Self {
+            config,
+            system,
+            generation,
+            direct,
+            proxy,
+        })
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn config(&self) -> &crate::config::ProxyConfig {
+        &self.config
+    }
+
+    /// True when traffic for `host` should bypass the proxy (direct mode, direct rule,
+    /// or system NO_PROXY). Default for manual mode is proxy.
+    pub fn host_is_direct(&self, host: &str) -> bool {
+        match self.config.mode {
+            crate::config::ProxyMode::Direct => true,
+            crate::config::ProxyMode::System => self.system.proxy_for(host, true).is_none(),
+            crate::config::ProxyMode::Manual => {
+                matches!(
+                    match_rule(host, &self.config.rules),
+                    Some(RuleAction::Direct)
+                )
+            }
+        }
+    }
+
+    /// Only entry point for choosing a transport client for a host.
+    pub fn client_for(&self, host: &str) -> &Client {
+        if self.host_is_direct(host) || self.proxy.is_none() {
+            &self.direct
+        } else {
+            self.proxy.as_ref().unwrap_or(&self.direct)
+        }
+    }
+
+    /// Single outbound request entry point. Applies host rules; retries direct only when
+    /// `allow_direct_fallback` is explicitly enabled (default false: never silent direct).
+    pub async fn get(&self, url: &str) -> Result<Response> {
+        let parsed = url::Url::parse(url)
+            .with_context(|| format!("invalid url {}", redact_url_userinfo(url)))?;
+        let host = parsed.host_str().unwrap_or("").to_string();
+        let is_direct = self.host_is_direct(&host) || self.proxy.is_none();
+        let client = if is_direct {
+            &self.direct
+        } else {
+            self.proxy.as_ref().unwrap()
+        };
+        let resp = client.get(parsed.clone()).send().await;
+        match resp {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                if !is_direct && self.config.allow_direct_fallback {
+                    warn!(
+                        "proxy request failed for {} ({}); allow_direct_fallback=true, retrying direct",
+                        host,
+                        redact_url_userinfo(&format!("{}", e))
+                    );
+                    self.direct.get(parsed).send().await.map_err(Into::into)
+                } else {
+                    Err(anyhow!("egress request failed for {host}: {e}"))
+                }
+            }
+        }
+    }
+}
+
+fn build_proxy(
+    raw_url: &str,
+    config: &crate::config::ProxyConfig,
+    creds: &dyn CredStore,
+) -> Result<Proxy> {
+    let mut parsed = url::Url::parse(raw_url).map_err(|_| anyhow!("invalid proxy url"))?;
+    let mut user = parsed.username().to_string();
+    let mut pass = parsed.password().map(|s| s.to_string()).unwrap_or_default();
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+
+    // Credentials referenced by config.auth live only in CredStore.
+    if let Some(auth) = &config.auth {
+        if auth.kind == "credstore" {
+            let target = if auth.target.is_empty() {
+                DEFAULT_CRED_TARGET
+            } else {
+                &auth.target
+            };
+            if let Some(secret) = creds.get(target)? {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&secret) {
+                    if let Some(u) = v.get("username").and_then(|x| x.as_str()) {
+                        user = u.to_string();
+                    }
+                    if let Some(p) = v.get("password").and_then(|x| x.as_str()) {
+                        pass = p.to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    let base = parsed.to_string();
+    let mut proxy = Proxy::all(&base).map_err(|e| {
+        anyhow!(
+            "proxy url rejected: {}",
+            redact_url_userinfo(&e.to_string())
+        )
+    })?;
+    if !user.is_empty() || !pass.is_empty() {
+        proxy = proxy.basic_auth(&user, &pass);
+    }
+    Ok(proxy)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExitIpOutcome {
+    pub ip: String,
+    pub changed: bool,
+    pub cache_generation: u64,
+}
+
+/// Owns the current `Egress`, applies hot switches and tracks egress-IP consistency.
+pub struct EgressManager {
+    inner: RwLock<Arc<Egress>>,
+    generation: AtomicU64,
+    cache_generation: AtomicU64,
+    last_exit_ip: Mutex<Option<String>>,
+    state: Mutex<NetworkState>,
+    system: SystemProxySnapshot,
+}
+
+impl EgressManager {
+    pub fn new(initial: Egress, system: SystemProxySnapshot) -> Self {
+        let gen = initial.generation();
+        Self {
+            inner: RwLock::new(Arc::new(initial)),
+            generation: AtomicU64::new(gen),
+            cache_generation: AtomicU64::new(0),
+            last_exit_ip: Mutex::new(None),
+            state: Mutex::new(NetworkState::default()),
+            system,
+        }
+    }
+
+    /// Build the new Egress first, then swap atomically. Returns the new generation.
+    pub fn apply(&self, config: crate::config::ProxyConfig, creds: &dyn CredStore) -> Result<u64> {
+        let next_gen = self.generation.load(Ordering::SeqCst) + 1;
+        let egress = Egress::build(config, creds, self.system.clone(), next_gen)?;
+        *self.inner.write().unwrap() = Arc::new(egress);
+        self.generation.store(next_gen, Ordering::SeqCst);
+        // Resolution cache is invalidated implicitly by the new egress generation.
+        self.cache_generation.fetch_add(1, Ordering::SeqCst);
+        self.set_state(NetworkState::probing());
+        info!("egress hot-switched generation={next_gen}");
+        Ok(next_gen)
+    }
+
+    pub fn snapshot(&self) -> Arc<Egress> {
+        self.inner.read().unwrap().clone()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    pub fn cache_generation(&self) -> u64 {
+        self.cache_generation.load(Ordering::SeqCst)
+    }
+
+    pub fn state(&self) -> NetworkState {
+        self.state.lock().unwrap().clone()
+    }
+
+    pub fn set_state(&self, s: NetworkState) {
+        *self.state.lock().unwrap() = s;
+    }
+
+    /// Probe the configured egress-IP URL through the current Egress. When the IP changes,
+    /// bump the cache generation and set status Probing (P3 uses this to clear stream caches).
+    pub async fn check_exit_ip(&self, ip_url: &str) -> Result<ExitIpOutcome> {
+        let egress = self.snapshot();
+        let resp = egress.get(ip_url).await?;
+        let text = resp.text().await.unwrap_or_default();
+        let ip = text.trim().lines().next().unwrap_or("").trim().to_string();
+        if ip.is_empty() {
+            return Err(anyhow!("exit ip probe returned empty body"));
+        }
+        let mut last = self.last_exit_ip.lock().unwrap();
+        let changed = match last.as_deref() {
+            Some(prev) => prev != ip,
+            None => false,
+        };
+        *last = Some(ip.clone());
+        drop(last);
+        if changed {
+            let cg = self.cache_generation.fetch_add(1, Ordering::SeqCst) + 1;
+            *self.state.lock().unwrap() = NetworkState {
+                status: NetworkStatus::Probing,
+                reason: StatusReason::EgressChanged,
+                egress_ip: Some(ip.clone()),
+            };
+            Ok(ExitIpOutcome {
+                ip,
+                changed: true,
+                cache_generation: cg,
+            })
+        } else {
+            let mut st = self.state.lock().unwrap();
+            st.egress_ip = Some(ip.clone());
+            Ok(ExitIpOutcome {
+                ip,
+                changed: false,
+                cache_generation: self.cache_generation(),
+            })
+        }
+    }
+}

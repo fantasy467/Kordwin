@@ -1,0 +1,10 @@
+//! Pearl UI kit: design tokens (graphite glass palette), zh-CN i18n table,
+//! CJK font loader and small reusable widgets.
+
+pub mod fonts;
+pub mod i18n;
+pub mod tokens;
+pub mod widgets;
+
+pub use i18n::{status_label, status_tip, t, Key};
+pub use tokens::{apply_style, Tokens};

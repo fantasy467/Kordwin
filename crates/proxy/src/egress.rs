@@ -1,4 +1,5 @@
 use crate::config::{match_rule, RuleAction, DEFAULT_CRED_TARGET};
+use crate::relay::{Relay, UpstreamProxy};
 use crate::system_proxy::SystemProxySnapshot;
 use anyhow::{anyhow, Context, Result};
 use log::{info, warn};
@@ -6,6 +7,7 @@ use pearl_core::cred::CredStore;
 use pearl_core::redact::redact_url_userinfo;
 use pearl_core::state::{NetworkState, NetworkStatus, StatusReason};
 use reqwest::{Client, Proxy, Response};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -98,6 +100,11 @@ impl Egress {
                 )
             }
         }
+    }
+
+    /// True when traffic for `host` will actually traverse the configured proxy.
+    pub fn uses_proxy(&self, host: &str) -> bool {
+        !self.host_is_direct(host) && self.proxy.is_some()
     }
 
     /// Only entry point for choosing a transport client for a host.
@@ -200,6 +207,7 @@ pub struct EgressManager {
     last_exit_ip: Mutex<Option<String>>,
     state: Mutex<NetworkState>,
     system: SystemProxySnapshot,
+    relay: Mutex<Option<Relay>>,
 }
 
 impl EgressManager {
@@ -212,15 +220,35 @@ impl EgressManager {
             last_exit_ip: Mutex::new(None),
             state: Mutex::new(NetworkState::default()),
             system,
+            relay: Mutex::new(None),
         }
     }
 
     /// Build the new Egress first, then swap atomically. Returns the new generation.
     pub fn apply(&self, config: crate::config::ProxyConfig, creds: &dyn CredStore) -> Result<u64> {
         let next_gen = self.generation.load(Ordering::SeqCst) + 1;
-        let egress = Egress::build(config, creds, self.system.clone(), next_gen)?;
+        let egress = Egress::build(config.clone(), creds, self.system.clone(), next_gen)?;
+        // Start the new loopback relay (if a proxy is configured) BEFORE swapping so a
+        // failed bind leaves the previous state intact.
+        let new_relay = match UpstreamProxy::resolve(&config, creds, &self.system)? {
+            Some(up) => match tokio::runtime::Handle::try_current() {
+                Ok(handle) => {
+                    let relay = Relay::start(up, &handle)?;
+                    info!("relay listening on {}", relay.local_addr());
+                    Some(relay)
+                }
+                Err(_) => {
+                    warn!("no tokio runtime context; relay not started for this apply");
+                    None
+                }
+            },
+            None => None,
+        };
         *self.inner.write().unwrap() = Arc::new(egress);
         self.generation.store(next_gen, Ordering::SeqCst);
+        // Swap relay: dropping the old Relay closes its listener; in-flight connections
+        // are owned by their own tasks and finish independently.
+        *self.relay.lock().unwrap() = new_relay;
         // Resolution cache is invalidated implicitly by the new egress generation.
         self.cache_generation.fetch_add(1, Ordering::SeqCst);
         self.set_state(NetworkState::probing());
@@ -246,6 +274,31 @@ impl EgressManager {
 
     pub fn set_state(&self, s: NetworkState) {
         *self.state.lock().unwrap() = s;
+    }
+
+    /// Loopback SOCKS5 relay address for the current egress, when one is running.
+    pub fn relay_addr(&self) -> Option<SocketAddr> {
+        self.relay.lock().unwrap().as_ref().map(|r| r.local_addr())
+    }
+
+    /// Run the P1-F diagnostic probes on a background-safe async path, transitioning
+    /// Local / Probing / Online / Degraded around the run.
+    pub async fn run_diagnostics_with(
+        &self,
+        targets: &[crate::diagnose::ProbeTarget],
+        timeout_ms: u64,
+    ) -> crate::diagnose::DiagnosisReport {
+        self.set_state(NetworkState::probing());
+        let egress = self.snapshot();
+        let report = crate::diagnose::diagnose(&egress, timeout_ms, targets).await;
+        let prev_ip = self.state().egress_ip;
+        self.set_state(report.to_network_state(prev_ip));
+        report
+    }
+
+    pub async fn run_diagnostics(&self, timeout_ms: u64) -> crate::diagnose::DiagnosisReport {
+        self.run_diagnostics_with(&crate::diagnose::default_probe_targets(), timeout_ms)
+            .await
     }
 
     /// Probe the configured egress-IP URL through the current Egress. When the IP changes,

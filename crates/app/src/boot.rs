@@ -1,11 +1,12 @@
 use pearl_proxy::ProxyConfigDoc;
 use pearl_store::Store;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 pub const PROXY_CONFIG_KEY: &str = "proxy.config";
+pub const WELCOME_DONE_KEY: &str = "welcome.done";
 
-#[allow(dead_code)] // fields are consumed by the Round 2 settings page (P1-G) and tests
 pub struct Boot {
     pub data_dir: PathBuf,
     pub log_path: Option<PathBuf>,
@@ -15,11 +16,12 @@ pub struct Boot {
     pub store_error: Option<String>,
     pub proxy_doc: ProxyConfigDoc,
     pub proxy_config_error: Option<String>,
+    pub welcome_done: bool,
+    pub t_db_open_ms: f64,
 }
 
 /// One-time startup work (before any UI frame): dirs, logging, single-instance lock,
-/// SQLite open, stored proxy config load. Failures are captured as user-visible
-/// error strings instead of panicking.
+/// SQLite open, stored config load. Failures are captured as user-visible error strings.
 pub fn boot(data_dir: PathBuf) -> Boot {
     let _ = std::fs::create_dir_all(&data_dir);
     let log_path = pearl_core::logging::init_global(&data_dir).ok();
@@ -42,11 +44,16 @@ pub fn boot(data_dir: PathBuf) -> Boot {
             store_error: None,
             proxy_doc: ProxyConfigDoc::new(Default::default()),
             proxy_config_error: None,
+            welcome_done: true,
+            t_db_open_ms: 0.0,
         };
     }
 
     let db_path = data_dir.join("pearl.db");
-    let (store, store_error) = match Store::open(&db_path) {
+    let t_db = Instant::now();
+    let open_res = Store::open(&db_path);
+    let t_db_open_ms = t_db.elapsed().as_secs_f64() * 1000.0;
+    let (store, store_error) = match open_res {
         Ok(s) => (Some(Arc::new(s)), None),
         Err(e) => {
             log::error!("store open failed: {e:#}");
@@ -56,6 +63,7 @@ pub fn boot(data_dir: PathBuf) -> Boot {
 
     let mut proxy_doc = ProxyConfigDoc::new(Default::default());
     let mut proxy_config_error = None;
+    let mut welcome_done = false;
     if let Some(s) = &store {
         match s.get(PROXY_CONFIG_KEY) {
             Ok(Some(raw)) => match serde_json::from_str::<ProxyConfigDoc>(&raw) {
@@ -71,6 +79,12 @@ pub fn boot(data_dir: PathBuf) -> Boot {
                 log::error!("proxy config read failed: {e}");
             }
         }
+        welcome_done = s
+            .get(WELCOME_DONE_KEY)
+            .ok()
+            .flatten()
+            .map(|v| v == "1")
+            .unwrap_or(false);
     }
 
     Boot {
@@ -81,24 +95,15 @@ pub fn boot(data_dir: PathBuf) -> Boot {
         store_error,
         proxy_doc,
         proxy_config_error,
+        welcome_done,
+        t_db_open_ms,
     }
 }
 
-#[allow(dead_code)]
-/// Persist a proxy config document; returns Err when store is unavailable/unwritable.
+/// Persist a proxy config document.
 pub fn save_proxy_doc(store: &Store, doc: &ProxyConfigDoc) -> anyhow::Result<()> {
     let json = serde_json::to_string(doc)?;
     store.set(PROXY_CONFIG_KEY, &json)?;
     log::info!("proxy config saved: {}", doc.proxy.redacted_summary());
     Ok(())
-}
-
-#[allow(dead_code)]
-/// Load a proxy config document from a database path (used by tests/tools).
-pub fn load_proxy_doc(path: &Path) -> anyhow::Result<ProxyConfigDoc> {
-    let store = Store::open(path)?;
-    match store.get(PROXY_CONFIG_KEY)? {
-        Some(raw) => Ok(serde_json::from_str(&raw)?),
-        None => Ok(ProxyConfigDoc::new(Default::default())),
-    }
 }

@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "pearl_app"
+path = "src/lib.rs"
+
 [[bin]]
 name = "pearl"
 path = "src/main.rs"
@@ -15,8 +19,13 @@ egui.workspace = true
 image.workspace = true
 log.workspace = true
 serde_json.workspace = true
+url.workspace = true
+tokio.workspace = true
 pearl-core = { path = "../core" }
 pearl-ui-kit = { path = "../ui-kit" }
 pearl-store = { path = "../store" }
 pearl-proxy = { path = "../proxy" }
 pearl-platform-win = { path = "../platform-win" }
+
+[dev-dependencies]
+egui_kittest = "0.31"

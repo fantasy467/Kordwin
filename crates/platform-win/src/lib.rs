@@ -11,3 +11,10 @@ pub mod cred;
 pub fn default_cred_store(data_dir: &Path) -> Box<dyn CredStore> {
     cred::default_cred_store(data_dir)
 }
+
+pub mod system_proxy;
+
+/// Snapshot of the OS system proxy (Windows registry + PAC; env on dev hosts).
+pub fn system_proxy_snapshot() -> pearl_proxy::SystemProxySnapshot {
+    system_proxy::platform_snapshot()
+}

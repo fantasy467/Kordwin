@@ -226,6 +226,54 @@ pub fn manual_config_from_url(raw_url: &str, creds: &dyn CredStore) -> Result<Pr
     Ok(cfg)
 }
 
+/// Build a manual-mode config from discrete form fields, storing credentials in CredStore.
+/// `username = None` means no authentication.
+pub fn manual_config_from_parts(
+    scheme: &str,
+    host: &str,
+    port: u16,
+    username: Option<&str>,
+    password: Option<&str>,
+    creds: &dyn CredStore,
+) -> Result<ProxyConfig> {
+    let scheme = scheme.trim().to_ascii_lowercase();
+    if !SUPPORTED_SCHEMES.contains(&scheme.as_str()) {
+        return Err(anyhow!("不支持的代理协议: {scheme}"));
+    }
+    let host = host.trim();
+    if host.is_empty() {
+        return Err(anyhow!("代理地址不能为空"));
+    }
+    if port == 0 {
+        return Err(anyhow!("端口必须在 1..=65535 之间"));
+    }
+    let parsed = url::Url::parse(&format!("{scheme}://{host}:{port}"))
+        .map_err(|_| anyhow!("代理地址格式无效"))?;
+    let mut auth = None;
+    if let Some(u) = username.filter(|u| !u.is_empty()) {
+        let secret = serde_json::json!({
+            "username": u,
+            "password": password.unwrap_or(""),
+        })
+        .to_string();
+        creds.set(DEFAULT_CRED_TARGET, &secret)?;
+        auth = Some(AuthRef {
+            kind: "credstore".to_string(),
+            target: DEFAULT_CRED_TARGET.to_string(),
+        });
+    }
+    let cfg = ProxyConfig {
+        mode: ProxyMode::Manual,
+        url: Some(parsed.to_string()),
+        auth,
+        rules: Vec::new(),
+        timeout_ms: DEFAULT_TIMEOUT_MS,
+        allow_direct_fallback: false,
+    };
+    cfg.validate().map_err(|e| anyhow!(e.to_string()))?;
+    Ok(cfg)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

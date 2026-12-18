@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 anyhow.workspace = true
 pearl-core = { path = "../core" }
+pearl-proxy = { path = "../proxy" }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_Networking_WinHttp", "Win32_System_Registry", "Win32_System_Memory"] }

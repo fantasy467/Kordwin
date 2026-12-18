@@ -1,0 +1,12 @@
+[package]
+name = "pearl-platform-win"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+pearl-core = { path = "../core" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

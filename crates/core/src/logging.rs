@@ -1,0 +1,271 @@
+use log::{Level, LevelFilter, Log, Metadata, Record};
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+const DEFAULT_MAX_BYTES: u64 = 1_000_000;
+const DEFAULT_KEEP: usize = 3;
+
+/// Small rolling file logger: `<log_dir>/pearl.log`, rotated by size, keep N backups.
+pub struct RollingLogger {
+    log_dir: PathBuf,
+    file_name: String,
+    max_bytes: u64,
+    keep: usize,
+    filter: LevelFilter,
+    quiet_third_party: bool,
+    state: Mutex<FileState>,
+}
+
+struct FileState {
+    file: File,
+    size: u64,
+}
+
+impl RollingLogger {
+    pub fn new(
+        log_dir: &Path,
+        file_name: &str,
+        max_bytes: u64,
+        keep: usize,
+        filter: LevelFilter,
+    ) -> std::io::Result<Self> {
+        std::fs::create_dir_all(log_dir)?;
+        let path = log_dir.join(file_name);
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok(Self {
+            log_dir: log_dir.to_path_buf(),
+            file_name: file_name.to_string(),
+            max_bytes: max_bytes.max(64),
+            keep: keep.max(1),
+            filter,
+            quiet_third_party: false,
+            state: Mutex::new(FileState { file, size }),
+        })
+    }
+
+    pub fn default_in(log_dir: &Path, filter: LevelFilter) -> std::io::Result<Self> {
+        Self::new(
+            log_dir,
+            "pearl.log",
+            DEFAULT_MAX_BYTES,
+            DEFAULT_KEEP,
+            filter,
+        )
+    }
+
+    pub fn log_path(&self) -> PathBuf {
+        self.log_dir.join(&self.file_name)
+    }
+
+    fn rotate_locked(&self, st: &mut FileState) {
+        // pearl.log -> .1 -> .2 ... keep N backups
+        let base = self.log_dir.join(&self.file_name);
+        let backup = |i: usize| self.log_dir.join(format!("{}.{}", self.file_name, i));
+        let _ = std::fs::remove_file(backup(self.keep));
+        for i in (1..self.keep).rev() {
+            let _ = std::fs::rename(backup(i), backup(i + 1));
+        }
+        let _ = std::fs::rename(&base, backup(1));
+        if let Ok(f) = OpenOptions::new().create(true).append(true).open(&base) {
+            st.file = f;
+            st.size = 0;
+        }
+    }
+
+    pub fn write_line(&self, level: Level, target: &str, msg: &str) {
+        if !self.target_enabled(level, target) {
+            return;
+        }
+        let line = format!(
+            "{} {:<5} {:<28} {}\n",
+            utc_timestamp_now(),
+            level.as_str(),
+            target,
+            msg
+        );
+        let mut st = match self.state.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let bytes = line.as_bytes();
+        if st.size + bytes.len() as u64 > self.max_bytes {
+            self.rotate_locked(&mut st);
+        }
+        if st.file.write_all(bytes).is_ok() {
+            let _ = st.file.flush();
+            st.size += bytes.len() as u64;
+        }
+    }
+}
+
+impl RollingLogger {
+    /// When `RUST_LOG` is not set, keep our own crates at Info but only show Error
+    /// for third-party crates so startup logs stay readable.
+    pub fn quiet_third_party(mut self, quiet: bool) -> Self {
+        self.quiet_third_party = quiet;
+        self
+    }
+
+    fn target_enabled(&self, level: Level, target: &str) -> bool {
+        if self.quiet_third_party && !target.starts_with("pearl") {
+            level <= Level::Error
+        } else {
+            level <= self.filter
+        }
+    }
+}
+
+impl Log for RollingLogger {
+    fn enabled(&self, metadata: &Metadata) -> bool {
+        self.target_enabled(metadata.level(), metadata.target())
+    }
+
+    fn log(&self, record: &Record) {
+        if self.enabled(record.metadata()) {
+            self.write_line(record.level(), record.target(), &record.args().to_string());
+        }
+    }
+
+    fn flush(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            let _ = st.file.flush();
+        }
+    }
+}
+
+/// Parse a simple RUST_LOG-ish spec (`info`, `debug`, `pearl_proxy=debug`, default `info`).
+pub fn parse_level_filter(spec: Option<&str>) -> LevelFilter {
+    let Some(spec) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return LevelFilter::Info;
+    };
+    // No per-module filtering yet: pick the most verbose recognized directive.
+    let mut best: Option<LevelFilter> = None;
+    for part in spec.split(',') {
+        let token = part
+            .rsplit('=')
+            .next()
+            .unwrap_or(part)
+            .trim()
+            .to_ascii_lowercase();
+        let level = match token.as_str() {
+            "off" => LevelFilter::Off,
+            "error" => LevelFilter::Error,
+            "warn" => LevelFilter::Warn,
+            "info" => LevelFilter::Info,
+            "debug" => LevelFilter::Debug,
+            "trace" => LevelFilter::Trace,
+            _ => continue,
+        };
+        best = Some(match best {
+            Some(b) => b.max(level),
+            None => level,
+        });
+    }
+    best.unwrap_or(LevelFilter::Info)
+}
+
+/// Initialize the global logger once (idempotent; second call is a no-op).
+pub fn init_global(data_dir: &Path) -> std::io::Result<PathBuf> {
+    let log_dir = data_dir.join("logs");
+    let spec = std::env::var("RUST_LOG").ok();
+    let filter = parse_level_filter(spec.as_deref());
+    let logger = RollingLogger::default_in(&log_dir, filter)?.quiet_third_party(spec.is_none());
+    let path = logger.log_path();
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        if log::set_boxed_logger(Box::new(logger)).is_ok() {
+            log::set_max_level(filter);
+        }
+    });
+    Ok(path)
+}
+
+fn utc_timestamp_now() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format_utc(secs)
+}
+
+/// Format unix seconds as `YYYY-MM-DDTHH:MM:SSZ` (UTC, no external dependency).
+pub fn format_utc(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let rem = unix_secs % 86_400;
+    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if mo <= 2 { y + 1 } else { y };
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "pearl-log-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn writes_and_rotates_keeping_three() {
+        let dir = temp_dir("rot");
+        let logger = RollingLogger::new(&dir, "pearl.log", 200, 3, LevelFilter::Trace).unwrap();
+        for i in 0..60 {
+            logger.write_line(
+                Level::Info,
+                "pearl_test",
+                &format!("line-{i:03} padding-padding-padding"),
+            );
+        }
+        assert!(dir.join("pearl.log").exists());
+        assert!(dir.join("pearl.log.1").exists());
+        assert!(dir.join("pearl.log.2").exists());
+        assert!(dir.join("pearl.log.3").exists());
+        assert!(!dir.join("pearl.log.4").exists());
+        let current = std::fs::read_to_string(dir.join("pearl.log")).unwrap();
+        assert!(current.len() <= 200 + 80);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filter_parsing_handles_directives() {
+        assert_eq!(parse_level_filter(None), LevelFilter::Info);
+        assert_eq!(parse_level_filter(Some("debug")), LevelFilter::Debug);
+        assert_eq!(
+            parse_level_filter(Some("pearl_proxy=warn")),
+            LevelFilter::Warn
+        );
+        assert_eq!(
+            parse_level_filter(Some("pearl_proxy=trace,info")),
+            LevelFilter::Trace
+        );
+        assert_eq!(parse_level_filter(Some("off")), LevelFilter::Off);
+    }
+
+    #[test]
+    fn timestamp_is_iso_like() {
+        assert_eq!(format_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_utc(1_797_625_500), "2026-12-18T20:25:00Z");
+    }
+}

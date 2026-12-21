@@ -67,7 +67,13 @@ pub fn apply_style(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
+pub use crate::i18n::{lang, set_lang, t_lang, Lang};
+pub use crate::motion::{
+    anim_progress, decay, ease_out, fade_alpha, DUR_BAR_MS, DUR_DRAWER_MS, DUR_OVERLAY_MS,
+    DUR_PAGE_MS, DUR_TOAST_MS,
+};
 pub use crate::theme::{
-    contrast_pairs, contrast_ratio, detect_system_reduced_motion, palette, palette_ctx,
-    resolve_glass, set_theme, FlatReason, GlassMode, GlassParams, Palette, ThemeId, ThemeState,
+    contrast_pairs, contrast_ratio, detect_system_reduced_motion, glass_composite_contrast,
+    glass_worst_case_contrasts, palette, palette_ctx, resolve_glass, set_theme, ContrastPair,
+    FlatReason, GlassMode, GlassParams, Palette, ThemeId, ThemeState,
 };

@@ -35,6 +35,8 @@ struct Args {
     demo: Option<String>,
     /// Open the shortcut help overlay on launch (screenshot).
     open_help: bool,
+    /// P4-C: UI language override for screenshots/smoke (`zh` / `en`; not persisted).
+    lang: Option<String>,
 }
 
 fn parse_args() -> Args {
@@ -59,6 +61,7 @@ fn parse_args() -> Args {
             "--glass" => args.glass = it.next(),
             "--demo" => args.demo = it.next(),
             "--open-help" => args.open_help = true,
+            "--lang" => args.lang = it.next(),
             _ => {}
         }
     }
@@ -118,6 +121,13 @@ impl ShellApp {
             glass_rt.adapter_desc
         );
         ui.glass = Some(glass_rt);
+        if let Some(l) = args
+            .lang
+            .as_deref()
+            .and_then(pearl_ui_kit::tokens::Lang::parse)
+        {
+            pearl_ui_kit::tokens::set_lang(l);
+        }
         if let Some(demo) = args.demo.as_deref() {
             ui.seed_demo(demo);
         }
@@ -375,6 +385,7 @@ fn main() -> anyhow::Result<()> {
         glass: args.glass.clone(),
         demo: args.demo.clone(),
         open_help: args.open_help,
+        lang: args.lang.clone(),
     };
     let res = eframe::run_native(
         t(Key::AppTitle),

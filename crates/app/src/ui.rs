@@ -16,9 +16,11 @@ use pearl_proxy::{
 use pearl_store::Store;
 use pearl_ui_kit::i18n::{state_tip, status_label, t, Key};
 use pearl_ui_kit::tokens::{
-    palette, palette_ctx, resolve_glass, FlatReason, GlassMode, ThemeId, ThemeState, Tokens,
+    decay, fade_alpha, lang, palette, palette_ctx, resolve_glass, set_lang, ContrastPair,
+    FlatReason, GlassMode, Lang, ThemeId, ThemeState, Tokens, DUR_BAR_MS, DUR_DRAWER_MS,
+    DUR_OVERLAY_MS, DUR_PAGE_MS, DUR_TOAST_MS,
 };
-use pearl_ui_kit::widgets::{status_capsule, surface_frame};
+use pearl_ui_kit::widgets::{loading_block, status_capsule, surface_frame, StateBlock, Tone};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -202,6 +204,66 @@ pub struct PearlUi {
     // ---------------- P4-B: keyboard & overlays ----------------
     /// Shortcut help overlay (`?` or top-bar "?" button).
     pub help_open: bool,
+    // ---------------- P4-C: motion (single 0..1 progress × motion_scale) ----------------
+    /// Timestamp of the last route change (page fade-in progress).
+    /// Egui clock (seconds) of the current frame; drives all time-based motion.
+    pub frame_now: f64,
+    /// Egui clock (seconds) of the last route change (page fade-in progress).
+    pub route_anim_at: Option<f64>,
+    /// Queue drawer open progress 0..1 (animated; snaps when ReducedMotion).
+    pub queue_t: f32,
+    last_frame_at: f64,
+    /// Egui clock (seconds) of the last playback-state change (bar flash decay).
+    pub bar_state_at: Option<f64>,
+    last_bar_state: QueueState,
+    /// Egui clock (seconds) when a toast/status line appeared (fade-in alpha).
+    pub status_anim_at: Option<f64>,
+    /// Egui clock (seconds) when the shortcut help overlay opened.
+    pub help_anim_at: Option<f64>,
+}
+
+/// Retry target for unified error state blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetryAction {
+    Explore,
+    Search,
+    Detail,
+    Library,
+}
+
+/// Fill `{}` placeholders in a localized template left-to-right.
+fn fmt_n(template: &str, args: &[&str]) -> String {
+    let mut out = template.to_string();
+    for a in args {
+        out = out.replacen("{}", a, 1);
+    }
+    out
+}
+
+/// Localized diagnostic cause text by failure kind (mirrors proxy zh text).
+fn diag_reason_text(failure: Option<pearl_proxy::FailureKind>) -> String {
+    use pearl_proxy::FailureKind as F;
+    match failure {
+        None => t(Key::DiagReasonOk).to_string(),
+        Some(F::Timeout) => t(Key::DiagReasonTimeout).to_string(),
+        Some(F::AuthFailed) => t(Key::DiagReasonAuthFailed).to_string(),
+        Some(F::TlsError) => t(Key::DiagReasonTls).to_string(),
+        Some(F::HttpRejected) => t(Key::DiagReasonHttpRejected).to_string(),
+        Some(F::DnsError) => t(Key::DiagReasonDns).to_string(),
+    }
+}
+
+/// Localized diagnostic next-step text by failure kind.
+fn diag_suggest_text(failure: Option<pearl_proxy::FailureKind>) -> String {
+    use pearl_proxy::FailureKind as F;
+    match failure {
+        None => t(Key::DiagSuggestNone).to_string(),
+        Some(F::Timeout) => t(Key::DiagSuggestTimeout).to_string(),
+        Some(F::AuthFailed) => t(Key::DiagSuggestAuthFailed).to_string(),
+        Some(F::TlsError) => t(Key::DiagSuggestTls).to_string(),
+        Some(F::HttpRejected) => t(Key::DiagSuggestHttpRejected).to_string(),
+        Some(F::DnsError) => t(Key::DiagSuggestDns).to_string(),
+    }
 }
 
 impl PearlUi {
@@ -213,8 +275,12 @@ impl PearlUi {
     }
 
     /// Headless/tests entry: same UI state without auto-starting network work.
+    /// Kittest has no wall clock → start with ReducedMotion (end-states render
+    /// deterministically; motion tests opt out explicitly).
     pub fn new_headless(boot: Boot, process_start: Instant) -> Self {
-        Self::new_inner(boot, process_start)
+        let mut ui = Self::new_inner(boot, process_start);
+        ui.theme.reduced_motion = true;
+        ui
     }
 
     fn new_inner(boot: Boot, process_start: Instant) -> Self {
@@ -357,6 +423,110 @@ impl PearlUi {
             last_cover_raw: None,
             last_cover_uploaded: None,
             help_open: false,
+            frame_now: 0.0,
+            route_anim_at: None,
+            queue_t: 0.0,
+            last_frame_at: 0.0,
+            bar_state_at: None,
+            last_bar_state: QueueState::Idle,
+            status_anim_at: None,
+            help_anim_at: None,
+        }
+    }
+
+    // ---------------- P4-C: motion progress (all × ThemeState::motion_scale()) ----------------
+
+    fn scale(&self) -> f32 {
+        self.theme.motion_scale()
+    }
+
+    /// Page-switch fade-in alpha (1.0 = fully visible; ReducedMotion ⇒ 1.0).
+    pub fn page_alpha(&self) -> f32 {
+        match self.route_anim_at {
+            Some(t0) => fade_alpha(
+                (self.frame_now - t0).max(0.0) * 1000.0,
+                DUR_PAGE_MS,
+                self.scale(),
+            ),
+            None => 1.0,
+        }
+    }
+
+    /// Playback-bar state transition flash 1→0 (ReducedMotion ⇒ 0.0).
+    pub fn bar_flash(&self) -> f32 {
+        match self.bar_state_at {
+            Some(t0) => decay(
+                (self.frame_now - t0).max(0.0) * 1000.0,
+                DUR_BAR_MS,
+                self.scale(),
+            ),
+            None => 0.0,
+        }
+    }
+
+    /// Toast / status-line fade-in alpha (ReducedMotion ⇒ 1.0).
+    pub fn toast_alpha(&self) -> f32 {
+        match self.status_anim_at {
+            Some(t0) => fade_alpha(
+                (self.frame_now - t0).max(0.0) * 1000.0,
+                DUR_TOAST_MS,
+                self.scale(),
+            ),
+            None => 1.0,
+        }
+    }
+
+    /// Help overlay fade-in alpha (ReducedMotion / closed ⇒ 1.0).
+    pub fn help_alpha(&self) -> f32 {
+        if !self.help_open {
+            return 1.0;
+        }
+        match self.help_anim_at {
+            Some(t0) => fade_alpha(
+                (self.frame_now - t0).max(0.0) * 1000.0,
+                DUR_OVERLAY_MS,
+                self.scale(),
+            ),
+            None => 1.0,
+        }
+    }
+
+    /// Queue drawer progress 0..1.
+    pub fn queue_drawer_progress(&self) -> f32 {
+        self.queue_t
+    }
+
+    /// Advance time-based animations once per frame (no timers / no IO).
+    fn advance_animations(&mut self, ctx: &egui::Context) {
+        // Egui clock (seconds): real frame time in the app, simulated dt in kittest.
+        let now = ctx.input(|i| i.time);
+        self.frame_now = now;
+        let dt_ms = (now - self.last_frame_at).max(0.0) * 1000.0;
+        self.last_frame_at = now;
+        let scale = self.scale();
+        let target = if self.queue_open { 1.0 } else { 0.0 };
+        if scale <= 0.0 {
+            self.queue_t = target;
+        } else if self.queue_t != target {
+            let step = (dt_ms / (DUR_DRAWER_MS as f64 * scale as f64)) as f32;
+            if self.queue_t < target {
+                self.queue_t = (self.queue_t + step).min(target);
+            } else {
+                self.queue_t = (self.queue_t - step).max(target);
+            }
+        }
+        let st = self.player.state();
+        if st != self.last_bar_state {
+            self.last_bar_state = st;
+            self.bar_state_at = Some(now);
+        }
+        if self.queue_t != target
+            || self.page_alpha() < 1.0
+            || self.bar_flash() > 0.001
+            || (self.status_anim_at.is_some() && self.toast_alpha() < 1.0)
+            || (self.help_open && self.help_alpha() < 1.0)
+        {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
     }
 
@@ -420,6 +590,18 @@ impl PearlUi {
         handle.spawn_blocking(move || {
             if let Err(e) = crate::boot::save_theme_state(&store, &st) {
                 log::warn!("theme state persist failed: {e}");
+            }
+        });
+    }
+
+    /// Persist the UI language (`i18n.lang` kv).
+    fn persist_lang(&self, l: Lang) {
+        let (Some(store), Some(handle)) = (self.store.clone(), self.handle.clone()) else {
+            return;
+        };
+        handle.spawn_blocking(move || {
+            if let Err(e) = store.set(crate::boot::LANG_KEY, l.code()) {
+                log::warn!("lang persist failed: {e}");
             }
         });
     }
@@ -588,6 +770,10 @@ impl PearlUi {
     /// enqueues three demo tracks, then applies the requested playback state.
     pub fn seed_demo(&mut self, state: &str) {
         let base = "https://pearl.invalid/demo-cover-gradient";
+        if state == "loading" {
+            // Deterministic Loading state for screenshots: no DualChannel handoff.
+            self.player = PlayerController::new(Box::new(MockBackend::new()), EventBus::new());
+        }
         if let Some(store) = &self.store {
             let dir = self.data_dir.join("images");
             let _ = std::fs::create_dir_all(&dir);
@@ -618,12 +804,16 @@ impl PearlUi {
             "loading" => {}
             "error" => {
                 self.player.handle_event(PlayerEvent::Error {
-                    message: "播放通道不可用".into(),
+                    message: t(Key::DemoPlaybackError).to_string(),
                 });
             }
             "paused" => {
                 self.player.handle_event(PlayerEvent::Playing);
                 let _ = self.player.handle_op(QueueOp::PlayPause);
+            }
+            "lyrics" => {
+                self.player.handle_event(PlayerEvent::Playing);
+                self.lyrics = Some(demo_lyrics());
             }
             _ => {
                 self.player.handle_event(PlayerEvent::Playing);
@@ -1133,7 +1323,10 @@ impl PearlUi {
                     let _ = tx.send(BgMsg::Saved(Err(e)));
                 }
                 Err(e) => {
-                    let _ = tx.send(BgMsg::Saved(Err(format!("后台任务失败: {e}"))));
+                    let _ = tx.send(BgMsg::Saved(Err(fmt_n(
+                        t(Key::ErrBgTaskPrefix),
+                        &[&e.to_string()],
+                    ))));
                 }
             }
         });
@@ -1161,6 +1354,7 @@ impl PearlUi {
                     }
                     self.form.errors.clear();
                     self.save_status = Some(t(Key::SaveOk).to_string());
+                    self.status_anim_at = Some(ctx.input(|i| i.time));
                     self.network = self.manager.state();
                 }
                 BgMsg::Saved(Err(e)) => {
@@ -1169,6 +1363,7 @@ impl PearlUi {
                     let msg = format!("{}{}", t(Key::SaveFailedPrefix), e);
                     self.form.errors = vec![FieldError::new(FormField::General, msg.clone())];
                     self.save_status = Some(msg);
+                    self.status_anim_at = Some(ctx.input(|i| i.time));
                     self.network = self.manager.state();
                 }
                 BgMsg::Diagnostics(rep) => {
@@ -1338,6 +1533,7 @@ impl PearlUi {
 
     pub fn ui(&mut self, ctx: &egui::Context) {
         self.frames += 1;
+        self.frame_now = ctx.input(|i| i.time);
         self.sync_theme(ctx);
         self.glass_slot = 0;
         self.poll_background(ctx);
@@ -1350,10 +1546,12 @@ impl PearlUi {
         if route != self.last_route {
             self.on_route_enter(&route);
             self.last_route = route;
+            self.route_anim_at = Some(self.frame_now);
         }
         self.maybe_start_search(ctx);
         self.handle_shortcuts(ctx);
         self.poll_player();
+        self.advance_animations(ctx);
         self.top_bar(ctx);
         self.side_bar(ctx);
         self.render_queue_drawer(ctx);
@@ -1426,6 +1624,9 @@ impl PearlUi {
         }
         if help {
             self.help_open = !self.help_open;
+            if self.help_open {
+                self.help_anim_at = Some(ctx.input(|i| i.time));
+            }
         }
     }
 
@@ -1453,6 +1654,7 @@ impl PearlUi {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .frame(pearl_ui_kit::widgets::surface_frame(ctx))
             .show(ctx, |ui| {
+                ui.multiply_opacity(self.help_alpha());
                 ui.set_min_width(380.0);
                 egui::Grid::new("pearl_shortcuts_grid")
                     .num_columns(2)
@@ -1521,6 +1723,9 @@ impl PearlUi {
                             .clicked()
                         {
                             self.help_open = !self.help_open;
+                            if self.help_open {
+                                self.help_anim_at = Some(self.frame_now);
+                            }
                         }
                     });
                 });
@@ -1643,6 +1848,8 @@ impl PearlUi {
                         });
                     ui.add_space(8.0);
                 }
+                // P4-C page-switch fade-in (progress × motion_scale; ReducedMotion ⇒ 1.0).
+                ui.multiply_opacity(self.page_alpha());
                 if self.state.route() == Route::Home && self.show_welcome {
                     self.welcome_page(ui);
                 } else {
@@ -1688,15 +1895,18 @@ impl PearlUi {
         ui.add_space(10.0);
 
         if let Some(err) = self.home_error.clone() {
-            surface_frame(ui.ctx()).show(ui, |ui| {
+            StateBlock::error(
+                t(Key::HomeErrorTitle),
+                t(Key::HomeErrorBody),
+                t(Key::HomeErrorNext),
+                Some(&err),
+            )
+            .show(ui, |ui| {
+                // Keep the explicit "no cache" footnote (existing behaviour/tests).
                 ui.label(
-                    egui::RichText::new(t(Key::HomeErrorTitle))
-                        .strong()
-                        .color(palette(ui).warning),
-                );
-                ui.label(egui::RichText::new(err).color(palette(ui).text_secondary));
-                ui.label(
-                    egui::RichText::new(t(Key::HomeEmptyCache)).color(palette(ui).text_secondary),
+                    egui::RichText::new(t(Key::HomeEmptyCache))
+                        .size(12.0)
+                        .color(palette(ui).text_secondary),
                 );
             });
             ui.add_space(8.0);
@@ -1755,13 +1965,9 @@ impl PearlUi {
                 self.t_home_content_ms = Some(self.process_start.elapsed().as_secs_f64() * 1000.0);
             }
         } else if self.home_loading {
-            home_skeleton(ui);
+            loading_block(ui, t(Key::HomeLoading));
         } else if self.home_error.is_none() {
-            surface_frame(ui.ctx()).show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new(t(Key::HomeEmptyCache)).color(palette(ui).text_secondary),
-                );
-            });
+            StateBlock::empty(t(Key::HomeEmptyCache), t(Key::HomeEmptyHint)).show(ui, |_| {});
         }
     }
 
@@ -1838,12 +2044,15 @@ impl PearlUi {
                     surface_frame(ui.ctx()).show(ui, |ui| {
                         ui.label(format!("Pearl {} · MIT", crate::version_label()));
                         ui.label(
-                            egui::RichText::new(format!("阶段：{}", crate::APP_STAGE))
+                            egui::RichText::new(fmt_n(t(Key::StageLabelFmt), &[crate::APP_STAGE]))
                                 .color(palette(ui).text_secondary),
                         );
                         ui.label(
-                            egui::RichText::new(format!("数据目录：{}", self.data_dir.display()))
-                                .color(palette(ui).text_secondary),
+                            egui::RichText::new(fmt_n(
+                                t(Key::DataDirLabelFmt),
+                                &[&self.data_dir.display().to_string()],
+                            ))
+                            .color(palette(ui).text_secondary),
                         );
                     });
                 } else {
@@ -1858,6 +2067,35 @@ impl PearlUi {
     /// P4-A Appearance tab: four theme tiers (3 palettes + ReducedMotion overlay),
     /// glass switch + live degrade status, WCAG contrast numbers, live preview.
     fn appearance_page(&mut self, ui: &mut egui::Ui) {
+        // --- Language (P4-C i18n): instant switch, persisted, no restart/state loss ---
+        surface_frame(ui.ctx()).show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(t(Key::LanguageTitle))
+                    .strong()
+                    .size(16.0),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                for l in [Lang::Zh, Lang::En] {
+                    let lab = match l {
+                        Lang::Zh => t(Key::LanguageZh),
+                        Lang::En => t(Key::LanguageEn),
+                    };
+                    if ui.selectable_label(lang() == l, lab).clicked() && lang() != l {
+                        set_lang(l);
+                        self.persist_lang(l);
+                        ui.ctx().request_repaint();
+                    }
+                }
+            });
+            ui.label(
+                egui::RichText::new(t(Key::LanguageHint))
+                    .size(12.0)
+                    .color(palette(ui).text_secondary),
+            );
+        });
+
+        ui.add_space(8.0);
         // --- Theme tier ---
         surface_frame(ui.ctx()).show(ui, |ui| {
             ui.label(
@@ -1929,12 +2167,12 @@ impl PearlUi {
             let pal = self.theme.palette();
             let g = self.theme.glass_params();
             if self.glass_active() {
+                let blur_s = format!("{}", g.blur_radius_px);
+                let op_s = format!("{:.0}", g.opacity * 100.0);
                 ui.label(
-                    egui::RichText::new(format!(
-                        "{} · 模糊 {}px · 不透明度 {:.0}%",
-                        t(Key::AppearanceGlassOn),
-                        g.blur_radius_px,
-                        g.opacity * 100.0
+                    egui::RichText::new(fmt_n(
+                        t(Key::GlassParamsFmt),
+                        &[t(Key::AppearanceGlassOn), &blur_s, &op_s],
                     ))
                     .size(12.0)
                     .color(pal.success),
@@ -1961,9 +2199,15 @@ impl PearlUi {
                     .size(16.0),
             );
             ui.add_space(4.0);
-            for (name, ratio) in pearl_ui_kit::tokens::contrast_pairs(&self.theme.palette()) {
+            for (pair, ratio) in pearl_ui_kit::tokens::contrast_pairs(&self.theme.palette()) {
+                let name = match pair {
+                    ContrastPair::TextOnBg => t(Key::ContrastTextBg),
+                    ContrastPair::TextOnSurface => t(Key::ContrastTextSurface),
+                    ContrastPair::SecondaryOnBg => t(Key::ContrastSecondaryBg),
+                    ContrastPair::SecondaryOnSurface => t(Key::ContrastSecondarySurface),
+                };
                 ui.label(
-                    egui::RichText::new(format!("{name}：{ratio:.2}:1"))
+                    egui::RichText::new(format!("{name}  {ratio:.2}:1"))
                         .size(12.0)
                         .color(palette(ui).text_secondary),
                 );
@@ -2006,14 +2250,14 @@ impl PearlUi {
             p.text(
                 card.min + egui::vec2(12.0, 12.0),
                 egui::Align2::LEFT_TOP,
-                "Pearl 预览 · 正文",
+                t(Key::PreviewHeadline),
                 egui::FontId::proportional(14.0),
                 pal.text,
             );
             p.text(
                 card.min + egui::vec2(12.0, 34.0),
                 egui::Align2::LEFT_TOP,
-                "次要文字 Secondary",
+                t(Key::PreviewSecondary),
                 egui::FontId::proportional(12.0),
                 pal.text_secondary,
             );
@@ -2170,7 +2414,13 @@ impl PearlUi {
             } else {
                 palette(ui).warning
             };
-            ui.label(egui::RichText::new(st).size(12.0).color(color));
+            // P4-C toast fade-in (150ms × motion_scale; ReducedMotion ⇒ 1.0).
+            let alpha = self.toast_alpha();
+            ui.label(
+                egui::RichText::new(st)
+                    .size(12.0)
+                    .color(color.gamma_multiply(alpha)),
+            );
         }
 
         ui.add_space(8.0);
@@ -2184,6 +2434,7 @@ impl PearlUi {
                             ui.ctx().copy_text(text);
                         }
                         self.copied_hint = true;
+                        self.status_anim_at = Some(self.frame_now);
                     }
                     if self.copied_hint {
                         ui.label(
@@ -2212,22 +2463,21 @@ impl PearlUi {
                             tgt.total_ms
                         ));
                     }
-                    // D23-3⑤: 按「原因 + 建议」聚合去重，多个目标同样超时只显示一条建议。
-                    let mut seen: Vec<(&str, &str)> = Vec::new();
+                    // D23-3⑤: 按「原因」聚合去重（失败类型枚举），并把原因/建议本地化。
+                    let mut seen: Vec<Option<pearl_proxy::FailureKind>> = Vec::new();
                     for tgt in &rep.targets {
-                        let key = (tgt.reason_zh.as_str(), tgt.suggestion_zh.as_str());
-                        if !seen.contains(&key) {
-                            seen.push(key);
+                        if !seen.contains(&tgt.failure) {
+                            seen.push(tgt.failure);
                         }
                     }
-                    for (reason, suggest) in seen {
+                    for failure in seen {
                         ui.label(
                             egui::RichText::new(format!(
                                 "  {}{}  {}{}",
                                 t(Key::DiagReasonPrefix),
-                                reason,
+                                diag_reason_text(failure),
                                 t(Key::DiagSuggestPrefix),
-                                suggest
+                                diag_suggest_text(failure)
                             ))
                             .size(12.0)
                             .color(palette(ui).text_secondary),
@@ -2310,15 +2560,23 @@ impl PearlUi {
     fn render_explore(&mut self, ui: &mut egui::Ui) {
         ui.heading(t(Key::PageExploreTitle));
         ui.add_space(8.0);
-        if self.explore.error.is_some() {
-            self.render_page_error(ui, self.explore.error.as_deref().unwrap_or(""));
+        if let Some(err) = self.explore.error.clone() {
+            self.render_error_state(
+                ui,
+                t(Key::PageLoadFailed),
+                t(Key::ExploreErrorBody),
+                t(Key::ExploreErrorNext),
+                Some(err),
+                Some(RetryAction::Explore),
+            );
             return;
         }
         let Some(page) = self.explore.page.clone() else {
             if self.explore.loading {
-                home_skeleton(ui);
+                loading_block(ui, t(Key::ExploreLoading));
             } else {
-                ui.label(t(Key::HomeEmptyCache));
+                StateBlock::empty(t(Key::ExploreEmptyTitle), t(Key::ExploreEmptyHint))
+                    .show(ui, |_| {});
             }
             return;
         };
@@ -2452,23 +2710,27 @@ impl PearlUi {
         }
 
         if self.search.loading {
-            ui.label(t(Key::HomeLoading));
+            loading_block(ui, t(Key::SearchLoading));
             return;
         }
-        if let Some(err) = &self.search.error {
-            self.render_page_error(ui, err);
+        if let Some(err) = self.search.error.clone() {
+            self.render_error_state(
+                ui,
+                t(Key::SearchErrorTitle),
+                t(Key::SearchErrorBody),
+                t(Key::SearchErrorNext),
+                Some(err),
+                Some(RetryAction::Search),
+            );
             return;
         }
         let Some(res) = self.search.results.clone() else {
-            ui.label(
-                egui::RichText::new(t(Key::SearchHint))
-                    .size(13.0)
-                    .color(palette(ui).text_secondary),
-            );
+            StateBlock::empty(t(Key::SearchHint), "").show(ui, |_| {});
             return;
         };
         if res.total() == 0 && res.top_result.is_none() {
-            ui.label(t(Key::SearchNoResults));
+            StateBlock::empty(t(Key::SearchNoResults), t(Key::SearchNoResultsHint))
+                .show(ui, |_| {});
             return;
         }
         if let Some(top) = &res.top_result {
@@ -2527,15 +2789,23 @@ impl PearlUi {
     }
 
     fn render_detail(&mut self, ui: &mut egui::Ui) {
-        if let Some(err) = &self.detail.error {
-            self.render_page_error(ui, err);
+        if let Some(err) = self.detail.error.clone() {
+            self.render_error_state(
+                ui,
+                t(Key::PageLoadFailed),
+                t(Key::DetailErrorBody),
+                t(Key::DetailErrorNext),
+                Some(err),
+                Some(RetryAction::Detail),
+            );
             return;
         }
         let Some(data) = self.detail.data.clone() else {
             if self.detail.loading {
-                home_skeleton(ui);
+                loading_block(ui, t(Key::DetailLoading));
             } else {
-                ui.label(t(Key::HomeEmptyCache));
+                StateBlock::empty(t(Key::DetailEmptyTitle), t(Key::DetailEmptyHint))
+                    .show(ui, |_| {});
             }
             return;
         };
@@ -2573,7 +2843,7 @@ impl PearlUi {
                         ui.label(
                             egui::RichText::new(&p.subtitle).color(palette(ui).text_secondary),
                         );
-                        ui.label(format!("{} 首", p.track_count));
+                        ui.label(fmt_n(t(Key::TrackCountFmt), &[&p.track_count.to_string()]));
                     });
                 });
                 ui.add_space(8.0);
@@ -2691,7 +2961,7 @@ impl PearlUi {
             }
             SessionState::Authenticated => {
                 if self.library_loading && self.library.is_none() {
-                    ui.label(t(Key::HomeLoading));
+                    loading_block(ui, t(Key::LibraryLoading));
                     return;
                 }
                 let cached = self.library.clone();
@@ -2700,13 +2970,18 @@ impl PearlUi {
                         self.render_library_page(ui, &page);
                     }
                     None => {
-                        if let Some(err) = &self.library_error {
-                            self.render_page_error(ui, err);
-                        } else {
-                            ui.label(
-                                egui::RichText::new(t(Key::LibraryEmpty))
-                                    .color(palette(ui).text_secondary),
+                        if let Some(err) = self.library_error.clone() {
+                            self.render_error_state(
+                                ui,
+                                t(Key::LibraryLoadingErr),
+                                t(Key::LibraryErrorBody),
+                                t(Key::LibraryErrorNext),
+                                Some(err),
+                                Some(RetryAction::Library),
                             );
+                        } else {
+                            StateBlock::empty(t(Key::LibraryEmpty), t(Key::LibraryEmptyHint))
+                                .show(ui, |_| {});
                         }
                     }
                 }
@@ -2720,16 +2995,15 @@ impl PearlUi {
         match cached {
             Some(page) => self.render_library_page(ui, &page),
             None => {
-                ui.label(
-                    egui::RichText::new(t(Key::HomeEmptyCache)).color(palette(ui).text_secondary),
-                );
+                StateBlock::empty(t(Key::HomeEmptyCache), t(Key::LibraryEmptyHint))
+                    .show(ui, |_| {});
             }
         }
     }
 
     fn render_library_page(&mut self, ui: &mut egui::Ui, page: &LibraryPage) {
         if page.playlists.is_empty() && page.liked_songs.is_empty() {
-            ui.label(egui::RichText::new(t(Key::LibraryEmpty)).color(palette(ui).text_secondary));
+            StateBlock::empty(t(Key::LibraryEmpty), t(Key::LibraryEmptyHint)).show(ui, |_| {});
             return;
         }
         // Clone rows out of `self` so click handlers can mutate the shell.
@@ -2794,6 +3068,20 @@ impl PearlUi {
     fn render_playback_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("playback_bar").show(ctx, |ui| {
             ui.add_space(4.0);
+            // P4-C playback-bar state transition: fading accent strip (120ms).
+            let flash = self.bar_flash();
+            if flash > 0.002 {
+                let r = ui.available_rect_before_wrap();
+                let strip = egui::Rect::from_min_size(
+                    egui::pos2(r.min.x, r.min.y - 4.0),
+                    egui::vec2(r.width(), 2.0),
+                );
+                ui.painter().rect_filled(
+                    strip,
+                    1.0,
+                    palette(ui).accent.gamma_multiply(flash.clamp(0.0, 1.0)),
+                );
+            }
             let core = self.player.core().clone();
             let state = core.state;
             let current = core.queue.current().cloned();
@@ -2903,33 +3191,39 @@ impl PearlUi {
 
     /// Right-side queue drawer (list + jump).
     fn render_queue_drawer(&mut self, ctx: &egui::Context) {
-        if !self.queue_open {
+        // P4-C drawer transition: width + alpha follow queue_t (180ms, snapped
+        // to 0/1 under ReducedMotion).
+        let tq = self.queue_t.clamp(0.0, 1.0);
+        if tq <= 0.001 {
             return;
         }
-        egui::SidePanel::right("queue_drawer").show(ctx, |ui| {
-            ui.heading(t(Key::QueueDrawerTitle));
-            ui.add_space(6.0);
-            let (items, cur) = {
-                let core = self.player.core();
-                (core.queue.items.clone(), core.queue.pos)
-            };
-            if items.is_empty() {
-                ui.label(t(Key::QueueEmpty));
-                return;
-            }
-            egui::ScrollArea::vertical()
-                .id_salt("queue_drawer_list")
-                .show_rows(ui, 24.0, items.len(), |ui, range| {
-                    for i in range {
-                        let it = &items[i];
-                        let marker = if Some(i) == cur { "▶ " } else { "" };
-                        let label = format!("{marker}{} · {}", it.title, it.artists);
-                        if ui.button(label).clicked() {
-                            let _ = self.player.handle_op(QueueOp::Play { index: Some(i) });
+        egui::SidePanel::right("queue_drawer")
+            .exact_width((260.0 * tq).max(1.0))
+            .show(ctx, |ui| {
+                ui.multiply_opacity(tq);
+                ui.heading(t(Key::QueueDrawerTitle));
+                ui.add_space(6.0);
+                let (items, cur) = {
+                    let core = self.player.core();
+                    (core.queue.items.clone(), core.queue.pos)
+                };
+                if items.is_empty() {
+                    ui.label(t(Key::QueueEmpty));
+                    return;
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt("queue_drawer_list")
+                    .show_rows(ui, 24.0, items.len(), |ui, range| {
+                        for i in range {
+                            let it = &items[i];
+                            let marker = if Some(i) == cur { "▶ " } else { "" };
+                            let label = format!("{marker}{} · {}", it.title, it.artists);
+                            if ui.button(label).clicked() {
+                                let _ = self.player.handle_op(QueueOp::Play { index: Some(i) });
+                            }
                         }
-                    }
-                });
-        });
+                    });
+            });
     }
 
     /// Immersive now-playing page (P4-B): 544 cover (cover LRU) + GPU-blurred
@@ -2959,20 +3253,13 @@ impl PearlUi {
         match state {
             QueueState::Idle | QueueState::Stopped => {
                 self.themed_card(ui, None, |_, ui| {
-                    ui.set_min_width(ui.available_width().clamp(360.0, 520.0));
-                    ui.heading(t(Key::PlaybackEmptyTitle));
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(t(Key::NowPlayingEmptyHint))
-                            .color(palette(ui).text_secondary),
-                    );
+                    StateBlock::empty(t(Key::PlaybackEmptyTitle), t(Key::NowPlayingEmptyHint))
+                        .body(ui, |_| {});
                 });
             }
             QueueState::Loading | QueueState::Buffering => {
                 self.themed_card(ui, None, |this, ui| {
-                    ui.set_min_width(ui.available_width().clamp(360.0, 520.0));
-                    ui.label(egui::RichText::new(t(Key::PlaybackLoading)).strong());
-                    ui.add(egui::ProgressBar::new(0.0));
+                    pearl_ui_kit::widgets::loading_body(ui, t(Key::PlaybackLoading));
                     if let Some(track) = &current {
                         ui.add_space(8.0);
                         this.cover_ui(ui, track.thumb_url.as_deref(), ThumbSize::W544, 300.0);
@@ -2984,30 +3271,33 @@ impl PearlUi {
                 });
             }
             QueueState::Error => {
+                let detail_err = core.last_error().map(|s| s.to_string());
                 self.themed_card(ui, None, |this, ui| {
-                    ui.set_min_width(ui.available_width().clamp(360.0, 560.0));
-                    ui.heading(t(Key::PlaybackFailedTitle));
-                    ui.add_space(6.0);
-                    if let Some(err) = core.last_error() {
-                        ui.label(egui::RichText::new(err).color(palette(ui).text_secondary));
-                    } else {
-                        ui.label(
-                            egui::RichText::new(t(Key::PageLoadFailed))
-                                .color(palette(ui).text_secondary),
-                        );
-                    }
-                    ui.add_space(4.0);
-                    ui.label(t(Key::PlaybackFailedHint));
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if ui.button(t(Key::PlaybackRetry)).clicked() {
-                            let _ = this.player.core_mut().retry();
-                            this.push_backend_started();
-                        }
-                        if ui.button(t(Key::PlaybackOpenNetSettings)).clicked() {
-                            this.state.navigate(Route::Settings(SettingsTab::Network));
-                        }
+                    let block = StateBlock {
+                        title: t(Key::PlaybackFailedTitle),
+                        body: t(Key::PlaybackFailedHint),
+                        hint: None,
+                        tone: Tone::Warning,
+                        detail: detail_err.as_deref(),
+                    };
+                    let (mut retry, mut open_settings) = (false, false);
+                    block.body(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.button(t(Key::PlaybackRetry)).clicked() {
+                                retry = true;
+                            }
+                            if ui.button(t(Key::PlaybackOpenNetSettings)).clicked() {
+                                open_settings = true;
+                            }
+                        });
                     });
+                    if retry {
+                        let _ = this.player.core_mut().retry();
+                        this.push_backend_started();
+                    }
+                    if open_settings {
+                        this.state.navigate(Route::Settings(SettingsTab::Network));
+                    }
                 });
             }
             QueueState::Playing | QueueState::Paused => {
@@ -3062,8 +3352,8 @@ impl PearlUi {
                                 }
                                 let st = this.player.state();
                                 let st_label = match st {
-                                    QueueState::Paused => "已暂停",
-                                    QueueState::Playing => "播放中",
+                                    QueueState::Paused => t(Key::PlaybackStatePaused),
+                                    QueueState::Playing => t(Key::PlaybackStatePlaying),
                                     _ => "",
                                 };
                                 ui.label(
@@ -3154,18 +3444,38 @@ impl PearlUi {
         }
     }
 
-    fn render_page_error(&self, ui: &mut egui::Ui, err: &str) {
-        surface_frame(ui.ctx()).show(ui, |ui| {
-            ui.label(
-                egui::RichText::new(t(Key::PageLoadFailed))
-                    .strong()
-                    .color(palette(ui).warning),
-            );
-            ui.label(egui::RichText::new(err).color(palette(ui).text_secondary));
-            if ui.button(t(Key::HomeRetry)).clicked() {
-                // handled by caller via re-entry; placeholder button for parity
+    /// Unified error state: what happened + next step + collapsible diagnostics.
+    fn render_error_state(
+        &mut self,
+        ui: &mut egui::Ui,
+        title: &str,
+        body: &str,
+        next: &str,
+        detail: Option<String>,
+        retry: Option<RetryAction>,
+    ) {
+        let retry_clicked = StateBlock::error(title, body, next, detail.as_deref())
+            .show(ui, |ui| {
+                retry.is_some() && ui.button(t(Key::HomeRetry)).clicked()
+            });
+        if retry_clicked {
+            match retry {
+                Some(RetryAction::Explore) => self.start_explore_load(),
+                Some(RetryAction::Search) => {
+                    let q = self.search.active_query.trim().to_string();
+                    if !q.is_empty() {
+                        self.start_search_load(q);
+                    }
+                }
+                Some(RetryAction::Detail) => {
+                    if let (Some(k), id) = (self.detail.kind, self.detail.id.clone()) {
+                        self.start_detail_load(k, id);
+                    }
+                }
+                Some(RetryAction::Library) => self.start_library_load(),
+                None => {}
             }
-        });
+        }
     }
 }
 
@@ -3192,6 +3502,17 @@ fn placeholder_box(ui: &mut egui::Ui, dim: f32) {
 fn fmt_secs(secs: f64) -> String {
     let s = secs.max(0.0) as u64;
     format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// Multi-line demo lyrics (longer than the Lyrics card, to prove scroll).
+fn demo_lyrics() -> String {
+    let mut out = Vec::new();
+    for i in 1..=28 {
+        out.push(format!(
+            "第 {i} 行 · 玻璃之后是夜航的星光，旋律沿着海面慢慢亮起来"
+        ));
+    }
+    out.join("\n")
 }
 
 /// Procedural 512×512 demo cover (deep violet → teal → amber waves). Offline.
@@ -3227,25 +3548,5 @@ fn truncate_chars(s: &str, max: usize) -> String {
         let mut out: String = s.chars().take(max).collect();
         out.push('…');
         out
-    }
-}
-
-fn home_skeleton(ui: &mut egui::Ui) {
-    ui.label(
-        egui::RichText::new(t(Key::HomeLoading))
-            .size(12.0)
-            .color(palette(ui).text_secondary),
-    );
-    for _ in 0..2 {
-        ui.add_space(6.0);
-        let (bar, _) = ui.allocate_exact_size(egui::vec2(140.0, 18.0), egui::Sense::hover());
-        ui.painter().rect_filled(bar, 6.0, palette(ui).surface);
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            for _ in 0..4 {
-                let (r, _) = ui.allocate_exact_size(egui::vec2(226.0, 226.0), egui::Sense::hover());
-                ui.painter().rect_filled(r, 14.0, palette(ui).surface);
-            }
-        });
     }
 }

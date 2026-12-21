@@ -11,6 +11,8 @@ pub const EXPLORE_CACHE_KEY: &str = "explore";
 pub const LIBRARY_CACHE_KEY: &str = "library";
 /// P4-A: persisted theme tier + reduced-motion / glass overlays (JSON).
 pub const THEME_STATE_KEY: &str = "theme.state";
+/// P4-C: persisted UI language (`zh` / `en`).
+pub const LANG_KEY: &str = "i18n.lang";
 
 pub struct Boot {
     pub data_dir: PathBuf,
@@ -24,6 +26,8 @@ pub struct Boot {
     pub welcome_done: bool,
     /// P4-A theme state loaded from `theme.state` (or system default).
     pub theme_state: pearl_ui_kit::tokens::ThemeState,
+    /// P4-C UI language loaded from `i18n.lang` (default zh; also applied globally).
+    pub lang: pearl_ui_kit::tokens::Lang,
     pub t_db_open_ms: f64,
     pub cached_home: Option<(ytm_api::HomePage, i64)>,
     pub visitor_data: Option<String>,
@@ -61,6 +65,7 @@ pub fn boot(data_dir: PathBuf) -> Boot {
             proxy_config_error: None,
             welcome_done: true,
             theme_state: default_theme_state(),
+            lang: pearl_ui_kit::tokens::Lang::Zh,
             t_db_open_ms: 0.0,
             cached_home: None,
             visitor_data: None,
@@ -86,6 +91,7 @@ pub fn boot(data_dir: PathBuf) -> Boot {
     let mut proxy_config_error = None;
     let mut welcome_done = false;
     let mut theme_state = default_theme_state();
+    let mut lang = pearl_ui_kit::tokens::Lang::Zh;
     let mut cached_home = None;
     let mut visitor_data = None;
     let mut session_cookie_header = None;
@@ -135,6 +141,11 @@ pub fn boot(data_dir: PathBuf) -> Boot {
             .flatten()
             .map(|v| v == "1")
             .unwrap_or(false);
+        if let Ok(Some(raw)) = s.get(LANG_KEY) {
+            if let Some(l) = pearl_ui_kit::tokens::Lang::parse(&raw) {
+                lang = l;
+            }
+        }
         if let Ok(Some(raw)) = s.get(THEME_STATE_KEY) {
             match pearl_ui_kit::tokens::ThemeState::from_store_json(&raw) {
                 Some(st) => theme_state = st,
@@ -154,6 +165,8 @@ pub fn boot(data_dir: PathBuf) -> Boot {
         visitor_data = s.get_meta("visitor_data").ok().flatten();
     }
 
+    // Apply the loaded language process-wide before any UI text is rendered.
+    pearl_ui_kit::tokens::set_lang(lang);
     Boot {
         data_dir,
         log_path,
@@ -164,6 +177,7 @@ pub fn boot(data_dir: PathBuf) -> Boot {
         proxy_config_error,
         welcome_done,
         theme_state,
+        lang,
         t_db_open_ms,
         cached_home,
         visitor_data,

@@ -1,4 +1,4 @@
-use crate::i18n::{state_tip, status_label};
+use crate::i18n::{state_tip, status_label, t, Key};
 use crate::tokens::{palette, palette_ctx};
 use egui::{FontId, Pos2, Sense, Stroke, StrokeKind, Vec2};
 use pearl_core::state::{NetworkState, NetworkStatus};
@@ -73,4 +73,116 @@ pub fn placeholder_page(ui: &mut egui::Ui, title: &str, body: &str) {
         ui.set_min_width(ui.available_width().min(640.0));
         ui.label(egui::RichText::new(body).color(palette(ui).text_secondary));
     });
+}
+
+/// Visual tone of a unified state block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Neutral,
+    Warning,
+}
+
+/// Unified state block (empty / error share one layout):
+/// title (what) → body (what happened) → hint (next step) → collapsible
+/// diagnostic details (technical text never shown by default) → action row.
+pub struct StateBlock<'a> {
+    pub title: &'a str,
+    pub body: &'a str,
+    pub hint: Option<&'a str>,
+    pub tone: Tone,
+    pub detail: Option<&'a str>,
+}
+
+impl<'a> StateBlock<'a> {
+    pub fn empty(title: &'a str, hint: &'a str) -> Self {
+        Self {
+            title,
+            body: "",
+            hint: Some(hint),
+            tone: Tone::Neutral,
+            detail: None,
+        }
+    }
+
+    pub fn error(title: &'a str, body: &'a str, next: &'a str, detail: Option<&'a str>) -> Self {
+        Self {
+            title,
+            body,
+            hint: Some(next),
+            tone: Tone::Warning,
+            detail,
+        }
+    }
+
+    pub fn show<R>(&self, ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+        surface_frame(ui.ctx())
+            .show(ui, |ui| self.body(ui, add))
+            .inner
+    }
+
+    /// Content-only variant (for use inside an existing card / glass panel).
+    pub fn body<R>(&self, ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+        {
+            {
+                ui.set_min_width(ui.available_width().clamp(360.0, 560.0));
+                let pal = palette(ui);
+                let title_color = if self.tone == Tone::Warning {
+                    pal.warning
+                } else {
+                    pal.text
+                };
+                ui.label(
+                    egui::RichText::new(self.title)
+                        .strong()
+                        .size(16.0)
+                        .color(title_color),
+                );
+                if !self.body.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(self.body).color(pal.text_secondary));
+                }
+                if let Some(h) = self.hint.filter(|h| !h.is_empty()) {
+                    ui.add_space(2.0);
+                    let text = if self.tone == Tone::Warning {
+                        format!("{}{}", t(Key::StateNextStepPrefix), h)
+                    } else {
+                        h.to_string()
+                    };
+                    ui.label(
+                        egui::RichText::new(text)
+                            .size(12.0)
+                            .color(pal.text_secondary),
+                    );
+                }
+                if let Some(d) = self.detail.filter(|d| !d.trim().is_empty()) {
+                    egui::CollapsingHeader::new(t(Key::StateDetailsToggle))
+                        .id_salt(("pearl_state_detail", self.title))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(d).size(11.0).color(pal.text_secondary),
+                                )
+                                .wrap(),
+                            );
+                        });
+                }
+                ui.add_space(8.0);
+                add(ui)
+            }
+        }
+    }
+}
+
+/// Unified loading block: strong label + indeterminate progress bar.
+/// Pure UI drawing (no IO / no decode); frames drive it while visible.
+pub fn loading_block(ui: &mut egui::Ui, label: &str) -> egui::InnerResponse<()> {
+    surface_frame(ui.ctx()).show(ui, |ui| loading_body(ui, label))
+}
+
+/// Loading content without the outer frame (inside themed/glass cards).
+pub fn loading_body(ui: &mut egui::Ui, label: &str) {
+    ui.set_min_width(ui.available_width().clamp(360.0, 560.0));
+    ui.label(egui::RichText::new(label).strong().color(palette(ui).text));
+    ui.add_space(4.0);
+    ui.add(egui::ProgressBar::new(0.0));
 }

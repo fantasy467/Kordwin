@@ -76,6 +76,8 @@ fn wait_for(
 fn theme_four_tiers_switch_apply_and_persist() {
     let dir = temp_dir("theme");
     let mut ui = make_ui(&dir);
+    // new_headless defaults to ReducedMotion; this test toggles it explicitly.
+    ui.theme.reduced_motion = false;
     assert_eq!(ui.theme.id, ThemeId::DarkGlass);
     ui.state.navigate(Route::Settings(SettingsTab::Appearance));
     let mut harness = harness_for(ui);
@@ -203,12 +205,13 @@ fn glass_degrade_chain_and_tokens_kittest() {
     harness.state_mut().theme.id = ThemeId::DarkGlass;
     let g = harness.state().theme.glass_params();
     assert_eq!(g.blur_radius_px, 18.0);
-    assert!((g.opacity - 0.55).abs() < 1e-6);
+    // R1 补正: opacity tokens raised to meet worst-case glass-composite AA.
+    assert!((g.opacity - 0.96).abs() < 1e-6);
     let light = ThemeState {
         id: ThemeId::Light,
         ..Default::default()
     };
-    assert!((light.glass_params().opacity - 0.35).abs() < 1e-6);
+    assert!((light.glass_params().opacity - 0.72).abs() < 1e-6);
     // Real degraded status after software probe (ready=false, auto mode).
     harness.state_mut().glass_ready = false;
     harness.state_mut().glass_mode = GlassMode::Auto;
@@ -223,7 +226,7 @@ fn glass_degrade_chain_and_tokens_kittest() {
         "appearance shows degraded status"
     );
     println!(
-        "P4A_GLASS degrade_software=flat forced_on=on user_off=flat hc=flat tokens=18px/0.55/0.35 PASS"
+        "P4A_GLASS degrade_software=flat forced_on=on user_off=flat hc=flat tokens=18px/0.96/0.72 PASS"
     );
     drop(harness);
     let _ = std::fs::remove_dir_all(&dir);

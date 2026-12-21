@@ -170,14 +170,24 @@ impl ThemeState {
         Palette::for_theme(self.id)
     }
 
+    /// Glass tokens (blur radius & opacity). Opacity is chosen so the WORST-CASE
+    /// composite (panel = linear mix(blurred backdrop, surface tint, opacity))
+    /// still meets WCAG AA ≥4.5:1 for both body and secondary text over an
+    /// arbitrary cover:
+    ///   - DarkGlass 0.96: over a pure-white backdrop secondary text ≈ 4.9:1
+    ///   - Light     0.72: over a pure-black backdrop secondary text ≈ 4.9:1
+    ///   - HighContrast is flat by design (blur 0, opacity 1).
+    ///
+    /// See `glass_worst_case_contrasts` + test `glass_worst_case_contrast_meets_aa`.
     pub fn glass_params(&self) -> GlassParams {
         let mut g = GlassParams::default();
-        if self.id == ThemeId::Light {
-            g.opacity = 0.35; // lighter glass on bright surfaces
-        }
-        if self.id == ThemeId::HighContrast {
-            g.blur_radius_px = 0.0; // flat panels: no blur in HC tier
-            g.opacity = 1.0;
+        match self.id {
+            ThemeId::DarkGlass => g.opacity = 0.96,
+            ThemeId::Light => g.opacity = 0.72,
+            ThemeId::HighContrast => {
+                g.blur_radius_px = 0.0; // flat panels: no blur in HC tier
+                g.opacity = 1.0;
+            }
         }
         g
     }
@@ -296,17 +306,88 @@ pub fn detect_system_reduced_motion() -> bool {
     false
 }
 
+/// Contrast pair ids (mapped to localized labels in the Appearance panel).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContrastPair {
+    TextOnBg,
+    TextOnSurface,
+    SecondaryOnBg,
+    SecondaryOnSurface,
+}
+
 /// Contrast pairs used by the Appearance panel and the acceptance report.
-pub fn contrast_pairs(pal: &Palette) -> [(&'static str, f64); 4] {
+pub fn contrast_pairs(pal: &Palette) -> [(ContrastPair, f64); 4] {
     [
-        ("正文/背景", contrast_ratio(pal.text, pal.background)),
-        ("正文/表面", contrast_ratio(pal.text, pal.surface)),
         (
-            "次要/背景",
+            ContrastPair::TextOnBg,
+            contrast_ratio(pal.text, pal.background),
+        ),
+        (
+            ContrastPair::TextOnSurface,
+            contrast_ratio(pal.text, pal.surface),
+        ),
+        (
+            ContrastPair::SecondaryOnBg,
             contrast_ratio(pal.text_secondary, pal.background),
         ),
-        ("次要/表面", contrast_ratio(pal.text_secondary, pal.surface)),
+        (
+            ContrastPair::SecondaryOnSurface,
+            contrast_ratio(pal.text_secondary, pal.surface),
+        ),
     ]
+}
+
+/// sRGB 8-bit channel → linear f64 (matches the glass shader's linear mixing).
+fn srgb8_to_lin(v: u8) -> f64 {
+    let c = v as f64 / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn color_to_lin(c: Color32) -> (f64, f64, f64) {
+    (
+        srgb8_to_lin(c.r()),
+        srgb8_to_lin(c.g()),
+        srgb8_to_lin(c.b()),
+    )
+}
+
+fn lum_lin((r, g, b): (f64, f64, f64)) -> f64 {
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/// Simulate the glass panel composite in linear space: the shader mixes the
+/// blurred backdrop sample with the surface tint using the opacity token.
+pub fn glass_composite_contrast(theme: &ThemeState, backdrop: Color32, foreground: Color32) -> f64 {
+    let op = theme.glass_params().opacity as f64;
+    let tint = color_to_lin(theme.palette().surface);
+    let bd = color_to_lin(backdrop);
+    let comp = (
+        bd.0 * (1.0 - op) + tint.0 * op,
+        bd.1 * (1.0 - op) + tint.1 * op,
+        bd.2 * (1.0 - op) + tint.2 * op,
+    );
+    let lc = lum_lin(comp);
+    let lf = lum_lin(color_to_lin(foreground));
+    let (hi, lo) = if lc >= lf { (lc, lf) } else { (lf, lc) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Worst-case glass-composite contrast over an arbitrary cover: min over the
+/// brightest (white) and darkest (black) possible backdrop samples.
+/// Returns `(body text, secondary text)` ratios.
+pub fn glass_worst_case_contrasts(theme: &ThemeState) -> (f64, f64) {
+    let pal = theme.palette();
+    let mut body = f64::INFINITY;
+    let mut sec = f64::INFINITY;
+    for bg in [Color32::BLACK, Color32::WHITE] {
+        body = body.min(glass_composite_contrast(theme, bg, pal.text));
+        sec = sec.min(glass_composite_contrast(theme, bg, pal.text_secondary));
+    }
+    (body, sec)
 }
 
 /// WCAG relative luminance (sRGB linearize → 0.2126/0.7152/0.0722).
@@ -538,11 +619,11 @@ mod tests {
     fn contrast_pairs_all_pass_for_light_and_hc() {
         for pal in [Palette::light(), Palette::high_contrast()] {
             let pairs = contrast_pairs(&pal);
-            for (name, ratio) in pairs {
-                assert!(ratio >= 4.5, "{name} contrast {ratio:.2} < 4.5");
+            for (pair, ratio) in pairs {
+                assert!(ratio >= 4.5, "{pair:?} contrast {ratio:.2} < 4.5");
             }
         }
-        // Print the exact numbers for the P4-A report.
+        // Print the exact numbers for the P4 report.
         for (name, pal) in [
             ("light", Palette::light()),
             ("hc", Palette::high_contrast()),
@@ -550,15 +631,39 @@ mod tests {
         ] {
             let pairs = contrast_pairs(&pal);
             println!(
-                "CONTRAST {name}: {}={:.2} {}={:.2} {}={:.2} {}={:.2}",
-                pairs[0].0,
-                pairs[0].1,
-                pairs[1].0,
-                pairs[1].1,
-                pairs[2].0,
-                pairs[2].1,
-                pairs[3].0,
-                pairs[3].1
+                "CONTRAST {name}: text_bg={:.2} text_surface={:.2} secondary_bg={:.2} secondary_surface={:.2}",
+                pairs[0].1, pairs[1].1, pairs[2].1, pairs[3].1
+            );
+        }
+    }
+
+    #[test]
+    fn glass_worst_case_contrast_meets_aa() {
+        // R1 补正 / P4-C: glass panel = linear mix(blurred backdrop, tint, opacity).
+        // Worst case over ANY cover = pure white or pure black backdrop.
+        for (name, theme) in [
+            ("dark", ThemeState::default()),
+            (
+                "light",
+                ThemeState {
+                    id: ThemeId::Light,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let (body, sec) = glass_worst_case_contrasts(&theme);
+            let g = theme.glass_params();
+            println!(
+                "GLASS_CONTRAST {name}: opacity={:.2} body_worst={body:.2} secondary_worst={sec:.2}",
+                g.opacity
+            );
+            assert!(
+                body >= 4.5,
+                "{name} body worst-case glass contrast {body:.2}"
+            );
+            assert!(
+                sec >= 4.5,
+                "{name} secondary worst-case glass contrast {sec:.2}"
             );
         }
     }

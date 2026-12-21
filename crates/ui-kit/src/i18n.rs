@@ -1,4 +1,5 @@
 use pearl_core::state::{NetworkState, NetworkStatus, StatusReason};
+use serde::{Deserialize, Serialize};
 
 /// All user-visible static strings (zh-CN table; P1-B/G).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,9 +182,63 @@ pub enum Key {
     // D23-3: formal empty state for the playback bar
     PlaybackEmptyTitle,
     PlaybackEmptyHint,
+    StateDetailsToggle,
+    StateNextStepPrefix,
+    HomeEmptyHint,
+    HomeErrorBody,
+    HomeErrorNext,
+    ExploreEmptyTitle,
+    ExploreEmptyHint,
+    ExploreErrorBody,
+    ExploreErrorNext,
+    SearchErrorTitle,
+    SearchErrorBody,
+    SearchErrorNext,
+    SearchNoResultsHint,
+    SearchLoading,
+    ExploreLoading,
+    DetailLoading,
+    DetailEmptyTitle,
+    DetailEmptyHint,
+    DetailErrorBody,
+    DetailErrorNext,
+    LibraryLoading,
+    LibraryEmptyHint,
+    LibraryErrorBody,
+    LibraryErrorNext,
+    LanguageTitle,
+    LanguageHint,
+    LanguageZh,
+    LanguageEn,
+    StageLabelFmt,
+    DataDirLabelFmt,
+    GlassParamsFmt,
+    PreviewHeadline,
+    PreviewSecondary,
+    TrackCountFmt,
+    PlaybackStatePaused,
+    PlaybackStatePlaying,
+    ErrBgTaskPrefix,
+    DemoPlaybackError,
+    ContrastTextBg,
+    ContrastTextSurface,
+    ContrastSecondaryBg,
+    ContrastSecondarySurface,
+    DiagReasonOk,
+    DiagSuggestNone,
+    DiagReasonTimeout,
+    DiagSuggestTimeout,
+    DiagReasonAuthFailed,
+    DiagSuggestAuthFailed,
+    DiagReasonTls,
+    DiagSuggestTls,
+    DiagReasonHttpRejected,
+    DiagSuggestHttpRejected,
+    DiagReasonDns,
+    DiagSuggestDns,
 }
 
-pub fn t(key: Key) -> &'static str {
+fn zh(key: Key) -> &'static str {
     match key {
         Key::AppTitle => "Pearl",
         Key::NavHome => "首页",
@@ -363,7 +418,129 @@ pub fn t(key: Key) -> &'static str {
         Key::ShortcutsRowLyrics => "歌词区纯文本滚动，无逐字高亮",
         Key::PlaybackEmptyTitle => "未在播放",
         Key::PlaybackEmptyHint => "从首页或搜索选择一首歌开始播放",
+        Key::StateDetailsToggle => "诊断详情",
+        Key::StateNextStepPrefix => "下一步：",
+        Key::HomeEmptyHint => "还没有缓存内容。连接网络后点击「重试」加载首页。",
+        Key::HomeErrorBody => "无法加载首页内容。",
+        Key::HomeErrorNext => "检查网络或代理设置后点击「重试」。",
+        Key::ExploreEmptyTitle => "暂无内容",
+        Key::ExploreEmptyHint => "还没有可显示的探索内容。连接网络后点击「重试」。",
+        Key::ExploreErrorBody => "无法加载探索内容。",
+        Key::ExploreErrorNext => "稍后重试，或检查网络与代理设置。",
+        Key::SearchErrorTitle => "搜索失败",
+        Key::SearchErrorBody => "搜索请求没有成功完成。",
+        Key::SearchErrorNext => "检查网络后重试，或换一个关键词。",
+        Key::SearchNoResultsHint => "换一个关键词试试，或检查拼写。",
+        Key::SearchLoading => "正在搜索…",
+        Key::ExploreLoading => "正在加载探索…",
+        Key::DetailLoading => "正在加载详情…",
+        Key::DetailEmptyTitle => "暂无详情内容",
+        Key::DetailEmptyHint => "返回上一页，选择其他内容。",
+        Key::DetailErrorBody => "无法加载该详情页。",
+        Key::DetailErrorNext => "返回上一页或稍后重试。",
+        Key::LibraryLoading => "正在加载曲库…",
+        Key::LibraryEmptyHint => "去搜索或浏览喜欢的歌曲，登录后会自动同步到曲库。",
+        Key::LibraryErrorBody => "无法加载你的曲库。",
+        Key::LibraryErrorNext => "检查网络与登录状态后重试。",
+        Key::LanguageTitle => "语言 / Language",
+        Key::LanguageHint => "切换后立即生效：不重启、不丢队列与当前页面。",
+        Key::LanguageZh => "中文",
+        Key::LanguageEn => "English",
+        Key::StageLabelFmt => "阶段：{}",
+        Key::DataDirLabelFmt => "数据目录：{}",
+        Key::GlassParamsFmt => "{} · 模糊 {}px · 不透明度 {}%",
+        Key::PreviewHeadline => "Pearl 预览 · 正文",
+        Key::PreviewSecondary => "次要文字 Secondary",
+        Key::TrackCountFmt => "{} 首",
+        Key::PlaybackStatePaused => "已暂停",
+        Key::PlaybackStatePlaying => "播放中",
+        Key::ErrBgTaskPrefix => "后台任务失败：{}",
+        Key::DemoPlaybackError => "播放通道不可用",
+        Key::ContrastTextBg => "正文/背景",
+        Key::ContrastTextSurface => "正文/表面",
+        Key::ContrastSecondaryBg => "次要/背景",
+        Key::ContrastSecondarySurface => "次要/表面",
+        Key::DiagReasonOk => "连接正常。",
+        Key::DiagSuggestNone => "无。",
+        Key::DiagReasonTimeout => "连接超时或连接失败：目标或代理在限定时间内没有响应。",
+        Key::DiagSuggestTimeout => "检查代理是否在运行、地址与端口是否一致；也可以先切换到「跟随系统」或直连再试。",
+        Key::DiagReasonAuthFailed => "代理认证失败：用户名或密码不被接受。",
+        Key::DiagSuggestAuthFailed => "到「设置·网络与代理」重新填写账号密码并保存；确认代理账户仍然有效。",
+        Key::DiagReasonTls => "TLS 握手失败：证书或加密连接异常。",
+        Key::DiagSuggestTls => "检查系统日期时间；若经代理，确认代理支持 HTTPS 隧道（CONNECT）或换用 SOCKS5。",
+        Key::DiagReasonHttpRejected => "服务返回 HTTP 错误：连接已建立但被拒绝。",
+        Key::DiagSuggestHttpRejected => "稍后重试；若只在当前网络出现，尝试切换连接方式或代理节点。",
+        Key::DiagReasonDns => "域名解析失败：无法解析目标主机。",
+        Key::DiagSuggestDns => "检查 DNS 设置，或改用「跟随系统」/手动代理后再试。",
     }
+}
+
+/// UI language (zh-CN default; en-US table lives in `i18n_en.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Lang {
+    #[default]
+    Zh,
+    En,
+}
+
+impl Lang {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Zh => "zh",
+            Self::En => "en",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "zh" | "zh-cn" | "cn" | "中文" => Some(Self::Zh),
+            "en" | "en-us" | "english" => Some(Self::En),
+            _ => None,
+        }
+    }
+}
+
+static CURRENT_LANG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Current UI language (process-wide; boot restores it from Store `i18n.lang`).
+pub fn lang() -> Lang {
+    match CURRENT_LANG.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Lang::En,
+        _ => Lang::Zh,
+    }
+}
+
+pub fn set_lang(l: Lang) {
+    CURRENT_LANG.store(
+        match l {
+            Lang::Zh => 0,
+            Lang::En => 1,
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// Pure translation with explicit lookup (`en_lookup` returns None for missing
+/// keys → fall back to the default zh table; a raw key name is NEVER shown).
+pub fn translate_with(
+    l: Lang,
+    key: Key,
+    en_lookup: impl Fn(Key) -> Option<&'static str>,
+) -> &'static str {
+    match l {
+        Lang::Zh => zh(key),
+        Lang::En => en_lookup(key).unwrap_or_else(|| zh(key)),
+    }
+}
+
+/// Translate for an explicit language (no global state).
+pub fn t_lang(l: Lang, key: Key) -> &'static str {
+    translate_with(l, key, crate::i18n_en::lookup)
+}
+
+/// Translate a key in the current UI language.
+pub fn t(key: Key) -> &'static str {
+    t_lang(lang(), key)
 }
 
 pub fn status_label(status: NetworkStatus) -> &'static str {
@@ -395,12 +572,245 @@ pub fn state_tip(state: &NetworkState) -> String {
     }
 }
 
+/// Every key in declaration order (used by the i18n coverage test).
+pub const ALL: &[Key] = &[
+    Key::AppTitle,
+    Key::NavHome,
+    Key::NavExplore,
+    Key::NavLibrary,
+    Key::NavSearch,
+    Key::NavSettings,
+    Key::SearchPlaceholder,
+    Key::PlaybackPlaceholder,
+    Key::SidebarExpand,
+    Key::SidebarCollapse,
+    Key::PageHomeTitle,
+    Key::PageExploreTitle,
+    Key::PageExploreBody,
+    Key::PageLibraryTitle,
+    Key::PageLibraryBody,
+    Key::PageSearchTitle,
+    Key::PageSearchBody,
+    Key::HomeEmptyCache,
+    Key::HomeLoading,
+    Key::HomeRetry,
+    Key::HomeOfflineCache,
+    Key::HomeCachePrefix,
+    Key::HomeCacheSuffix,
+    Key::HomeErrorTitle,
+    Key::HomeShelfFallback,
+    Key::PageDetailTitle,
+    Key::PageDetailBody,
+    Key::WelcomeTitle,
+    Key::WelcomeBody,
+    Key::WelcomeRetry,
+    Key::WelcomeSetProxy,
+    Key::WelcomeBrowseCache,
+    Key::SettingsTitle,
+    Key::SettingsTabAccount,
+    Key::SettingsTabPlayback,
+    Key::SettingsTabAppearance,
+    Key::SettingsTabNetwork,
+    Key::SettingsTabAbout,
+    Key::SettingsPlaceholder,
+    Key::ModeDirect,
+    Key::ModeSystem,
+    Key::ModeManual,
+    Key::ManualKindSocks5,
+    Key::ManualKindHttp,
+    Key::ManualKindHttps,
+    Key::FieldAddress,
+    Key::FieldPort,
+    Key::FieldUsername,
+    Key::FieldPassword,
+    Key::AuthToggle,
+    Key::SavedCredHint,
+    Key::BtnSaveApply,
+    Key::BtnRetest,
+    Key::BtnCopyDiag,
+    Key::CopiedHint,
+    Key::SaveOk,
+    Key::SaveFailedPrefix,
+    Key::StatusLinePrefix,
+    Key::LocalWaiting,
+    Key::ProbingEllipsis,
+    Key::ExitIpPrefix,
+    Key::DiagTitle,
+    Key::DiagEmpty,
+    Key::DiagOk,
+    Key::DiagFail,
+    Key::DiagReasonPrefix,
+    Key::DiagSuggestPrefix,
+    Key::RulesTitle,
+    Key::RulesDefaultNote,
+    Key::RulePatternHint,
+    Key::RuleAdd,
+    Key::RuleDirect,
+    Key::RuleProxy,
+    Key::RuleDelete,
+    Key::DirectRuleRisk,
+    Key::NetworkBottomNote,
+    Key::ErrAddressRequired,
+    Key::ErrPortInvalid,
+    Key::ErrUsernameRequired,
+    Key::ErrSaveFailed,
+    Key::ErrNoStore,
+    Key::StatusLocal,
+    Key::StatusProbing,
+    Key::StatusOnline,
+    Key::StatusDegraded,
+    Key::TipNotProbed,
+    Key::TipProbing,
+    Key::TipConnected,
+    Key::TipAllProbesFailed,
+    Key::TipPartialFailure,
+    Key::TipProbeSkipped,
+    Key::TipEgressChanged,
+    Key::StoreErrorBanner,
+    Key::SecondInstanceExit,
+    Key::ExploreMoods,
+    Key::ExploreNewReleases,
+    Key::ExploreCharts,
+    Key::SearchHistory,
+    Key::SearchClearHistory,
+    Key::SearchNoResults,
+    Key::SearchHint,
+    Key::SongsSection,
+    Key::VideosSection,
+    Key::AlbumsSection,
+    Key::ArtistsSection,
+    Key::PlaylistsSection,
+    Key::ViewAll,
+    Key::DetailTracks,
+    Key::DetailArtistTop,
+    Key::DetailAlbums,
+    Key::DetailSingles,
+    Key::LibraryLoginTitle,
+    Key::LibraryLoginBody,
+    Key::LibraryLoginBtn,
+    Key::LoginComingLater,
+    Key::SessionExpiredBar,
+    Key::ReloginBtn,
+    Key::LibraryPlaylistsTitle,
+    Key::LibraryLikedTitle,
+    Key::LibraryEmpty,
+    Key::LibraryLoadingErr,
+    Key::PageNowPlayingTitle,
+    Key::PlaybackLoading,
+    Key::PlaybackFailedTitle,
+    Key::PlaybackFailedHint,
+    Key::PlaybackRetry,
+    Key::PlaybackOpenNetSettings,
+    Key::QueueDrawerTitle,
+    Key::QueueEmpty,
+    Key::PlayerPrev,
+    Key::PlayerNext,
+    Key::PlayerPlayPause,
+    Key::PlayerQueue,
+    Key::NowPlayingOpen,
+    Key::LyricsTitle,
+    Key::LyricsLoading,
+    Key::LyricsFail,
+    Key::CacheStale,
+    Key::PageLoadFailed,
+    Key::ImagePlaceholder,
+    Key::AppearanceThemeTitle,
+    Key::ThemeDarkGlass,
+    Key::ThemeLight,
+    Key::ThemeHighContrast,
+    Key::ThemeReducedMotion,
+    Key::ThemeReducedMotionHint,
+    Key::AppearanceGlassTitle,
+    Key::AppearanceGlassToggle,
+    Key::AppearanceGlassHint,
+    Key::AppearanceGlassOn,
+    Key::AppearanceGlassOffPrefix,
+    Key::AppearanceContrastTitle,
+    Key::GlassReasonHighContrast,
+    Key::GlassReasonUserOff,
+    Key::GlassReasonForcedFlat,
+    Key::GlassReasonSoftwareAdapter,
+    Key::AppearancePreviewTitle,
+    Key::NowPlayingBack,
+    Key::NowPlayingEmptyHint,
+    Key::NowPlayingQueueEmpty,
+    Key::NowPlayingCoverAlt,
+    Key::ShortcutsTitle,
+    Key::ShortcutsOpen,
+    Key::ShortcutsClose,
+    Key::ShortcutsRowSearch,
+    Key::ShortcutsRowNav,
+    Key::ShortcutsRowPlayPause,
+    Key::ShortcutsRowNextPrev,
+    Key::ShortcutsRowSettings,
+    Key::ShortcutsRowEsc,
+    Key::ShortcutsRowHelp,
+    Key::ShortcutsRowLyrics,
+    Key::PlaybackEmptyTitle,
+    Key::PlaybackEmptyHint,
+    Key::StateDetailsToggle,
+    Key::StateNextStepPrefix,
+    Key::HomeEmptyHint,
+    Key::HomeErrorBody,
+    Key::HomeErrorNext,
+    Key::ExploreEmptyTitle,
+    Key::ExploreEmptyHint,
+    Key::ExploreErrorBody,
+    Key::ExploreErrorNext,
+    Key::SearchErrorTitle,
+    Key::SearchErrorBody,
+    Key::SearchErrorNext,
+    Key::SearchNoResultsHint,
+    Key::SearchLoading,
+    Key::ExploreLoading,
+    Key::DetailLoading,
+    Key::DetailEmptyTitle,
+    Key::DetailEmptyHint,
+    Key::DetailErrorBody,
+    Key::DetailErrorNext,
+    Key::LibraryLoading,
+    Key::LibraryEmptyHint,
+    Key::LibraryErrorBody,
+    Key::LibraryErrorNext,
+    Key::LanguageTitle,
+    Key::LanguageHint,
+    Key::LanguageZh,
+    Key::LanguageEn,
+    Key::StageLabelFmt,
+    Key::DataDirLabelFmt,
+    Key::GlassParamsFmt,
+    Key::PreviewHeadline,
+    Key::PreviewSecondary,
+    Key::TrackCountFmt,
+    Key::PlaybackStatePaused,
+    Key::PlaybackStatePlaying,
+    Key::ErrBgTaskPrefix,
+    Key::DemoPlaybackError,
+    Key::ContrastTextBg,
+    Key::ContrastTextSurface,
+    Key::ContrastSecondaryBg,
+    Key::ContrastSecondarySurface,
+    Key::DiagReasonOk,
+    Key::DiagSuggestNone,
+    Key::DiagReasonTimeout,
+    Key::DiagSuggestTimeout,
+    Key::DiagReasonAuthFailed,
+    Key::DiagSuggestAuthFailed,
+    Key::DiagReasonTls,
+    Key::DiagSuggestTls,
+    Key::DiagReasonHttpRejected,
+    Key::DiagSuggestHttpRejected,
+    Key::DiagReasonDns,
+    Key::DiagSuggestDns,
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn key_texts_are_non_empty() {
+        set_lang(Lang::Zh);
         // Smoke-check a representative spread of keys including all new P1-G strings.
         let keys = [
             Key::NavSettings,
@@ -427,7 +837,28 @@ mod tests {
     }
 
     #[test]
+    fn english_table_covers_every_key_and_fallback_never_shows_raw_key() {
+        let mut missing = Vec::new();
+        for &k in ALL {
+            if crate::i18n_en::lookup(k).is_none() {
+                missing.push(format!("{k:?}"));
+            }
+            assert!(!t_lang(Lang::Zh, k).trim().is_empty(), "empty zh {k:?}");
+            assert!(!t_lang(Lang::En, k).trim().is_empty(), "empty en {k:?}");
+        }
+        assert!(missing.is_empty(), "missing en keys: {missing:?}");
+        // Missing-key fallback: en lookup returns None → default zh text, never the key name.
+        let fb = translate_with(Lang::En, Key::NavHome, |_| None);
+        assert_eq!(fb, zh(Key::NavHome));
+        assert_ne!(fb, "NavHome");
+        assert_eq!(t_lang(Lang::En, Key::NavHome), "Home");
+        assert_eq!(t_lang(Lang::Zh, Key::NavHome), "首页");
+        println!("I18N keys_total={} en_missing=0 fallback=PASS", ALL.len());
+    }
+
+    #[test]
     fn status_labels_are_chinese() {
+        set_lang(Lang::Zh);
         assert_eq!(status_label(NetworkStatus::Local), "本地");
         assert_eq!(status_label(NetworkStatus::Online), "在线");
         assert_eq!(status_label(NetworkStatus::Degraded), "离线");

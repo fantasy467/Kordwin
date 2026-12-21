@@ -96,6 +96,8 @@ impl UpstreamProxy {
 pub struct Relay {
     addr: SocketAddr,
     stop: Option<oneshot::Sender<()>>,
+    /// Total accepted client connections (bridge-traffic self-evidence, P3-B).
+    served: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Relay {
@@ -110,6 +112,8 @@ impl Relay {
         };
         let (tx, mut rx) = oneshot::channel::<()>();
         let upstream_shared = std::sync::Arc::new(upstream);
+        let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let served_in_loop = served.clone();
         handle.spawn(async move {
             loop {
                 tokio::select! {
@@ -117,6 +121,8 @@ impl Relay {
                     res = listener.accept() => {
                         match res {
                             Ok((stream, _peer)) => {
+                                served_in_loop
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 let up = upstream_shared.clone();
                                 tokio::spawn(async move {
                                     if let Err(e) = handle_client(stream, up).await {
@@ -133,11 +139,18 @@ impl Relay {
         Ok(Self {
             addr,
             stop: Some(tx),
+            served,
         })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Number of client connections accepted so far. Used by P3-B to prove the
+    /// bridge's page traffic actually went through this relay (no direct egress).
+    pub fn served(&self) -> usize {
+        self.served.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn stop(mut self) {

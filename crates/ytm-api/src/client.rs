@@ -1,0 +1,480 @@
+//! InnerTube WEB_REMIX client. All outbound traffic goes through `pearl_proxy::Egress`.
+
+use crate::error::ApiError;
+use crate::models::{
+    AlbumDetail, ArtistDetail, HomePage, LibraryPage, PlayerData, PlaylistDetail, SearchResults,
+};
+use crate::parse;
+use pearl_proxy::Egress;
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+pub const WEB_REMIX_CLIENT_NAME: &str = "WEB_REMIX";
+/// InnerTube numeric client id for WEB_REMIX (X-YouTube-Client-Name).
+pub const WEB_REMIX_CLIENT_NAME_ID: &str = "67";
+/// Fixed client version confirmed from the live bootstrap response (2026-12-19).
+pub const WEB_REMIX_CLIENT_VERSION: &str = "1.20261213.16.00";
+/// Public WEB_REMIX web key (not a secret); override via `ClientConfig::api_key`.
+pub const WEB_REMIX_WEB_KEY: &str = "AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30";
+pub const DEFAULT_HL: &str = "zh-CN";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientConfig {
+    pub api_key: String,
+    pub client_version: String,
+    pub hl: String,
+    pub visitor_data: Option<String>,
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        Self {
+            api_key: WEB_REMIX_WEB_KEY.to_string(),
+            client_version: WEB_REMIX_CLIENT_VERSION.to_string(),
+            hl: DEFAULT_HL.to_string(),
+            visitor_data: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchFilter {
+    All,
+    Songs,
+    Albums,
+    Artists,
+    Playlists,
+}
+
+impl SearchFilter {
+    /// InnerTube filter params (sent as `params` in the search body).
+    pub fn params(self) -> Option<&'static str> {
+        match self {
+            SearchFilter::All => None,
+            SearchFilter::Songs => Some("EgWKAQIIAWoMEA4QChADEAQQCAMDCCgD"),
+            SearchFilter::Albums => Some("EgWKAQIYAWoMEA4QChADEAQQCAMDCCgD"),
+            SearchFilter::Artists => Some("EgWKAQIgAWoMEA4QChADEAQQCAMDCCgD"),
+            SearchFilter::Playlists => Some("EgWKAQIoAWoMEA4QChADEAQQCAMDCCgD"),
+        }
+    }
+}
+
+/// Signed-in session attached to the client. The cookie header is exported by
+/// the app from `CookieJar` for `music.youtube.com`; values are never logged.
+#[derive(Clone)]
+pub struct Session {
+    pub cookie_header: String,
+    pub sapisid: String,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("cookie_header", &"<redacted>")
+            .field("sapisid", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Clone)]
+pub struct YtmClient {
+    egress: Arc<Egress>,
+    cfg: ClientConfig,
+    session: Option<Session>,
+}
+
+impl YtmClient {
+    pub fn new(egress: Arc<Egress>, cfg: ClientConfig) -> Self {
+        Self {
+            egress,
+            cfg,
+            session: None,
+        }
+    }
+
+    /// Attach a signed-in session (cookie header + SAPISID for SAPISIDHASH).
+    pub fn set_session(&mut self, session: Session) {
+        self.session = Some(session);
+    }
+
+    /// Detach the session (anonymous mode).
+    pub fn clear_session(&mut self) {
+        self.session = None;
+    }
+
+    pub fn has_session(&self) -> bool {
+        self.session.is_some()
+    }
+
+    pub fn config(&self) -> &ClientConfig {
+        &self.cfg
+    }
+
+    pub fn visitor_data(&self) -> Option<&str> {
+        self.cfg.visitor_data.as_deref()
+    }
+
+    fn context(&self) -> Value {
+        let mut client = json!({
+            "clientName": WEB_REMIX_CLIENT_NAME,
+            "clientVersion": self.cfg.client_version,
+            "hl": self.cfg.hl,
+        });
+        if let Some(v) = self.cfg.visitor_data.as_deref().filter(|s| !s.is_empty()) {
+            client["visitorData"] = json!(v);
+        }
+        json!({
+            "client": client,
+            "user": { "lockedSafetyMode": false },
+            "request": { "useSsl": true }
+        })
+    }
+
+    fn endpoint_url(&self, endpoint: &str) -> String {
+        format!(
+            "https://music.youtube.com/youtubei/v1/{}?prettyPrint=false&key={}",
+            endpoint, self.cfg.api_key
+        )
+    }
+
+    async fn post(&self, endpoint: &str, mut body: Value) -> Result<Value, ApiError> {
+        if let Some(map) = body.as_object_mut() {
+            map.insert("context".to_string(), self.context());
+        }
+        let url = self.endpoint_url(endpoint);
+        let mut headers: Vec<(&str, &str)> = vec![
+            ("X-YouTube-Client-Name", WEB_REMIX_CLIENT_NAME_ID),
+            ("X-YouTube-Client-Version", &self.cfg.client_version),
+            ("Origin", "https://music.youtube.com"),
+            ("Referer", "https://music.youtube.com/"),
+        ];
+        if let Some(v) = self.cfg.visitor_data.as_deref() {
+            if !v.is_empty() {
+                headers.push(("X-Goog-Visitor-Id", v));
+            }
+        }
+        // Signed-in session: Cookie header + SAPISIDHASH (timestamp computed
+        // per request). Values are never logged.
+        let auth_value;
+        let cookie_value;
+        if let Some(sess) = &self.session {
+            if let Some(h) = pearl_ytm_auth::sapisidhash(&sess.sapisid) {
+                auth_value = format!("SAPISIDHASH {}", h);
+                headers.push(("Authorization", &auth_value));
+                headers.push(("X-Goog-AuthUser", "0"));
+            }
+            cookie_value = sess.cookie_header.clone();
+            headers.push(("Cookie", &cookie_value));
+        }
+        let (status, text) = self
+            .egress
+            .post_json(&url, &body, &headers)
+            .await
+            .map_err(|e| classify_transport_error(&format!("{e:#}")))?;
+        map_http_status(status)?;
+        parse_json_body(&text)
+    }
+
+    /// Fetch https://music.youtube.com/ HTML through Egress and extract `VISITOR_DATA`.
+    /// Stored in `ClientConfig::visitor_data` for subsequent requests.
+    /// Fallback (D21-6①): when the bootstrap HTML carries no VISITOR_DATA
+    /// (e.g. datacenter egress IPs get a stripped page), a locally generated
+    /// synthetic visitor id fills `context.client.visitorData` instead of
+    /// failing the session — signed-in browse then no longer 400s on the
+    /// missing field.
+    pub async fn bootstrap_visitor(&mut self) -> Result<String, ApiError> {
+        let (status, html) = self
+            .egress
+            .get_text("https://music.youtube.com/")
+            .await
+            .map_err(|e| classify_transport_error(&format!("{e:#}")))?;
+        if status == 401 || status == 407 {
+            return Err(ApiError::Auth);
+        }
+        if !(200..300).contains(&status) {
+            return Err(ApiError::Http(status));
+        }
+        let vis = visitor_or_fallback(extract_visitor_data(&html));
+        log::info!(
+            "visitor data source={} len={}",
+            if extract_visitor_data(&html).is_some() {
+                "bootstrap"
+            } else {
+                "local-fallback"
+            },
+            vis.len()
+        );
+        self.cfg.visitor_data = Some(vis.clone());
+        Ok(vis)
+    }
+
+    pub async fn browse_home(&self) -> Result<HomePage, ApiError> {
+        let v = self
+            .post("browse", json!({ "browseId": "FEmusic_home" }))
+            .await?;
+        Ok(parse::parse_home(&v))
+    }
+
+    pub async fn browse_explore(&self) -> Result<HomePage, ApiError> {
+        let v = self
+            .post("browse", json!({ "browseId": "FEmusic_explore" }))
+            .await?;
+        Ok(parse::parse_explore(&v))
+    }
+
+    pub async fn search(&self, query: &str) -> Result<SearchResults, ApiError> {
+        self.search_with(query, SearchFilter::All).await
+    }
+
+    pub async fn search_with(
+        &self,
+        query: &str,
+        filter: SearchFilter,
+    ) -> Result<SearchResults, ApiError> {
+        let mut body = json!({ "query": query });
+        if let Some(p) = filter.params() {
+            body["params"] = json!(p);
+        }
+        let v = self.post("search", body).await?;
+        Ok(parse::parse_search(&v))
+    }
+
+    pub async fn album(&self, browse_id: &str) -> Result<AlbumDetail, ApiError> {
+        let v = self
+            .post("browse", json!({ "browseId": browse_id }))
+            .await?;
+        Ok(parse::parse_album(&v, browse_id))
+    }
+
+    pub async fn playlist(&self, browse_id: &str) -> Result<PlaylistDetail, ApiError> {
+        let v = self
+            .post("browse", json!({ "browseId": browse_id }))
+            .await?;
+        Ok(parse::parse_playlist(&v, browse_id))
+    }
+
+    pub async fn artist(&self, browse_id: &str) -> Result<ArtistDetail, ApiError> {
+        let v = self
+            .post("browse", json!({ "browseId": browse_id }))
+            .await?;
+        Ok(parse::parse_artist(&v, browse_id))
+    }
+
+    /// Signed-in personal library browse (playlists + liked songs).
+    /// A 401 surfaces as `ApiError::Auth` → the app maps it to `Expired`.
+    pub async fn library(&self) -> Result<LibraryPage, ApiError> {
+        let v = self
+            .post("browse", json!({ "browseId": "FEmusic_library_corpus" }))
+            .await?;
+        Ok(parse::parse_library(&v))
+    }
+
+    /// `player` request (P0 spike recipe, D13 table row C): session cookies +
+    /// SAPISIDHASH (already attached by `post` when a session is set) +
+    /// visitorData + `signatureTimestamp` (STS from youtube.com). Anonymous
+    /// requests are allowed but typically return LOGIN_REQUIRED.
+    pub async fn player(&self, video_id: &str) -> Result<PlayerData, ApiError> {
+        let sts = self.fetch_sts().await.unwrap_or(None);
+        let mut body = self.context();
+        body["videoId"] = json!(video_id);
+        let mut cpc = json!({ "html5Preference": "HTML5_PREF_WANTS" });
+        if let Some(v) = sts {
+            cpc["signatureTimestamp"] = json!(v);
+        }
+        body["playbackContext"] = json!({ "contentPlaybackContext": cpc });
+        let v = self.post("player", body).await?;
+        Ok(parse::parse_player(&v))
+    }
+
+    /// Lyrics via the `next` endpoint (lyrics tab) + `browse` (P3-G).
+    /// Returns `Ok(None)` when the track has no lyrics entry (hide entry).
+    pub async fn lyrics(&self, video_id: &str) -> Result<Option<crate::models::Lyrics>, ApiError> {
+        let mut body = self.context();
+        body["videoId"] = json!(video_id);
+        let v = self.post("next", body).await?;
+        let Some(browse_id) = parse::extract_lyrics_browse_id(&v) else {
+            return Ok(None); // no lyrics tab for this track
+        };
+        let v2 = self
+            .post("browse", json!({ "browseId": browse_id }))
+            .await?;
+        Ok(Some(parse::parse_lyrics(&v2)))
+    }
+
+    /// Fetch `"STS":<n>` from youtube.com (signatureTimestamp for `player`).
+    async fn fetch_sts(&self) -> Result<Option<u64>, ApiError> {
+        let (status, html) = self
+            .egress
+            .get_text("https://www.youtube.com/")
+            .await
+            .map_err(|e| classify_transport_error(&format!("{e:#}")))?;
+        if !(200..300).contains(&status) {
+            return Ok(None);
+        }
+        Ok(extract_sts(&html))
+    }
+}
+
+// ---------- pure classification helpers (unit-testable without network) ----------
+
+pub fn map_http_status(status: u16) -> Result<(), ApiError> {
+    if status == 401 || status == 407 {
+        return Err(ApiError::Auth);
+    }
+    if (200..300).contains(&status) {
+        Ok(())
+    } else {
+        Err(ApiError::Http(status))
+    }
+}
+
+pub fn classify_transport_error(message: &str) -> ApiError {
+    ApiError::Network(message.to_string())
+}
+
+pub fn parse_json_body(text: &str) -> Result<Value, ApiError> {
+    serde_json::from_str(text).map_err(|e| ApiError::Parse(e.to_string()))
+}
+
+/// Extract the `signatureTimestamp` (STS) from youtube.com bootstrap HTML.
+pub fn extract_sts(html: &str) -> Option<u64> {
+    let idx = html.find("\"STS\":")? + 6;
+    let rest = &html[idx..];
+    let digits: String = rest
+        .chars()
+        .skip_while(|c| c.is_whitespace())
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse().ok()
+}
+
+pub fn extract_visitor_data(html: &str) -> Option<String> {
+    let needle = "\"VISITOR_DATA\":\"";
+    let idx = html.find(needle)? + needle.len();
+    let rest = &html[idx..];
+    let end = rest.find('"')?;
+    let v = &rest[..end];
+    if v.is_empty() {
+        None
+    } else {
+        Some(v.to_string())
+    }
+}
+
+/// Locally generated synthetic `visitorData` (D21-6① fallback). Shape mirrors
+/// YouTube's bootstrap value (base64-ish protobuf blob, URL-encoded padding)
+/// so `context.client.visitorData` is structurally valid. Contains no personal
+/// data — it is a per-process random identifier, not a credential.
+pub fn generate_visitor_data() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x5eed_1234_5678_9abc);
+    // Splitmix-style scramble to decorrelate same-instant spawns.
+    let mut z = nanos.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    // 16 bytes → base64 (~22 chars) + URL-encoded padding, like the real value.
+    let mut bytes = z.to_le_bytes().to_vec();
+    bytes.extend_from_slice(&nanos.to_le_bytes());
+    let b64 = {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::with_capacity(24);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[(n >> 18) as usize & 63] as char);
+            out.push(TABLE[(n >> 12) as usize & 63] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[(n >> 6) as usize & 63] as char);
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[n as usize & 63] as char);
+            }
+        }
+        out
+    };
+    format!("Cgt{b64}%3D%3D")
+}
+
+/// D21-6① fallback selector: use the bootstrapped value when present,
+/// otherwise the locally generated synthetic id (never empty).
+pub fn visitor_or_fallback(extracted: Option<String>) -> String {
+    extracted
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(generate_visitor_data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn web_key_and_version_are_centralized_constants() {
+        assert_eq!(WEB_REMIX_CLIENT_NAME, "WEB_REMIX");
+        assert_eq!(WEB_REMIX_CLIENT_NAME_ID, "67");
+        assert_eq!(WEB_REMIX_CLIENT_VERSION, "1.20261213.16.00");
+        assert_eq!(WEB_REMIX_WEB_KEY, "AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30");
+        let cfg = ClientConfig::default();
+        assert_eq!(cfg.hl, "zh-CN");
+        assert!(cfg.visitor_data.is_none());
+        assert_eq!(cfg.api_key, WEB_REMIX_WEB_KEY);
+        // Config override is possible for the public web key.
+        let custom = ClientConfig {
+            api_key: "custom-key".into(),
+            ..Default::default()
+        };
+        assert_eq!(custom.api_key, "custom-key");
+    }
+
+    #[test]
+    fn extracts_visitor_data_from_bootstrap_html() {
+        let html = r#"<script>window.ytcfg={"VISITOR_DATA":"CgtTOKEN123","X":1}</script>"#;
+        assert_eq!(extract_visitor_data(html).as_deref(), Some("CgtTOKEN123"));
+        assert_eq!(extract_visitor_data("no visitor here"), None);
+        assert_eq!(extract_visitor_data(r#""VISITOR_DATA":"""#), None);
+    }
+
+    #[test]
+    fn extracts_sts_from_youtube_html() {
+        let html = r#"window.ytcfg = {"STS": 20261, "x": 1}"#;
+        assert_eq!(extract_sts(html), Some(20261));
+        assert_eq!(extract_sts("no sts here"), None);
+        assert_eq!(extract_sts("\"STS\":\"\""), None);
+    }
+
+    #[test]
+    fn visitor_fallback_covers_missing_bootstrap_value() {
+        // Bootstrapped value wins.
+        assert_eq!(
+            visitor_or_fallback(Some("CgtRealValue%3D".into())),
+            "CgtRealValue%3D"
+        );
+        // Missing / blank bootstrap → local synthetic (non-empty, prefixed).
+        let fb = visitor_or_fallback(None);
+        assert!(fb.starts_with("Cgt") && fb.len() > 20, "shape: {fb}");
+        let fb_blank = visitor_or_fallback(Some("   ".into()));
+        assert!(fb_blank.starts_with("Cgt") && fb_blank.len() > 20);
+        // Two fallbacks differ (per-process randomness).
+        assert_ne!(generate_visitor_data(), generate_visitor_data());
+        println!("VISITOR_FALLBACK shape_ok len={}", fb.len());
+    }
+
+    #[test]
+    fn search_filter_params_are_present_for_categories() {
+        assert!(SearchFilter::All.params().is_none());
+        for f in [
+            SearchFilter::Songs,
+            SearchFilter::Albums,
+            SearchFilter::Artists,
+            SearchFilter::Playlists,
+        ] {
+            assert!(!f.params().unwrap().is_empty());
+        }
+    }
+}

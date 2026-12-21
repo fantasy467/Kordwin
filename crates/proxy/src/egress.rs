@@ -192,6 +192,67 @@ fn build_proxy(
     Ok(proxy)
 }
 
+impl Egress {
+    /// POST JSON through the single egress controller (ytm-api uses this for InnerTube).
+    pub async fn post_json(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+        headers: &[(&str, &str)],
+    ) -> anyhow::Result<(u16, String)> {
+        let parsed = url::Url::parse(url)
+            .with_context(|| format!("invalid url {}", redact_url_userinfo(url)))?;
+        let host = parsed.host_str().unwrap_or("").to_string();
+        let is_direct = self.host_is_direct(&host) || self.proxy.is_none();
+        let client = if is_direct {
+            &self.direct
+        } else {
+            self.proxy.as_ref().unwrap()
+        };
+        let mut req = client
+            .post(parsed.clone())
+            .header("Content-Type", "application/json");
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let req = req.json(body);
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                if !is_direct && self.config.allow_direct_fallback {
+                    let mut req = self
+                        .direct
+                        .post(parsed.clone())
+                        .header("Content-Type", "application/json");
+                    for (k, v) in headers {
+                        req = req.header(*k, *v);
+                    }
+                    return match req.json(body).send().await {
+                        Ok(r) => {
+                            let status = r.status().as_u16();
+                            let text = r.text().await.unwrap_or_default();
+                            Ok((status, text))
+                        }
+                        Err(e) => Err(anyhow!("egress post failed for {host}: {e}")),
+                    };
+                }
+                return Err(anyhow!("egress post failed for {host}: {e}"));
+            }
+        };
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        Ok((status, text))
+    }
+
+    /// GET a text body through the single egress controller (bootstrap HTML, diagnostics).
+    pub async fn get_text(&self, url: &str) -> anyhow::Result<(u16, String)> {
+        let resp = self.get(url).await?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        Ok((status, text))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExitIpOutcome {
     pub ip: String,

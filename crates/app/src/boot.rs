@@ -6,6 +6,9 @@ use std::time::Instant;
 
 pub const PROXY_CONFIG_KEY: &str = "proxy.config";
 pub const WELCOME_DONE_KEY: &str = "welcome.done";
+pub const HOME_CACHE_KEY: &str = "home";
+pub const EXPLORE_CACHE_KEY: &str = "explore";
+pub const LIBRARY_CACHE_KEY: &str = "library";
 
 pub struct Boot {
     pub data_dir: PathBuf,
@@ -18,6 +21,14 @@ pub struct Boot {
     pub proxy_config_error: Option<String>,
     pub welcome_done: bool,
     pub t_db_open_ms: f64,
+    pub cached_home: Option<(ytm_api::HomePage, i64)>,
+    pub visitor_data: Option<String>,
+    /// Signed-in cookie header for music.youtube.com (from the cookie store).
+    /// Value never logged. `None` = anonymous.
+    pub session_cookie_header: Option<String>,
+    /// SAPISID extracted from the jar (needed for SAPISIDHASH).
+    pub session_sapisid: Option<String>,
+    pub cached_library: Option<(ytm_api::LibraryPage, i64)>,
 }
 
 /// One-time startup work (before any UI frame): dirs, logging, single-instance lock,
@@ -46,6 +57,11 @@ pub fn boot(data_dir: PathBuf) -> Boot {
             proxy_config_error: None,
             welcome_done: true,
             t_db_open_ms: 0.0,
+            cached_home: None,
+            visitor_data: None,
+            session_cookie_header: None,
+            session_sapisid: None,
+            cached_library: None,
         };
     }
 
@@ -64,6 +80,34 @@ pub fn boot(data_dir: PathBuf) -> Boot {
     let mut proxy_doc = ProxyConfigDoc::new(Default::default());
     let mut proxy_config_error = None;
     let mut welcome_done = false;
+    let mut cached_home = None;
+    let mut visitor_data = None;
+    let mut session_cookie_header = None;
+    let mut session_sapisid = None;
+    let mut cached_library = None;
+
+    // Cookie store (P2-G): read the jar; values are never logged.
+    let cookie_store = pearl_ytm_auth::default_store(&data_dir).ok();
+    if let Some(cs) = &cookie_store {
+        match cs.load() {
+            Ok(jar) if !jar.is_empty() => {
+                let header = jar.export_for_domain("music.youtube.com");
+                let sapisid = jar
+                    .value("music.youtube.com", "SAPISID")
+                    .map(|s| s.to_string());
+                if !header.is_empty() {
+                    session_cookie_header = Some(header);
+                }
+                session_sapisid = sapisid;
+                log::info!("cookie jar loaded cookies={}", jar.len());
+            }
+            Ok(_) => {}
+            Err(e) => {
+                log::warn!("cookie store load failed: {e:#}");
+            }
+        }
+    }
+
     if let Some(s) = &store {
         match s.get(PROXY_CONFIG_KEY) {
             Ok(Some(raw)) => match serde_json::from_str::<ProxyConfigDoc>(&raw) {
@@ -85,6 +129,17 @@ pub fn boot(data_dir: PathBuf) -> Boot {
             .flatten()
             .map(|v| v == "1")
             .unwrap_or(false);
+        if let Ok(Some(page)) = s.get_page(HOME_CACHE_KEY) {
+            if let Ok(parsed) = serde_json::from_str::<ytm_api::HomePage>(&page.json) {
+                cached_home = Some((parsed, page.fetched_at));
+            }
+        }
+        if let Ok(Some(page)) = s.get_page(LIBRARY_CACHE_KEY) {
+            if let Ok(parsed) = serde_json::from_str::<ytm_api::LibraryPage>(&page.json) {
+                cached_library = Some((parsed, page.fetched_at));
+            }
+        }
+        visitor_data = s.get_meta("visitor_data").ok().flatten();
     }
 
     Boot {
@@ -97,6 +152,11 @@ pub fn boot(data_dir: PathBuf) -> Boot {
         proxy_config_error,
         welcome_done,
         t_db_open_ms,
+        cached_home,
+        visitor_data,
+        session_cookie_header,
+        session_sapisid,
+        cached_library,
     }
 }
 

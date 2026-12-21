@@ -29,7 +29,26 @@ impl SettingsTab {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetailKind {
+    Album,
+    Playlist,
+    Artist,
+    Track,
+}
+
+impl DetailKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DetailKind::Album => "album",
+            DetailKind::Playlist => "playlist",
+            DetailKind::Artist => "artist",
+            DetailKind::Track => "track",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Route {
     #[default]
     Home,
@@ -37,16 +56,21 @@ pub enum Route {
     Library,
     Search,
     Settings(SettingsTab),
+    Detail(DetailKind, String),
+    /// Minimal now-playing page (P3-C): cover / title / artists / progress.
+    NowPlaying,
 }
 
 impl Route {
-    pub fn nav_label_key(self) -> Key {
+    pub fn nav_label_key(&self) -> Key {
         match self {
             Route::Home => Key::NavHome,
             Route::Explore => Key::NavExplore,
             Route::Library => Key::NavLibrary,
             Route::Search => Key::NavSearch,
             Route::Settings(_) => Key::NavSettings,
+            Route::Detail(..) => Key::PageDetailTitle,
+            Route::NowPlaying => Key::PageNowPlayingTitle,
         }
     }
 }
@@ -75,21 +99,21 @@ impl Default for ShellState {
 
 impl ShellState {
     pub fn route(&self) -> Route {
-        self.route
+        self.route.clone()
     }
 
     pub fn navigate(&mut self, route: Route) {
         if route == self.route {
             return;
         }
-        self.back_stack.push(self.route);
+        self.back_stack.push(self.route.clone());
         self.forward_stack.clear();
         self.route = route;
     }
 
     pub fn back(&mut self) -> bool {
         if let Some(prev) = self.back_stack.pop() {
-            self.forward_stack.push(self.route);
+            self.forward_stack.push(self.route.clone());
             self.route = prev;
             true
         } else {
@@ -99,7 +123,7 @@ impl ShellState {
 
     pub fn forward(&mut self) -> bool {
         if let Some(next) = self.forward_stack.pop() {
-            self.back_stack.push(self.route);
+            self.back_stack.push(self.route.clone());
             self.route = next;
             true
         } else {

@@ -16,7 +16,18 @@ struct Args {
     auto_close_ms: Option<u64>,
     data_dir: Option<PathBuf>,
     screen: Option<String>,
+    route_value: Option<String>,
+    detail_kind: Option<String>,
     perf_report: Option<PathBuf>,
+    /// Standalone login window (child-process mode): opens the wry login
+    /// window, exports cookies to the store, prints the outcome, exits.
+    login_window: bool,
+    /// P3-B bridge child-process mode: URL (or --bridge-fixture for the
+    /// local stand-in page) + local relay address; stdio JSON protocol.
+    bridge_url: Option<String>,
+    bridge_fixture: bool,
+    bridge_relay: Option<String>,
+    bridge_visible: bool,
 }
 
 fn parse_args() -> Args {
@@ -29,7 +40,14 @@ fn parse_args() -> Args {
             "--auto-close-ms" => args.auto_close_ms = it.next().and_then(|v| v.parse().ok()),
             "--data-dir" => args.data_dir = it.next().map(PathBuf::from),
             "--screen" => args.screen = it.next(),
+            "--route-value" => args.route_value = it.next(),
+            "--detail-kind" => args.detail_kind = it.next(),
             "--perf-report" => args.perf_report = it.next().map(PathBuf::from),
+            "--login-window" => args.login_window = true,
+            "--bridge-url" => args.bridge_url = it.next(),
+            "--bridge-fixture" => args.bridge_fixture = true,
+            "--bridge-relay" => args.bridge_relay = it.next(),
+            "--bridge-visible" => args.bridge_visible = true,
             _ => {}
         }
     }
@@ -72,6 +90,34 @@ impl ShellApp {
                 ui.form.auth_on = true;
                 ui.form.username = "pearl".into();
             }
+            Some("explore") => {
+                ui.show_welcome = false;
+                ui.state.navigate(Route::Explore);
+            }
+            Some("search") => {
+                ui.show_welcome = false;
+                ui.state.navigate(Route::Search);
+                if let Some(q) = &args.route_value {
+                    ui.search.input = q.clone();
+                    ui.search.debounce_at = Some(Instant::now() + Duration::from_millis(50));
+                }
+            }
+            Some("library") => {
+                ui.show_welcome = false;
+                ui.state.navigate(Route::Library);
+            }
+            Some("detail") => {
+                ui.show_welcome = false;
+                let kind = match args.detail_kind.as_deref() {
+                    Some("album") => pearl_app::shell::DetailKind::Album,
+                    Some("artist") => pearl_app::shell::DetailKind::Artist,
+                    Some("track") => pearl_app::shell::DetailKind::Track,
+                    _ => pearl_app::shell::DetailKind::Playlist,
+                };
+                if let Some(id) = &args.route_value {
+                    ui.state.navigate(Route::Detail(kind, id.clone()));
+                }
+            }
             Some("welcome") | None => {}
             _ => {}
         }
@@ -90,27 +136,35 @@ impl ShellApp {
     }
 
     fn write_perf_if_ready(&mut self) {
-        if self.perf_written {
-            return;
-        }
         let (Some(t_first), Some(t_inter)) = (self.ui.t_first_frame_ms, self.ui.t_interactive_ms)
         else {
             return;
         };
+        let f = |v: Option<f64>| v.unwrap_or(0.0);
         let text = format!(
-            "t_first_frame_ms={:.2}\nt_interactive_ms={:.2}\nt_db_open_ms={:.2}\nt_proxy_init_ms={:.2}\n",
-            t_first, t_inter, self.ui.t_db_open_ms, self.ui.t_proxy_init_ms
+            "t_first_frame_ms={:.2}\nt_interactive_ms={:.2}\nt_db_open_ms={:.2}\nt_proxy_init_ms={:.2}\n\
+             t_home_content_ms={:.2}\nt_page_cached_ms={:.2}\nt_page_network_ms={:.2}\nt_list_frame_ms={:.2}\n",
+            t_first,
+            t_inter,
+            self.ui.t_db_open_ms,
+            self.ui.t_proxy_init_ms,
+            f(self.ui.t_home_content_ms),
+            f(self.ui.t_page_cached_ms),
+            f(self.ui.t_page_network_ms),
+            f(self.ui.last_list_frame_ms),
         );
-        if std::env::var("PEARL_PERF").ok().as_deref() == Some("1") {
-            eprint!("{text}");
-        }
+        // Only write to the file (no stderr spam); rewritten each frame so late
+        // page/list metrics are captured before auto-close.
         if let Some(path) = &self.perf_path {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
             let _ = std::fs::write(path, text);
+            self.perf_written = true;
+        } else if std::env::var("PEARL_PERF").ok().as_deref() == Some("1") && !self.perf_written {
+            eprint!("{text}");
+            self.perf_written = true;
         }
-        self.perf_written = true;
     }
 
     fn handle_screenshot(&mut self, ctx: &egui::Context) {
@@ -149,7 +203,10 @@ impl eframe::App for ShellApp {
         } else {
             ctx.input(|i| i.viewport().close_requested())
         };
-        if should_close {
+        let perf_wait = (self.perf_path.is_some() || std::env::var("PEARL_PERF").is_ok())
+            && !self.perf_written
+            && elapsed <= Duration::from_secs(20);
+        if should_close && !perf_wait {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if self.ui.pending_save
@@ -180,6 +237,25 @@ fn save_color_image_png(path: &std::path::Path, img: &egui::ColorImage) -> anyho
     Ok(())
 }
 
+/// Login window child-process flow: local fixture page (sandbox) exports the
+/// cookie jar over IPC, written to the CookieStore. Outcome is printed without
+/// cookie values. Real Google login stays a G2 manual check.
+fn run_login_flow(data_dir: &std::path::Path) -> anyhow::Result<()> {
+    use std::sync::Arc;
+    let store = Arc::new(pearl_ytm_auth::LinuxCookieStore::new(data_dir));
+    let opts = pearl_ytm_auth::login_window::LoginOptions::default();
+    match pearl_ytm_auth::login_window::run_login_window(store, opts) {
+        Ok(outcome) => {
+            println!("LOGIN_WINDOW_OUTCOME={outcome:?}");
+            Ok(())
+        }
+        Err(e) => {
+            println!("LOGIN_WINDOW_OUTCOME=ERROR");
+            Err(e)
+        }
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let process_start = Instant::now();
     let args = parse_args();
@@ -187,6 +263,26 @@ fn main() -> anyhow::Result<()> {
         std::env::set_var("PEARL_DATA_DIR", dir);
     }
     let data_dir = pearl_core::paths::data_dir();
+    // Standalone login window child-process mode: no instance lock, no DB, no
+    // egui loop (avoids tao/eframe event-loop conflicts in the same process).
+    if args.login_window {
+        return run_login_flow(&data_dir);
+    }
+    // P3-B bridge child-process mode (stdio JSON protocol; main-thread wry).
+    if args.bridge_fixture || args.bridge_url.is_some() {
+        let relay = args
+            .bridge_relay
+            .ok_or_else(|| anyhow::anyhow!("--bridge-window needs --bridge-relay host:port"))?;
+        let args_p = pearl_engine::bridge_process::BridgeArgs {
+            url: args.bridge_url.clone(),
+            fixture: args.bridge_fixture,
+            relay_addr: relay
+                .parse()
+                .map_err(|_| anyhow::anyhow!("bad --bridge-relay address"))?,
+            visible: args.bridge_visible,
+        };
+        return pearl_engine::bridge_process::run_bridge_process(&args_p);
+    }
     let boot = boot::boot(data_dir);
     if boot.instance_lock.is_none() {
         println!("{}", t(Key::SecondInstanceExit));
@@ -211,7 +307,14 @@ fn main() -> anyhow::Result<()> {
         auto_close_ms: args.auto_close_ms,
         data_dir: args.data_dir.clone(),
         screen: args.screen.clone(),
+        route_value: args.route_value.clone(),
+        detail_kind: args.detail_kind.clone(),
         perf_report: args.perf_report.clone(),
+        login_window: false,
+        bridge_url: None,
+        bridge_fixture: false,
+        bridge_relay: None,
+        bridge_visible: false,
     };
     let res = eframe::run_native(
         t(Key::AppTitle),

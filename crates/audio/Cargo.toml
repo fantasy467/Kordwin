@@ -1,0 +1,14 @@
+[package]
+name = "pearl-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+symphonia.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Media Foundation via the typed  crate (windows-sys 0.59 has no MF).
+windows = { version = "0.58", features = ["Win32_Media_MediaFoundation", "Win32_Foundation", "Win32_System_Com"] }

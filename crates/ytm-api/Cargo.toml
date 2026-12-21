@@ -1,0 +1,24 @@
+[package]
+name = "ytm-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+sha2.workspace = true
+image.workspace = true
+pearl-proxy = { path = "../proxy" }
+pearl-store = { path = "../store" }
+pearl-ytm-auth = { path = "../ytm-auth" }
+
+# One-shot online library recheck (D20-4, temporary tool).
+[[example]]
+name = "library_recheck"
+required-features = []
+
+[dev-dependencies]
+tokio.workspace = true
+pearl-core = { path = "../core" }

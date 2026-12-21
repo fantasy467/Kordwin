@@ -355,13 +355,21 @@ async fn hot_switch_replaces_relay_port_and_closes_old_listener() {
         addr_b.port(),
         "relay port must change on save"
     );
-    // old listener must be closed for new connections
-    assert!(
-        TcpStream::connect(("127.0.0.1", addr_a.port()))
+    // old listener must be closed for new connections. Closing is async (the
+    // old relay task drops its listener after the stop signal), so allow a
+    // short settle window — a single immediate probe is racy under load.
+    let mut closed = false;
+    for _ in 0..25 {
+        if TcpStream::connect(("127.0.0.1", addr_a.port()))
             .await
-            .is_err(),
-        "old relay port must be closed"
-    );
+            .is_err()
+        {
+            closed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(closed, "old relay port must be closed");
     // new port works
     let mut c2 = socks5_local_connect(addr_b.port(), "127.0.0.1", target_port).await;
     c2.write_all(b"GET /2 HTTP/1.0\r\n\r\n").await.unwrap();

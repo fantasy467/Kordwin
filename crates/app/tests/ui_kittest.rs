@@ -24,7 +24,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 fn make_ui(dir: &std::path::Path) -> PearlUi {
     let b = boot::boot(dir.to_path_buf());
     assert!(b.instance_lock.is_some());
-    PearlUi::new(b, Instant::now())
+    PearlUi::new_headless(b, Instant::now())
 }
 
 fn harness_for(ui: PearlUi) -> Harness<'static, PearlUi> {

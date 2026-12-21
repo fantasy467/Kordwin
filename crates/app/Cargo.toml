@@ -18,6 +18,7 @@ eframe.workspace = true
 egui.workspace = true
 image.workspace = true
 log.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 url.workspace = true
 tokio.workspace = true
@@ -26,6 +27,9 @@ pearl-ui-kit = { path = "../ui-kit" }
 pearl-store = { path = "../store" }
 pearl-proxy = { path = "../proxy" }
 pearl-platform-win = { path = "../platform-win" }
+ytm-api = { path = "../ytm-api" }
+pearl-ytm-auth = { path = "../ytm-auth", features = ["login-window"] }
+pearl-engine = { path = "../engine", features = ["bridge"] }
 
 [dev-dependencies]
-egui_kittest = "0.31"
+egui_kittest = { version = "0.31", features = ["snapshot", "wgpu"] }

@@ -746,4 +746,57 @@ mod tests {
         println!("XTASK update_sign_verify roundtrip=PASS tamper_rejected=PASS");
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn nsis_script_contract_keeps_user_data_and_registers_uninstall() {
+        let nsi = include_str!("../../packaging/nsis/pearl.nsi");
+        // Per-user install, no admin elevation.
+        assert!(nsi.contains("RequestExecutionLevel user"));
+        assert!(nsi.contains("InstallDir \"$LOCALAPPDATA\\Programs\\Pearl\""));
+        // Start-menu shortcut always, desktop shortcut optional section.
+        assert!(nsi.contains("CreateShortcut \"$SMPROGRAMS\\Pearl\\Pearl.lnk\""));
+        assert!(nsi.contains("Section \"桌面快捷方式（可选）\""));
+        // HKCU uninstall registration fields + silent uninstall switch.
+        for key in [
+            "DisplayName",
+            "DisplayVersion",
+            "InstallLocation",
+            "UninstallString",
+            "QuietUninstallString",
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Pearl",
+            "WriteUninstaller",
+        ] {
+            assert!(nsi.contains(key), "NSIS script missing {key}");
+        }
+        assert!(nsi.contains("uninstall.exe\" /S"));
+        assert!(nsi.contains("IfSilent pearl_keep_data"));
+        // User data dir is only ever deleted in uninstall, behind an explicit
+        // interactive opt-in (default No); install/upgrade never touch it.
+        let delete_data = "RMDir /r \"$LOCALAPPDATA\\Pearl\"";
+        assert_eq!(
+            nsi.matches(delete_data).count(),
+            1,
+            "data delete must exist exactly once"
+        );
+        let pos_del = nsi.find(delete_data).unwrap();
+        let uninstall_pos = nsi.find("Section \"Uninstall\"").unwrap();
+        let silent_guard = nsi.find("IfSilent pearl_keep_data").unwrap();
+        let default_no = nsi.find("MB_DEFBUTTON2").unwrap();
+        let idno = nsi.find("IDNO pearl_keep_data").unwrap();
+        assert!(
+            uninstall_pos < silent_guard
+                && silent_guard < default_no
+                && default_no < idno
+                && idno < pos_del
+        );
+        // Upgrade step replaces binaries only (Delete pearl.exe, no data dir).
+        let sec_main = &nsi[nsi
+            .find("Section \"Pearl 主程序（必需）\" SecMain")
+            .unwrap()..uninstall_pos];
+        assert!(sec_main.contains("Delete \"$INSTDIR\\pearl.exe\""));
+        assert!(!sec_main.contains("$LOCALAPPDATA\\Pearl\""));
+        // Installer binary is not signed (no certificate; G3 records SmartScreen).
+        assert!(!nsi.contains("!finalize") && !nsi.contains("SignTool"));
+        println!("XTASK nsis_contract per_user=1 registry_fields=6 shortcuts=2 silent=/S keep_data_default=1 data_delete_only_uninstall_optin=1 PASS");
+    }
 }

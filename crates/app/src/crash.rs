@@ -327,7 +327,7 @@ mod tests {
         assert_eq!(b.stage, crate::APP_STAGE);
         assert!(!b.build_id.is_empty());
         let mut rec = CrashRecord::capture(
-            "boom at Cookie: SID=fixture_cookie_7d1",
+            "boom at Cookie: SID=fake_cookie_marker_1",
             Some("crates/app/src/main.rs:10:5".into()),
             1_797_868_800,
         );
@@ -339,7 +339,7 @@ mod tests {
         assert!(text.contains("thread: "));
         assert!(text.contains("location: crates/app/src/main.rs:10:5"));
         assert!(text.contains("backtrace_summary:"));
-        assert!(!text.contains("fixture_cookie_7d1"), "cookie leaked");
+        assert!(!text.contains("fake_cookie_marker_1"), "cookie leaked");
         assert!(!text.contains("u:pw@10.0.0.2"), "proxy url leaked");
         assert!(text.len() < 16_000, "report bounded");
         let dir = std::env::temp_dir().join(format!("pearl-crash-test-{}", std::process::id()));
@@ -349,7 +349,7 @@ mod tests {
         assert!(name.starts_with("crash-2026122"), "name={name}");
         assert!(name.ends_with(".txt"));
         let on_disk = std::fs::read_to_string(&p).unwrap();
-        assert!(!on_disk.contains("fixture_cookie_7d1"));
+        assert!(!on_disk.contains("fake_cookie_marker_1"));
         // Second crash in the same second gets a numeric suffix.
         let p2 = write_crash_file(&dir, &rec).unwrap();
         assert_ne!(p, p2);

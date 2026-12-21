@@ -54,15 +54,15 @@ fn about_page_exports_local_redacted_diag_bundle() {
     std::fs::create_dir_all(dir.join("auth")).unwrap();
     std::fs::write(
         dir.join("auth/cookies.bin"),
-        b"fixture_cookie_7d1 raw cookie jar",
+        b"fake_cookie_marker_1 raw cookie jar",
     )
     .unwrap();
-    std::fs::write(dir.join("pearl.db"), b"db fixture_cookie_7d1").unwrap();
+    std::fs::write(dir.join("pearl.db"), b"db fake_cookie_marker_1").unwrap();
     let logs = dir.join("logs");
     std::fs::create_dir_all(&logs).unwrap();
     std::fs::write(
         logs.join("pearl.log"),
-        "INFO pearl_app start ok\nCookie: SID=fixture_cookie_7d1; SAPISID_FIXTURE=sentinel_sapisid_9x\n",
+        "INFO pearl_app start ok\nCookie: SID=fake_cookie_marker_1; SAPISID_FIXTURE=fake_sapisid_marker\n",
     )
     .unwrap();
     std::fs::write(
@@ -130,8 +130,8 @@ fn about_page_exports_local_redacted_diag_bundle() {
         text.push_str(&String::from_utf8_lossy(&e.data));
         text.push('\n');
     }
-    assert!(!text.contains("fixture_cookie_7d1"), "cookie leaked");
-    assert!(!text.contains("sentinel_sapisid_9x"), "sapisid leaked");
+    assert!(!text.contains("fake_cookie_marker_1"), "cookie leaked");
+    assert!(!text.contains("fake_sapisid_marker"), "sapisid leaked");
     assert!(text.contains("start ok"), "plain log line kept");
     assert!(text.contains("plain crash line"));
     assert!(text.contains("gpu_adapter: llvmpipe test adapter"));

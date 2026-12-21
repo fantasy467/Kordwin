@@ -336,23 +336,23 @@ mod tests {
         std::fs::create_dir_all(dir.join("auth")).unwrap();
         std::fs::write(
             dir.join("auth/cookies.bin"),
-            b"\x01\x02RAW_COOKIES_BIN fixture_cookie_7d1",
+            b"\x01\x02RAW_COOKIES_BIN fake_cookie_marker_1",
         )
         .unwrap();
         std::fs::write(
             dir.join("auth/cookies.json"),
-            br#"{"SAPISID":"sentinel_sapisid_9x","Cookie":"fixture_cookie_7d1"}"#,
+            br#"{"SAPISID":"fake_sapisid_marker","Cookie":"fake_cookie_marker_1"}"#,
         )
         .unwrap();
         std::fs::write(
             dir.join("pearl.db"),
-            b"SQLite format 3\0 fixture_cookie_7d1 pearl-db-secret",
+            b"SQLite format 3\0 fake_cookie_marker_1 pearl-db-secret",
         )
         .unwrap();
-        std::fs::write(dir.join("pearl.db-wal"), b"wal fixture_cookie_7d1").unwrap();
+        std::fs::write(dir.join("pearl.db-wal"), b"wal fake_cookie_marker_1").unwrap();
         std::fs::write(
             dir.join("proxy.json"),
-            b"{\"host\":\"127.0.0.1\",\"port\":7890,\"password\":\"sentinel_pass_1\"}",
+            b"{\"host\":\"127.0.0.1\",\"port\":7890,\"password\":\"fake_password_marker\"}",
         )
         .unwrap();
         std::fs::write(dir.join("instance.lock"), b"").unwrap();
@@ -360,16 +360,16 @@ mod tests {
         std::fs::write(
             logs.join("pearl.log"),
             "2026-12-21 INFO pearl_app start ok\n\
-             Cookie: SID=fixture_cookie_7d1; SAPISID_FIXTURE=sentinel_sapisid_9x\n\
-             dialing http://alice:sentinel_pass_1@127.0.0.1:7890\n\
-             proxy host=127.0.0.1 port=7890 user=alice pass=sentinel_pass_1\n\
+             Cookie: SID=fake_cookie_marker_1; SAPISID_FIXTURE=fake_sapisid_marker\n\
+             dialing http://alice:fake_password_marker@127.0.0.1:7890\n\
+             proxy host=127.0.0.1 port=7890 user=alice pass=fake_password_marker\n\
              token value AbCdEf0123456789GhIjKlMnOpQrStUvWxZ\n",
         )
         .unwrap();
         std::fs::write(logs.join("pearl.log.1"), "old rotated log line\n").unwrap();
         std::fs::write(
             logs.join("crash-20261221-220000.txt"),
-            "Pearl crash report\npanic: SAPISID_FIXTURE=sentinel_sapisid_9x\n",
+            "Pearl crash report\npanic: SAPISID_FIXTURE=fake_sapisid_marker\n",
         )
         .unwrap();
         std::fs::write(logs.join("perf-report.txt"), "t_first_frame_ms=400.00\n").unwrap();
@@ -413,9 +413,9 @@ mod tests {
             all_text.push('\n');
         }
         for secret in [
-            "fixture_cookie_7d1",
-            "sentinel_sapisid_9x",
-            "sentinel_pass_1",
+            "fake_cookie_marker_1",
+            "fake_sapisid_marker",
+            "fake_password_marker",
             "sentinel_not_included_file",
             "sentinel_cover",
             "127.0.0.1:7890",

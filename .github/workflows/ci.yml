@@ -50,16 +50,6 @@ jobs:
       - name: snapshot tests
         run: xvfb-run -a cargo test --workspace -- --ignored
 
-      - name: Upload snapshot diffs on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: snapshot-diffs
-          retention-days: 3
-          path: |
-            crates/app/tests/snapshots/*.diff.png
-            crates/app/tests/snapshots/*.new.png
-
       - name: build windows release
         run: cargo build --target x86_64-pc-windows-gnu --release -p kordwin-app
 

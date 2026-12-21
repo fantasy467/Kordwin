@@ -4,7 +4,7 @@
 //!   full chain (search → play → next → settings), focus ring, `?` help + Esc.
 //! - D23-3: G2 screenshot defect regressions (①–⑦).
 use egui_kittest::kittest::Queryable;
-use egui_kittest::Harness;
+use egui_kittest::{Harness, SnapshotOptions};
 use kordwin_app::boot;
 use kordwin_app::shell::{Route, SettingsTab};
 use kordwin_app::ui::KordwinUi;
@@ -631,7 +631,13 @@ fn snapshot_p4_states() {
     ui.state.navigate(Route::Settings(SettingsTab::Appearance));
     let mut harness = harness_for(ui);
     harness.run();
-    harness.snapshot("p4_appearance_light");
+    // Mesa/llvmpipe 22 vs 24 rounds stacked rounded/translucent edges by ±1–2/255
+    // (184 sub-threshold pixels; max YIQ²=1.35). 1.5 ignores only that rounding
+    // noise across wgpu backends while still catching any real visual change.
+    harness.snapshot_options(
+        "p4_appearance_light",
+        &SnapshotOptions::new().threshold(1.5),
+    );
     drop(harness);
     let _ = std::fs::remove_dir_all(&dir);
 

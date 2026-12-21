@@ -92,7 +92,13 @@ fn about_page_exports_local_redacted_diag_bundle() {
 
     harness.get_by_label("导出诊断包").click();
     harness.run();
-    assert!(harness.state().diag_exporting);
+    // The background export thread may finish before this assertion on fast
+    // CI runners, so accept either the in-progress or completed state here;
+    // completion and bundle contents are still verified below.
+    assert!(
+        harness.state().diag_exporting || harness.state().diag_export_status.is_some(),
+        "clicking export should start (or already finish) the export"
+    );
     // Wait for the background export thread to report back.
     let mut done = false;
     for _ in 0..300 {

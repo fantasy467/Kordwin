@@ -242,7 +242,7 @@ fn expressive_palettes(seed: Rgb, dark: bool, high_contrast: bool) -> ResolvedPa
 /// Build the full tonal role set for `seed` and `kind`.
 ///
 /// Surfaces are pure tonal steps (lowest/low/default/high/highest); there is
-/// no glass blur, shadow, or outline dependency in the role mapping.
+/// no translucency, shadow, or outline dependency in the role mapping.
 pub fn dynamic_roles(seed: Rgb, kind: ToneKind) -> ColorRoles {
     let dark = kind.is_dark();
     let high = matches!(kind, ToneKind::HighContrast);

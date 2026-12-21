@@ -395,7 +395,7 @@ pub fn paint_morph_shape(
 }
 
 /// Paint a radial/linear-free tonal edge band using a second shape outline;
-/// used for visible keyboard focus rings (>=2px) without box-shadow blur.
+/// used for visible keyboard focus rings (>=2px) without drop shadows.
 pub fn paint_focus_ring(painter: &Painter, rect: Rect, kind: ShapeKind, color: Color32, ppp: f32) {
     let expanded = rect.expand(2.0);
     paint_shape(

@@ -4382,7 +4382,7 @@ impl KordwinUi {
         });
     }
 
-    /// Tonal card: pure surface-container elevation (no blur, no shadow, no border).
+    /// Tonal card: pure surface-container elevation (no shadow, no border).
     fn themed_card<R>(
         &mut self,
         ui: &mut egui::Ui,
@@ -4441,8 +4441,8 @@ impl KordwinUi {
             });
     }
 
-    /// Immersive now-playing page (P4-B): 544 cover (cover LRU) + GPU-blurred
-    /// cover backdrop + lyrics card (text scroll, hidden when unavailable) +
+    /// Immersive now-playing page (P4-B; M3E visual migration lands in R2/R3):
+    /// 544 cover (cover LRU) + tonal background + lyrics card (text scroll, hidden when unavailable) +
     /// queue + controls; three states: loading / playing / failure.
     /// Title / progress / transport buttons block of the immersive player.
     fn now_playing_info_ui(&mut self, ui: &mut egui::Ui, current: Option<&TrackRef>) {

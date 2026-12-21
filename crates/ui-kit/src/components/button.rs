@@ -284,7 +284,7 @@ pub fn icon_button(
 }
 
 /// Tonal expressive card with hover shape morph and pure surface-container
-/// elevation (no shadow, no border, no blur).
+/// elevation (no shadow, no border).
 pub fn card(
     ui: &mut Ui,
     id: Id,

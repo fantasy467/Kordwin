@@ -1,8 +1,8 @@
 //! Refactored M3E state/loading/status helpers used by app pages.
 //!
 //! Replaces the legacy palette/border panel branch with pure tonal surface
-//! containers, M3E typography and the morphing loading indicator. No blur,
-//! no 1px stroke and no legacy ring progress widgets.
+//! containers, M3E typography and the morphing loading indicator. No
+//! translucent layers, no 1px stroke and no legacy ring progress widgets.
 
 use egui::{Id, Pos2, Sense, Stroke, Vec2};
 use kordwin_core::state::{NetworkState, NetworkStatus};

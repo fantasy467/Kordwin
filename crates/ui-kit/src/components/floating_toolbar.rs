@@ -1,5 +1,5 @@
 //! Floating Toolbar — rounded capsule playback / batch bar floating above a
-//! `surface_container` content plane. Pure tonal layering: no blur, no heavy
+//! `surface_container` content plane. Pure tonal layering: no heavy
 //! border; controls inside get generous breathing room.
 
 use egui::{Id, Rect, Sense, Stroke, Ui, UiBuilder, Vec2};
@@ -51,7 +51,7 @@ pub fn floating_toolbar_in(
     );
     let lifted = rect.translate(Vec2::new(0.0, -2.5 * lift.clamp(0.0, 1.2)));
     let painter = ui.painter_at(lifted.expand(4.0));
-    // Soft tonal aura (a second tonal layer, not a blur/shadow).
+    // Soft tonal aura (a second tonal layer, not a shadow).
     let aura = lifted.expand(4.0);
     paint_shape(
         &painter,

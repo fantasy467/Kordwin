@@ -1,6 +1,6 @@
 //! Kordwin Material 3 Expressive UI kit (egui 0.31).
 //!
-//! P6-R1 replaces the glass/blur look with pure tonal M3E foundations:
+//! P6-R1 replaces the legacy translucent look with pure tonal M3E foundations:
 //! color roles + HCT dynamic color, dual typography scale, shape library,
 //! a frame-driven spring motion engine and Painter-vector components.
 

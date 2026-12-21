@@ -14,7 +14,7 @@
 //!   file names — not mappable to Kordwin tokens). There is no structured
 //!   light/dark/accent/reduced-motion field in the official defaults; the
 //!   importer additionally accepts optional `options.theme` / `darkMode` /
-//!   `reducedMotion` / theme keys best-effort (forks / user edits); legacy blur keys are ignored.
+//!   `reducedMotion` / theme keys best-effort (forks / user edits); legacy translucent-panel keys are ignored.
 //!
 //! Whitelist only: proxy (mode/url/rules) and mappable appearance are read.
 //! Cookies, login state, accounts, plugins, play history, tokens and anything

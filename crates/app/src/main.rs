@@ -5,7 +5,7 @@ use pearl_app::boot;
 use pearl_app::shell::{Route, SettingsTab};
 use pearl_app::ui::PearlUi;
 use pearl_ui_kit::i18n::{t, Key};
-use pearl_ui_kit::tokens::{apply_style, Tokens};
+use pearl_ui_kit::tokens::Tokens;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,13 @@ struct Args {
     bridge_fixture: bool,
     bridge_relay: Option<String>,
     bridge_visible: bool,
+    // P4-A: screenshot / smoke overrides (never persisted).
+    theme: Option<String>,
+    glass: Option<String>,
+    /// Deterministic offline demo state: playing | loading | paused | error.
+    demo: Option<String>,
+    /// Open the shortcut help overlay on launch (screenshot).
+    open_help: bool,
 }
 
 fn parse_args() -> Args {
@@ -48,6 +55,10 @@ fn parse_args() -> Args {
             "--bridge-fixture" => args.bridge_fixture = true,
             "--bridge-relay" => args.bridge_relay = it.next(),
             "--bridge-visible" => args.bridge_visible = true,
+            "--theme" => args.theme = it.next(),
+            "--glass" => args.glass = it.next(),
+            "--demo" => args.demo = it.next(),
+            "--open-help" => args.open_help = true,
             _ => {}
         }
     }
@@ -75,7 +86,44 @@ impl ShellApp {
         started: Instant,
     ) -> Self {
         pearl_ui_kit::fonts::install_cjk_font(&cc.egui_ctx);
-        apply_style(&cc.egui_ctx);
+        // P4-A CLI overrides for screenshots/smoke (not persisted to Store).
+        if let Some(th) = args.theme.as_deref() {
+            use pearl_ui_kit::tokens::{ThemeId, ThemeState};
+            let mut st: ThemeState = ui.theme.clone();
+            match th {
+                "dark" => st.id = ThemeId::DarkGlass,
+                "light" => st.id = ThemeId::Light,
+                "hc" | "highcontrast" => st.id = ThemeId::HighContrast,
+                "reduced" => st.reduced_motion = true,
+                _ => {}
+            }
+            ui.theme = st;
+        }
+        if let Some(gm) = args.glass.as_deref() {
+            if let Some(m) = pearl_ui_kit::tokens::GlassMode::parse(gm) {
+                ui.glass_mode = m;
+            }
+        }
+        pearl_ui_kit::tokens::set_theme(&cc.egui_ctx, ui.theme.clone());
+        let glass_rt = pearl_app::glass::GlassRuntime::init(cc, &ui.theme, ui.glass_mode);
+        ui.glass_adapter_software = glass_rt.adapter_software;
+        ui.glass_ready = glass_rt.ready();
+        log::info!(
+            "p4 theme={:?} reduced_motion={} glass_mode={} glass_ready={} decision={:?} adapter={}",
+            ui.theme.id,
+            ui.theme.reduced_motion,
+            ui.glass_mode.as_str(),
+            ui.glass_ready,
+            glass_rt.decision,
+            glass_rt.adapter_desc
+        );
+        ui.glass = Some(glass_rt);
+        if let Some(demo) = args.demo.as_deref() {
+            ui.seed_demo(demo);
+        }
+        if args.open_help {
+            ui.help_open = true;
+        }
         match args.screen.as_deref() {
             Some("main") => {
                 ui.show_welcome = false;
@@ -105,6 +153,14 @@ impl ShellApp {
             Some("library") => {
                 ui.show_welcome = false;
                 ui.state.navigate(Route::Library);
+            }
+            Some("nowplaying") => {
+                ui.show_welcome = false;
+                ui.state.navigate(Route::NowPlaying);
+            }
+            Some("appearance") => {
+                ui.show_welcome = false;
+                ui.state.navigate(Route::Settings(SettingsTab::Appearance));
             }
             Some("detail") => {
                 ui.show_welcome = false;
@@ -315,6 +371,10 @@ fn main() -> anyhow::Result<()> {
         bridge_fixture: false,
         bridge_relay: None,
         bridge_visible: false,
+        theme: args.theme.clone(),
+        glass: args.glass.clone(),
+        demo: args.demo.clone(),
+        open_help: args.open_help,
     };
     let res = eframe::run_native(
         t(Key::AppTitle),

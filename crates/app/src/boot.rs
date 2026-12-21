@@ -9,6 +9,8 @@ pub const WELCOME_DONE_KEY: &str = "welcome.done";
 pub const HOME_CACHE_KEY: &str = "home";
 pub const EXPLORE_CACHE_KEY: &str = "explore";
 pub const LIBRARY_CACHE_KEY: &str = "library";
+/// P4-A: persisted theme tier + reduced-motion / glass overlays (JSON).
+pub const THEME_STATE_KEY: &str = "theme.state";
 
 pub struct Boot {
     pub data_dir: PathBuf,
@@ -20,6 +22,8 @@ pub struct Boot {
     pub proxy_doc: ProxyConfigDoc,
     pub proxy_config_error: Option<String>,
     pub welcome_done: bool,
+    /// P4-A theme state loaded from `theme.state` (or system default).
+    pub theme_state: pearl_ui_kit::tokens::ThemeState,
     pub t_db_open_ms: f64,
     pub cached_home: Option<(ytm_api::HomePage, i64)>,
     pub visitor_data: Option<String>,
@@ -56,6 +60,7 @@ pub fn boot(data_dir: PathBuf) -> Boot {
             proxy_doc: ProxyConfigDoc::new(Default::default()),
             proxy_config_error: None,
             welcome_done: true,
+            theme_state: default_theme_state(),
             t_db_open_ms: 0.0,
             cached_home: None,
             visitor_data: None,
@@ -80,6 +85,7 @@ pub fn boot(data_dir: PathBuf) -> Boot {
     let mut proxy_doc = ProxyConfigDoc::new(Default::default());
     let mut proxy_config_error = None;
     let mut welcome_done = false;
+    let mut theme_state = default_theme_state();
     let mut cached_home = None;
     let mut visitor_data = None;
     let mut session_cookie_header = None;
@@ -129,6 +135,12 @@ pub fn boot(data_dir: PathBuf) -> Boot {
             .flatten()
             .map(|v| v == "1")
             .unwrap_or(false);
+        if let Ok(Some(raw)) = s.get(THEME_STATE_KEY) {
+            match pearl_ui_kit::tokens::ThemeState::from_store_json(&raw) {
+                Some(st) => theme_state = st,
+                None => log::warn!("theme state parse failed; using default"),
+            }
+        }
         if let Ok(Some(page)) = s.get_page(HOME_CACHE_KEY) {
             if let Ok(parsed) = serde_json::from_str::<ytm_api::HomePage>(&page.json) {
                 cached_home = Some((parsed, page.fetched_at));
@@ -151,6 +163,7 @@ pub fn boot(data_dir: PathBuf) -> Boot {
         proxy_doc,
         proxy_config_error,
         welcome_done,
+        theme_state,
         t_db_open_ms,
         cached_home,
         visitor_data,
@@ -158,6 +171,24 @@ pub fn boot(data_dir: PathBuf) -> Boot {
         session_sapisid,
         cached_library,
     }
+}
+
+/// Default theme: DarkGlass + system prefers-reduced-motion detection.
+pub fn default_theme_state() -> pearl_ui_kit::tokens::ThemeState {
+    let mut st = pearl_ui_kit::tokens::ThemeState::default();
+    let system = pearl_platform_win::system_prefers_reduced_motion().unwrap_or(false)
+        || pearl_ui_kit::tokens::detect_system_reduced_motion();
+    st.reduced_motion = system;
+    st
+}
+
+/// Persist the theme state JSON into the Store kv `theme.state`.
+pub fn save_theme_state(
+    store: &Store,
+    state: &pearl_ui_kit::tokens::ThemeState,
+) -> anyhow::Result<()> {
+    store.set(THEME_STATE_KEY, &state.to_store_json())?;
+    Ok(())
 }
 
 /// Persist a proxy config document.

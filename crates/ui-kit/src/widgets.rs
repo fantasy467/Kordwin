@@ -1,34 +1,44 @@
 use crate::i18n::{state_tip, status_label};
 use crate::tokens::{palette, palette_ctx};
-use egui::{Color32, FontId, Pos2, Sense, Stroke, StrokeKind, Vec2};
+use egui::{FontId, Pos2, Sense, Stroke, StrokeKind, Vec2};
 use pearl_core::state::{NetworkState, NetworkStatus};
 
 /// Status capsule (本地 / 探测中 / 在线 / 离线) with tooltip reason. Clickable:
 /// the caller navigates to 设置·网络与代理 when the response is clicked.
 pub fn status_capsule(ui: &mut egui::Ui, state: &NetworkState) -> egui::Response {
     let label = status_label(state.status);
-    let (dot, _) = match state.status {
-        NetworkStatus::Local => (palette(ui).text_secondary, ()),
-        NetworkStatus::Probing => (palette(ui).warning, ()),
-        NetworkStatus::Online => (palette(ui).success, ()),
-        NetworkStatus::Degraded => (palette(ui).warning, ()),
+    let pal = palette(ui);
+    let dot = match state.status {
+        NetworkStatus::Local => pal.text_secondary,
+        NetworkStatus::Probing => pal.warning,
+        NetworkStatus::Online => pal.success,
+        NetworkStatus::Degraded => pal.warning,
     };
     let width = 64.0 + label.chars().count() as f32 * 13.0;
     let size = Vec2::new(width, 30.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let fill = if resp.hovered() {
-        palette(ui).overlay
+    let fill = if resp.hovered() || resp.has_focus() {
+        pal.overlay
     } else {
-        palette(ui).surface
+        pal.surface
     };
     let painter = ui.painter();
     painter.rect_filled(rect, 15.0, fill);
     painter.rect_stroke(
         rect,
         15.0,
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+        Stroke::new(1.0_f32, pal.glass_stroke),
         StrokeKind::Inside,
     );
+    // Visible focus ring (≥2px) for keyboard users.
+    if resp.has_focus() {
+        painter.rect_stroke(
+            rect.expand(2.0),
+            17.0,
+            Stroke::new(2.0_f32, pal.focus_ring),
+            StrokeKind::Outside,
+        );
+    }
     let dot_center = Pos2::new(rect.min.x + 14.0, rect.center().y);
     painter.circle_filled(dot_center, 4.0, dot);
     painter.text(
@@ -36,8 +46,10 @@ pub fn status_capsule(ui: &mut egui::Ui, state: &NetworkState) -> egui::Response
         egui::Align2::LEFT_CENTER,
         label,
         FontId::proportional(13.0),
-        palette(ui).text,
+        pal.text,
     );
+    // Expose the painted capsule label to accessibility/kittest (custom widget).
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     let tip = state_tip(state);
     let resp = resp.on_hover_text(tip);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)

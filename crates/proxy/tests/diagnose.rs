@@ -1,5 +1,5 @@
 use pearl_core::cred::LinuxFileStore;
-use pearl_core::state::NetworkStatus;
+use pearl_core::state::{NetworkStatus, StatusReason};
 use pearl_proxy::{
     diagnose, manual_config_from_url, Egress, EgressManager, FailureKind, ProbeTarget, ProxyConfig,
     ProxyMode, SystemProxySnapshot,
@@ -236,11 +236,12 @@ async fn state_machine_online_degraded_local() {
         rep.targets.iter().filter(|t| t.ok).count(),
         rep.targets.len()
     );
-    // all fail -> Local
+    // all fail -> Degraded (D23-3④: 全失败 = 离线/Degraded，不是「本地」)
     let rep = mgr.run_diagnostics_with(&mk(&[bad, bad, bad]), 1500).await;
-    assert_eq!(rep.status(), NetworkStatus::Local);
-    assert_eq!(mgr.state().status, NetworkStatus::Local);
-    println!("STATE all_fail => Local ok=0/3");
+    assert_eq!(rep.status(), NetworkStatus::Degraded);
+    assert_eq!(mgr.state().status, NetworkStatus::Degraded);
+    assert_eq!(mgr.state().reason, StatusReason::AllProbesFailed);
+    println!("STATE all_fail => Degraded reason=AllProbesFailed ok=0/3");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

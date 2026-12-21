@@ -124,7 +124,8 @@ fn offline_cache_home_shows_content_notice_and_local_state() {
         s.home_notice_text(now_secs()).as_deref(),
         Some("离线 · 显示缓存")
     );
-    assert_eq!(s.network.status, pearl_core::state::NetworkStatus::Local);
+    // D23-3④: 首页加载失败（全部探测失败）→ Degraded/离线。
+    assert_eq!(s.network.status, pearl_core::state::NetworkStatus::Degraded);
     assert!(harness.query_by_label("离线 · 显示缓存").is_some());
     assert!(harness.query_by_label("重试").is_some());
     // Reloaded page still shows the shelf title.

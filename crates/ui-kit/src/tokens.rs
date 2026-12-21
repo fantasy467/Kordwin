@@ -68,5 +68,6 @@ pub fn apply_style(ctx: &egui::Context) {
 }
 
 pub use crate::theme::{
-    contrast_ratio, palette, palette_ctx, set_theme, GlassParams, Palette, ThemeId, ThemeState,
+    contrast_pairs, contrast_ratio, detect_system_reduced_motion, palette, palette_ctx,
+    resolve_glass, set_theme, FlatReason, GlassMode, GlassParams, Palette, ThemeId, ThemeState,
 };

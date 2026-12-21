@@ -87,11 +87,12 @@ impl DiagnosisReport {
         self.targets.iter().all(|t| !t.ok)
     }
 
+    /// D23-3④: all probes failing is NOT the neutral "本地" state — it is a
+    /// degraded (offline) state so the status capsule stops claiming "本地"
+    /// while every probe failed. Partial success is Degraded as well.
     pub fn status(&self) -> NetworkStatus {
         if self.all_ok() {
             NetworkStatus::Online
-        } else if self.none_ok() {
-            NetworkStatus::Local
         } else {
             NetworkStatus::Degraded
         }
@@ -105,7 +106,7 @@ impl DiagnosisReport {
                 egress_ip: prev_ip,
             }
         } else if self.none_ok() {
-            NetworkState::local(StatusReason::AllProbesFailed)
+            NetworkState::degraded(StatusReason::AllProbesFailed)
         } else {
             NetworkState {
                 status: NetworkStatus::Degraded,
@@ -120,8 +121,14 @@ impl DiagnosisReport {
     pub fn copy_text(&self, config: &ProxyConfig) -> String {
         let status_zh = match self.status() {
             NetworkStatus::Online => "在线",
-            NetworkStatus::Degraded => "部分可用（离线）",
-            NetworkStatus::Local => "离线（本地）",
+            NetworkStatus::Degraded => {
+                if self.none_ok() {
+                    "离线（全部探测失败）"
+                } else {
+                    "部分可用（离线）"
+                }
+            }
+            NetworkStatus::Local => "本地（未探测）",
             NetworkStatus::Probing => "探测中",
         };
         let mut lines = Vec::new();

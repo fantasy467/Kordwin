@@ -1,0 +1,653 @@
+//! P4-R1 kittest coverage (fully offline):
+//! - P4-A: four theme tiers switch + persist, glass degradation chain + tokens.
+//! - P4-B: immersive now-playing three states, lyrics visibility, queue, keyboard
+//!   full chain (search → play → next → settings), focus ring, `?` help + Esc.
+//! - D23-3: G2 screenshot defect regressions (①–⑦).
+use egui_kittest::kittest::Queryable;
+use egui_kittest::Harness;
+use pearl_app::boot;
+use pearl_app::shell::{Route, SettingsTab};
+use pearl_app::ui::PearlUi;
+use pearl_engine::queue::{PlayerEvent, QueueOp, TrackRef};
+use pearl_ui_kit::tokens::{FlatReason, GlassMode, ThemeId, ThemeState};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const SEARCH_FIXTURE: &str = include_str!("../../ytm-api/tests/fixtures/search.json");
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!(
+        "pearl-p4-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&p).unwrap();
+    p
+}
+
+fn make_ui(dir: &Path) -> PearlUi {
+    std::env::set_var("PEARL_DISABLE_LOGIN_WINDOW", "1");
+    if let Some(s) = &boot::boot(dir.to_path_buf()).store {
+        let _ = s.set(boot::WELCOME_DONE_KEY, "1");
+    }
+    let b = boot::boot(dir.to_path_buf());
+    let mut ui = PearlUi::new_headless(b, Instant::now());
+    ui.show_welcome = false;
+    ui
+}
+
+fn harness_for(ui: PearlUi) -> Harness<'static, PearlUi> {
+    let mut font_installed = false;
+    Harness::new_state(
+        move |ctx, u: &mut PearlUi| {
+            if !font_installed {
+                font_installed = pearl_ui_kit::fonts::install_cjk_font(ctx);
+            }
+            u.ui(ctx)
+        },
+        ui,
+    )
+}
+
+fn tr(id: &str) -> TrackRef {
+    TrackRef::new(id, &format!("曲目 {id}"), "测试艺人", Some(120))
+}
+
+fn wait_for(
+    harness: &mut Harness<'static, PearlUi>,
+    max_steps: usize,
+    cond: impl Fn(&PearlUi) -> bool,
+) -> usize {
+    let mut steps = 0;
+    loop {
+        harness.step();
+        steps += 1;
+        if cond(harness.state()) || steps >= max_steps {
+            return steps;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+#[test]
+fn theme_four_tiers_switch_apply_and_persist() {
+    let dir = temp_dir("theme");
+    let mut ui = make_ui(&dir);
+    assert_eq!(ui.theme.id, ThemeId::DarkGlass);
+    ui.state.navigate(Route::Settings(SettingsTab::Appearance));
+    let mut harness = harness_for(ui);
+    harness.run();
+    for label in [
+        "主题",
+        "深色玻璃",
+        "亮色",
+        "高对比",
+        "减少动态",
+        "启用玻璃效果",
+    ] {
+        assert!(
+            harness.query_by_label(label).is_some(),
+            "missing UI label {label}"
+        );
+    }
+    // 亮色: palette switches immediately.
+    harness.get_by_label("亮色").click();
+    harness.run();
+    assert_eq!(harness.state().theme.id, ThemeId::Light);
+    assert_eq!(
+        harness.state().theme.palette(),
+        pearl_ui_kit::tokens::Palette::light()
+    );
+    // 高对比.
+    harness.get_by_label("高对比").click();
+    harness.run();
+    assert_eq!(harness.state().theme.id, ThemeId::HighContrast);
+    assert_eq!(
+        harness.state().theme.palette(),
+        pearl_ui_kit::tokens::Palette::high_contrast()
+    );
+    // ReducedMotion overlay stacks on top of the tier.
+    harness.get_by_label("减少动态").click();
+    harness.run();
+    assert!(harness.state().theme.reduced_motion);
+    assert_eq!(harness.state().theme.motion_scale(), 0.0);
+    // Back to Light and persist check via Store (no second instance lock).
+    harness.get_by_label("亮色").click();
+    harness.run();
+    let db = dir.join("pearl.db");
+    let steps = wait_for(&mut harness, 200, |_| {
+        pearl_store::Store::open(&db)
+            .ok()
+            .and_then(|s| s.get(boot::THEME_STATE_KEY).ok().flatten())
+            .map(|raw| raw.contains("Light") && raw.contains("\"reduced_motion\":true"))
+            .unwrap_or(false)
+    });
+    let raw = pearl_store::Store::open(&db)
+        .unwrap()
+        .get(boot::THEME_STATE_KEY)
+        .unwrap()
+        .expect("theme.state persisted");
+    assert!(
+        raw.contains("Light") && raw.contains("\"reduced_motion\":true"),
+        "raw={raw}"
+    );
+    println!("P4A_THEME switch=PASS persist=PASS steps={steps} raw={raw}");
+    drop(harness);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Fresh boot from the same data dir restores the persisted theme.
+    let dir = temp_dir("theme-reboot");
+    {
+        let s = pearl_store::Store::open(&dir.join("pearl.db")).unwrap();
+        boot::boot(dir.clone()); // ensures migrations exist
+        s.set(
+            boot::THEME_STATE_KEY,
+            &ThemeState {
+                id: ThemeId::Light,
+                reduced_motion: true,
+                glass_disabled: false,
+            }
+            .to_store_json(),
+        )
+        .unwrap();
+    }
+    let b = boot::boot(dir.clone());
+    assert_eq!(b.theme_state.id, ThemeId::Light);
+    assert!(b.theme_state.reduced_motion);
+    println!("P4A_THEME reboot_restore=PASS id={:?}", b.theme_state.id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn glass_degrade_chain_and_tokens_kittest() {
+    let dir = temp_dir("glass");
+    let mut ui = make_ui(&dir);
+    // Headless kittest (no wgpu render state) behaves like a software adapter.
+    assert!(ui.glass_adapter_software);
+    assert_eq!(ui.flat_reason(), FlatReason::SoftwareAdapter);
+    assert!(!ui.glass_active());
+    ui.player
+        .handle_op(QueueOp::Enqueue(vec![tr("a"), tr("b")]))
+        .unwrap();
+    ui.player
+        .handle_op(QueueOp::Play { index: Some(0) })
+        .unwrap();
+    ui.player.handle_event(PlayerEvent::Playing);
+    ui.state.navigate(Route::NowPlaying);
+    let mut harness = harness_for(ui);
+    for _ in 0..4 {
+        harness.step();
+    }
+    // Degraded path renders the flat now-playing page with content intact.
+    assert!(!harness.state().glass_active());
+    assert!(harness.query_by_label("曲目 a").is_some());
+    assert!(harness.query_by_label("播放/暂停").is_some());
+    // Force-on + simulated GPU ready → glass active path (token uniforms).
+    harness.state_mut().glass_adapter_software = false;
+    harness.state_mut().glass_mode = GlassMode::On;
+    harness.state_mut().glass_ready = true;
+    assert!(harness.state().glass_active());
+    harness.step();
+    assert_eq!(harness.state().flat_reason(), FlatReason::None);
+    // User off → flat.
+    harness.state_mut().theme.glass_disabled = true;
+    assert_eq!(harness.state().flat_reason(), FlatReason::UserOff);
+    // High contrast → flat by design.
+    harness.state_mut().theme.glass_disabled = false;
+    harness.state_mut().theme.id = ThemeId::HighContrast;
+    assert_eq!(harness.state().flat_reason(), FlatReason::HighContrast);
+    // Back to DarkGlass: params come from tokens (18px / 0.55), Light 0.35.
+    harness.state_mut().theme.id = ThemeId::DarkGlass;
+    let g = harness.state().theme.glass_params();
+    assert_eq!(g.blur_radius_px, 18.0);
+    assert!((g.opacity - 0.55).abs() < 1e-6);
+    let light = ThemeState {
+        id: ThemeId::Light,
+        ..Default::default()
+    };
+    assert!((light.glass_params().opacity - 0.35).abs() < 1e-6);
+    // Real degraded status after software probe (ready=false, auto mode).
+    harness.state_mut().glass_ready = false;
+    harness.state_mut().glass_mode = GlassMode::Auto;
+    assert_eq!(harness.state().flat_reason(), FlatReason::SoftwareAdapter);
+    harness
+        .state_mut()
+        .state
+        .navigate(Route::Settings(SettingsTab::Appearance));
+    harness.run_steps(8);
+    assert!(
+        harness.query_by_label_contains("已降级").is_some(),
+        "appearance shows degraded status"
+    );
+    println!(
+        "P4A_GLASS degrade_software=flat forced_on=on user_off=flat hc=flat tokens=18px/0.55/0.35 PASS"
+    );
+    drop(harness);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn now_playing_three_states_lyrics_and_queue() {
+    let dir = temp_dir("np");
+    let mut ui = make_ui(&dir);
+    // Plain MockBackend (no auto-handoff) so the loading state is deterministic.
+    ui.player = pearl_engine::PlayerController::new(
+        Box::new(pearl_engine::backend::MockBackend::new()),
+        pearl_core::events::EventBus::new(),
+    );
+    ui.player
+        .handle_op(QueueOp::Enqueue(vec![tr("v1"), tr("v2")]))
+        .unwrap();
+    ui.player
+        .handle_op(QueueOp::Play { index: Some(0) })
+        .unwrap();
+    ui.state.navigate(Route::NowPlaying);
+    let mut harness = harness_for(ui);
+    harness.step();
+    // Loading state.
+    assert!(
+        harness.query_by_label("正在加载播放…").is_some(),
+        "loading state visible"
+    );
+    // Playing state.
+    harness
+        .state_mut()
+        .player
+        .handle_event(PlayerEvent::Playing);
+    harness.step();
+    assert!(harness.query_by_label("曲目 v1").is_some());
+    assert!(harness.query_by_label("播放/暂停").is_some());
+    assert!(harness.query_by_label("播放队列").is_some());
+    assert!(harness.query_by_label("▶ 曲目 v1 · 测试艺人").is_some());
+    assert!(
+        harness.query_by_label("歌词").is_none(),
+        "lyrics entry hidden when unavailable (no dead button)"
+    );
+    // Lyrics card appears when lyrics exist (plain text scroll).
+    harness.state_mut().lyrics = Some("第一行歌词\n第二行歌词\n第三行歌词".into());
+    harness.step();
+    assert!(harness.query_by_label("歌词").is_some());
+    assert!(harness.query_by_label_contains("第二行歌词").is_some());
+    // Queue click switches the current track.
+    harness.get_by_label("曲目 v2 · 测试艺人").click();
+    harness.step();
+    assert_eq!(harness.state().player.core().queue.pos, Some(1));
+    // Failure state.
+    harness.state_mut().player.handle_event(PlayerEvent::Error {
+        message: "播放通道不可用".into(),
+    });
+    harness.step();
+    assert!(harness.query_by_label("播放失败").is_some());
+    assert!(harness.query_by_label("重试").is_some());
+    assert!(harness
+        .query_by_label("打开「设置 · 网络与代理」")
+        .is_some());
+    println!(
+        "P4B_NOWPLAYING loading=PASS playing=PASS lyrics_show_hide=PASS queue_jump=PASS error=PASS"
+    );
+    drop(harness);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn keyboard_full_chain_search_play_next_settings() {
+    let dir = temp_dir("kbchain");
+    let mut ui = make_ui(&dir);
+    // Pre-seed one track so "下一首" has a real switch target.
+    ui.player
+        .handle_op(QueueOp::Enqueue(vec![tr("warmup")]))
+        .unwrap();
+    let mut harness = harness_for(ui);
+    harness.run();
+
+    // 1) 搜索: Ctrl+K focuses the top search box; type + Enter submits to Search.
+    harness.press_key_modifiers(egui::Modifiers::COMMAND, egui::Key::K);
+    harness.run();
+    assert_eq!(harness.state().state.route(), Route::Search);
+    harness
+        .input_mut()
+        .events
+        .push(egui::Event::Text("pearl".into()));
+    harness.step();
+    assert_eq!(harness.state().search_text, "pearl");
+    harness.press_key(egui::Key::Enter);
+    harness.step();
+    assert_eq!(harness.state().search.input, "pearl");
+    // Inject offline fixture results for the query (sandbox has no network).
+    let raw: serde_json::Value = serde_json::from_str(SEARCH_FIXTURE).unwrap();
+    let res = ytm_api::parse::parse_search(&raw);
+    let first = res.songs.first().cloned().expect("fixture has songs");
+    {
+        let s = harness.state_mut();
+        s.search.debounce_at = None;
+        s.search.loading = false;
+        s.search.error = None;
+        s.search.active_query = "pearl".into();
+        s.search.results = Some(res);
+    }
+    harness.run();
+    assert!(
+        harness.query_by_label(&first.title).is_some(),
+        "search results rendered for {}",
+        first.title
+    );
+    // 2) 播放: focus the result button and activate with the keyboard (Enter).
+    harness.get_by_label(&first.title).focus();
+    harness.run();
+    harness.press_key(egui::Key::Enter);
+    harness.run_steps(6);
+    assert_eq!(harness.state().state.route(), Route::NowPlaying);
+    let qlen = harness.state().player.core().queue.len();
+    let pos_before = harness.state().player.core().queue.pos;
+    assert!(qlen >= 2, "track enqueued and playing (len={qlen})");
+    // 3) 切歌: append a tail track so Next has a target, focus "下一首" and Enter.
+    harness
+        .state_mut()
+        .player
+        .handle_op(QueueOp::Enqueue(vec![tr("tail")]))
+        .unwrap();
+    harness
+        .state_mut()
+        .player
+        .handle_event(PlayerEvent::Playing);
+    harness.run_steps(5);
+    {
+        let node = harness
+            .query_all_by_label("下一首")
+            .last()
+            .expect("next button");
+        node.focus();
+    }
+    harness.run_steps(5);
+    harness.press_key(egui::Key::Enter);
+    harness.run_steps(6);
+    let pos_after = harness.state().player.core().queue.pos;
+    assert_ne!(pos_before, pos_after, "Next switched the current track");
+    // 4) 打开设置: Ctrl+, opens Settings.
+    harness.press_key_modifiers(egui::Modifiers::COMMAND, egui::Key::Comma);
+    harness.run_steps(5);
+    assert_eq!(
+        harness.state().state.route(),
+        Route::Settings(SettingsTab::Account)
+    );
+    println!(
+        "P4B_KEYBOARD search=PASS play=PASS next=PASS(pos {pos_before:?}->{pos_after:?}) settings=PASS"
+    );
+    drop(harness);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn space_toggles_play_pause_when_not_in_text_input() {
+    let dir = temp_dir("space");
+    let mut ui = make_ui(&dir);
+    ui.player
+        .handle_op(QueueOp::Enqueue(vec![tr("v1")]))
+        .unwrap();
+    ui.player
+        .handle_op(QueueOp::Play { index: Some(0) })
+        .unwrap();
+    ui.player.handle_event(PlayerEvent::Playing);
+    let mut harness = harness_for(ui);
+    harness.run_steps(5);
+    assert_eq!(
+        harness.state().player.state(),
+        pearl_engine::queue::QueueState::Playing
+    );
+    harness.press_key(egui::Key::Space);
+    harness.run_steps(5);
+    assert_eq!(
+        harness.state().player.state(),
+        pearl_engine::queue::QueueState::Paused,
+        "Space toggles play/pause when no text input/widget has focus"
+    );
+    println!("P4B_SPACE play_pause=PASS");
+    drop(harness);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn help_overlay_questionmark_opens_escape_closes() {
+    let dir = temp_dir("help");
+    let ui = make_ui(&dir);
+    let mut harness = harness_for(ui);
+    harness.run();
+    assert!(harness.query_by_label("快捷键").is_none());
+    harness.press_key(egui::Key::Questionmark);
+    harness.run();
+    assert!(
+        harness.state().help_open,
+        "? opens the shortcut help overlay"
+    );
+    assert!(harness.query_by_label("快捷键").is_some());
+    assert!(harness.query_by_label("Space").is_some());
+    assert!(harness.query_by_label("Esc").is_some());
+    harness.press_key(egui::Key::Escape);
+    harness.run();
+    assert!(!harness.state().help_open, "Esc closes the overlay");
+    assert!(harness.query_by_label("快捷键").is_none());
+    // Top-bar "?" button is the menu entry.
+    harness.get_by_label("?").click();
+    harness.run();
+    assert!(harness.state().help_open);
+    harness.get_by_label("关闭").click();
+    harness.run();
+    assert!(!harness.state().help_open);
+    println!("P4B_HELP questionmark_open=PASS esc_close=PASS button_open=PASS");
+    drop(harness);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn focus_ring_is_visible_on_focused_widget() {
+    // Pure style assertion: focused widgets resolve to `active` visuals whose
+    // bg_stroke is a ≥2px focus_ring stroke (P4-B accessibility).
+    let ctx = egui::Context::default();
+    pearl_ui_kit::tokens::set_theme(
+        &ctx,
+        ThemeState {
+            id: ThemeId::Light,
+            ..Default::default()
+        },
+    );
+    let v = &ctx.style().visuals;
+    assert!(v.widgets.active.bg_stroke.width >= 2.0);
+    assert_eq!(
+        v.widgets.active.bg_stroke.color,
+        pearl_ui_kit::tokens::Palette::light().focus_ring
+    );
+    assert!(v.selection.stroke.width >= 2.0);
+
+    // kittest: a focused button reports focused state and draws (snapshot).
+    let dir = temp_dir("focus");
+    let ui = make_ui(&dir);
+    let mut harness = harness_for(ui);
+    harness.run();
+    harness.get_by_label("设置").focus();
+    harness.run();
+    let node = harness.get_by_label("设置");
+    assert!(node.is_focused(), "focused widget has keyboard focus");
+    println!(
+        "P4B_FOCUS ring_width={:.1}px color={:?} focused=PASS",
+        v.widgets.active.bg_stroke.width, v.widgets.active.bg_stroke.color
+    );
+    drop(harness);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn d23_3_defects_regressions_home() {
+    let dir = temp_dir("d233home");
+    let ui = make_ui(&dir);
+    let mut harness = harness_for(ui);
+    harness.run();
+    // ① 左下角版本/阶段标签：当前阶段 + 构建标识，不再是 P1。
+    let ver = pearl_app::version_label();
+    assert!(ver.starts_with("v0.1.0 · P4-R1 · "), "ver={ver}");
+    assert!(
+        harness.query_by_label_contains(&ver).is_some(),
+        "version label `{ver}` shown in sidebar"
+    );
+    assert!(harness.query_by_label_contains("v0.1.0 · P1").is_none());
+    // ② 播放条空态正式文案，不再出现「播放条占位」。
+    assert!(harness.query_by_label("未在播放").is_some());
+    assert!(harness
+        .query_by_label("从首页或搜索选择一首歌开始播放")
+        .is_some());
+    assert!(harness.query_by_label_contains("播放条占位").is_none());
+    // ③ 空态按钮置灰（disabled）。
+    assert!(
+        harness.get_by_label("上一首").is_disabled(),
+        "prev disabled when empty"
+    );
+    assert!(
+        harness.get_by_label("▶").is_disabled(),
+        "play disabled when empty"
+    );
+    assert!(
+        harness.get_by_label("下一首").is_disabled(),
+        "next disabled when empty"
+    );
+    // ⑦ 侧栏不再重复「搜索」入口；其余导航项保留。
+    assert!(
+        harness.query_by_label("搜索").is_none(),
+        "sidebar duplicate Search entry removed (top bar is the single quick search)"
+    );
+    for label in ["首页", "探索", "曲库", "设置"] {
+        assert!(
+            harness.query_all_by_label(label).count() >= 1,
+            "nav {label}"
+        );
+    }
+    // ④ 状态胶囊：本地 → 全失败时显示 离线/Degraded。
+    harness.state_mut().network =
+        pearl_core::state::NetworkState::degraded(pearl_core::state::StatusReason::AllProbesFailed);
+    harness.run();
+    assert!(harness.query_by_label("离线").is_some());
+    assert!(harness.query_by_label("本地").is_none());
+    println!("D233 home: 1=PASS 2=PASS 3=disabled 4=degraded_label 7=PASS");
+    drop(harness);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn d23_3_defects_regressions_network_page() {
+    let dir = temp_dir("d233net");
+    let mut ui = make_ui(&dir);
+    let mk = |name: &'static str| pearl_proxy::TargetResult {
+        name,
+        host: "music.youtube.com".into(),
+        via_proxy: true,
+        dns_ms: None,
+        tcp_ms: None,
+        tls_ms: None,
+        http_status: None,
+        total_ms: 3000,
+        ok: false,
+        failure: Some(pearl_proxy::FailureKind::Timeout),
+        detail: String::new(),
+        reason_zh: "连接超时或连接失败：目标或代理在限定时间内没有响应。".into(),
+        suggestion_zh:
+            "检查代理是否在运行、地址与端口是否一致；也可以先切换到「跟随系统」或直连再试。".into(),
+    };
+    ui.diagnostics = Some(pearl_proxy::DiagnosisReport {
+        targets: vec![mk("main"), mk("backup"), mk("probe-3")],
+        timeout_ms: 3000,
+    });
+    ui.save_status = Some("已保存并应用".into());
+    ui.state.navigate(Route::Settings(SettingsTab::Network));
+    let mut harness = harness_for(ui);
+    harness.run();
+    // ⑤ 相同 timeout 建议聚合去重 → 建议文本只出现 1 次（3 个目标共用）。
+    let dup = harness
+        .query_all_by_label_contains("检查代理是否在运行")
+        .count();
+    assert_eq!(dup, 1, "identical timeout suggestion aggregated once");
+    assert_eq!(
+        harness
+            .query_all_by_label_contains("连接超时或连接失败")
+            .count(),
+        1,
+        "identical reason aggregated once"
+    );
+    // ⑥ 「已保存并应用」是按钮下方的状态行，而不是与按钮同一行的「第三个按钮」。
+    let btn = harness.get_by_label("保存并应用").raw_bounds().unwrap();
+    let status = harness.get_by_label("已保存并应用").raw_bounds().unwrap();
+    assert!(
+        status.y0 >= btn.y1,
+        "save status below buttons: status={status:?} button={btn:?}"
+    );
+    println!(
+        "D233 network: 5=dedupe_1 6=status_below_buttons(y {:.0} >= {:.0})",
+        status.y0, btn.y1
+    );
+    drop(harness);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Visual evidence (run with `UPDATE_SNAPSHOTS=1 cargo test -p pearl-app --test p4_kittest -- --ignored`).
+#[test]
+#[ignore]
+fn snapshot_p4_states() {
+    // Focus ring on a focused sidebar button.
+    let dir = temp_dir("snap-focus");
+    let ui = make_ui(&dir);
+    let mut harness = harness_for(ui);
+    harness.run();
+    harness.get_by_label("设置").focus();
+    harness.run();
+    harness.snapshot("p4_focus_ring");
+    drop(harness);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Help overlay.
+    let dir = temp_dir("snap-help");
+    let ui = make_ui(&dir);
+    let mut harness = harness_for(ui);
+    harness.run();
+    harness.press_key(egui::Key::Questionmark);
+    harness.run();
+    harness.snapshot("p4_help_overlay");
+    drop(harness);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Light theme appearance settings.
+    let dir = temp_dir("snap-appearance");
+    let mut ui = make_ui(&dir);
+    ui.theme = ThemeState {
+        id: ThemeId::Light,
+        ..Default::default()
+    };
+    ui.state.navigate(Route::Settings(SettingsTab::Appearance));
+    let mut harness = harness_for(ui);
+    harness.run();
+    harness.snapshot("p4_appearance_light");
+    drop(harness);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // High contrast immersive playing page (flat by design).
+    let dir = temp_dir("snap-hc");
+    let mut ui = make_ui(&dir);
+    ui.theme = ThemeState {
+        id: ThemeId::HighContrast,
+        ..Default::default()
+    };
+    ui.player
+        .handle_op(QueueOp::Enqueue(vec![tr("v1"), tr("v2")]))
+        .unwrap();
+    ui.player
+        .handle_op(QueueOp::Play { index: Some(0) })
+        .unwrap();
+    ui.player.handle_event(PlayerEvent::Playing);
+    ui.state.navigate(Route::NowPlaying);
+    let mut harness = harness_for(ui);
+    for _ in 0..4 {
+        harness.step();
+    }
+    harness.snapshot("p4_nowplaying_hc");
+    drop(harness);
+    let _ = std::fs::remove_dir_all(&dir);
+}

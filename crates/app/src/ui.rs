@@ -9,13 +9,15 @@ use pearl_engine::backend::MockBackend;
 use pearl_engine::dual::DualChannel;
 use pearl_engine::native::NativeBackend;
 use pearl_engine::queue::{QueueOp, QueueState, TrackRef};
-use pearl_engine::PlayerController;
+use pearl_engine::{PlayerController, PlayerEvent};
 use pearl_proxy::{
     DiagnosisReport, Egress, EgressManager, ProxyConfig, ProxyConfigDoc, ProxyMode, RuleAction,
 };
 use pearl_store::Store;
 use pearl_ui_kit::i18n::{state_tip, status_label, t, Key};
-use pearl_ui_kit::tokens::{palette, palette_ctx, Tokens};
+use pearl_ui_kit::tokens::{
+    palette, palette_ctx, resolve_glass, FlatReason, GlassMode, ThemeId, ThemeState, Tokens,
+};
 use pearl_ui_kit::widgets::{status_capsule, surface_frame};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -182,6 +184,24 @@ pub struct PearlUi {
     page_from_cache: bool,
     last_route: Route,
     process_start: Instant,
+    // ---------------- P4-A: theme & glass ----------------
+    /// Active theme (tier + reduced-motion + glass-disabled), persisted in Store.
+    pub theme: ThemeState,
+    /// Glass override mode (auto / forced on / forced flat).
+    pub glass_mode: GlassMode,
+    /// GPU glass runtime created by the eframe shell (None in headless/kittest).
+    pub glass: Option<crate::glass::GlassRuntime>,
+    /// Adapter is software (no GPU) — true when no wgpu render state exists.
+    pub glass_adapter_software: bool,
+    /// GPU glass resources installed and usable.
+    pub glass_ready: bool,
+    glass_slot: usize,
+    /// Last decoded 544 cover raw pixels (for GPU blur upload outside frames).
+    last_cover_raw: Option<(String, u32, u32, Arc<Vec<u8>>)>,
+    last_cover_uploaded: Option<String>,
+    // ---------------- P4-B: keyboard & overlays ----------------
+    /// Shortcut help overlay (`?` or top-bar "?" button).
+    pub help_open: bool,
 }
 
 impl PearlUi {
@@ -328,6 +348,112 @@ impl PearlUi {
             page_from_cache: false,
             last_route: Route::Home,
             process_start,
+            theme: boot.theme_state.clone(),
+            glass_mode: GlassMode::Auto,
+            glass: None,
+            glass_adapter_software: true,
+            glass_ready: false,
+            glass_slot: 0,
+            last_cover_raw: None,
+            last_cover_uploaded: None,
+            help_open: false,
+        }
+    }
+
+    // ---------------- P4-A: theme / glass plumbing ----------------
+
+    /// Push the UI theme into egui memory + visuals whenever it changed.
+    pub fn sync_theme(&self, ctx: &egui::Context) {
+        let current = ctx.data(|m| m.get_temp::<ThemeState>(egui::Id::new("pearl_theme")));
+        if current.as_ref() != Some(&self.theme) {
+            pearl_ui_kit::tokens::set_theme(ctx, self.theme.clone());
+        }
+    }
+
+    /// Effective glass decision for this frame (degradation chain).
+    pub fn flat_reason(&self) -> FlatReason {
+        let r = resolve_glass(&self.theme, self.glass_adapter_software, self.glass_mode);
+        if r.is_flat() {
+            return r;
+        }
+        if !self.glass_ready {
+            return FlatReason::SoftwareAdapter;
+        }
+        FlatReason::None
+    }
+
+    pub fn glass_active(&self) -> bool {
+        self.flat_reason() == FlatReason::None
+    }
+
+    pub fn flat_reason_text(&self) -> String {
+        match self.flat_reason() {
+            FlatReason::None => String::new(),
+            FlatReason::HighContrast => t(Key::GlassReasonHighContrast).to_string(),
+            FlatReason::UserOff => t(Key::GlassReasonUserOff).to_string(),
+            FlatReason::ForcedFlat => t(Key::GlassReasonForcedFlat).to_string(),
+            FlatReason::SoftwareAdapter => {
+                if self.glass_adapter_software {
+                    t(Key::GlassReasonSoftwareAdapter).to_string()
+                } else {
+                    t(Key::GlassReasonForcedFlat).to_string()
+                }
+            }
+        }
+    }
+
+    /// Change the theme (applies immediately + persists `theme.state`).
+    pub fn set_theme_state(&mut self, ctx: &egui::Context, st: ThemeState) {
+        if self.theme == st {
+            return;
+        }
+        self.theme = st;
+        pearl_ui_kit::tokens::set_theme(ctx, self.theme.clone());
+        self.persist_theme();
+    }
+
+    fn persist_theme(&self) {
+        let (Some(store), Some(handle)) = (self.store.clone(), self.handle.clone()) else {
+            return;
+        };
+        let st = self.theme.clone();
+        handle.spawn_blocking(move || {
+            if let Err(e) = crate::boot::save_theme_state(&store, &st) {
+                log::warn!("theme state persist failed: {e}");
+            }
+        });
+    }
+
+    /// Cache key of the current track's 544 cover (for the glass backdrop).
+    fn current_cover_key(&self) -> Option<String> {
+        let core = self.player.core();
+        let track = core.queue.current()?;
+        let base = track.thumb_url.as_deref()?;
+        let cache = self.image_cache.as_ref()?;
+        let url = cache.tiered(base, ThumbSize::W544);
+        Some(ytm_api::image_cache::cache_key(&url))
+    }
+
+    /// Upload the current 544 cover into the glass blur source (event-driven).
+    fn maybe_upload_glass_cover(&mut self) {
+        if !self.glass_active() {
+            return;
+        }
+        let Some(key) = self.current_cover_key() else {
+            return;
+        };
+        if self.last_cover_uploaded.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        let Some((raw_key, w, h, rgba)) = &self.last_cover_raw else {
+            return;
+        };
+        if *raw_key != key {
+            return;
+        }
+        if let Some(g) = &self.glass {
+            g.upload_cover(*w, *h, rgba);
+            self.last_cover_uploaded = Some(key);
         }
     }
 
@@ -455,6 +581,55 @@ impl PearlUi {
             );
             self.state.navigate(Route::NowPlaying);
         }
+    }
+
+    /// Deterministic offline demo state for screenshots / smoke runs: seeds a
+    /// generated 512×512 cover into the image LRU disk index (no network) and
+    /// enqueues three demo tracks, then applies the requested playback state.
+    pub fn seed_demo(&mut self, state: &str) {
+        let base = "https://pearl.invalid/demo-cover-gradient";
+        if let Some(store) = &self.store {
+            let dir = self.data_dir.join("images");
+            let _ = std::fs::create_dir_all(&dir);
+            let full_url = ytm_api::image_cache::thumb_url(base, ThumbSize::W544);
+            let key = ytm_api::image_cache::cache_key(&full_url);
+            let path = dir.join(format!("{key}.png"));
+            if !path.exists() {
+                if let Ok(img) = demo_cover_image(512) {
+                    if img.save(&path).is_ok() {
+                        let bytes = std::fs::metadata(&path)
+                            .map(|m| m.len() as i64)
+                            .unwrap_or(0);
+                        let _ =
+                            store.put_image(&full_url, &path.to_string_lossy(), bytes, now_secs());
+                    }
+                }
+            }
+        }
+        let tracks = vec![
+            TrackRef::new("demo-1", "夜航星图", "Pearl 演示", Some(214))
+                .with_thumb(Some(base.to_string())),
+            TrackRef::new("demo-2", "玻璃海", "Pearl 演示", Some(187)),
+            TrackRef::new("demo-3", "石墨晨光", "Pearl 演示", Some(241)),
+        ];
+        let _ = self.player.handle_op(QueueOp::Enqueue(tracks));
+        let _ = self.player.handle_op(QueueOp::Play { index: Some(0) });
+        match state {
+            "loading" => {}
+            "error" => {
+                self.player.handle_event(PlayerEvent::Error {
+                    message: "播放通道不可用".into(),
+                });
+            }
+            "paused" => {
+                self.player.handle_event(PlayerEvent::Playing);
+                let _ = self.player.handle_op(QueueOp::PlayPause);
+            }
+            _ => {
+                self.player.handle_event(PlayerEvent::Playing);
+            }
+        }
+        self.state.navigate(Route::NowPlaying);
     }
 
     /// Enqueue a track at the end and start playing it immediately.
@@ -1037,9 +1212,10 @@ impl PearlUi {
                     } else {
                         self.home_error = Some(err);
                     }
-                    self.network = NetworkState::local(StatusReason::AllProbesFailed);
+                    // D23-3④: 全部探测失败 = Degraded/离线，不再显示语义冲突的「本地」。
+                    self.network = NetworkState::degraded(StatusReason::AllProbesFailed);
                     self.manager
-                        .set_state(NetworkState::local(StatusReason::AllProbesFailed));
+                        .set_state(NetworkState::degraded(StatusReason::AllProbesFailed));
                 }
                 BgMsg::Explore(Ok((page, ts, from_cache))) => {
                     self.explore.loading = false;
@@ -1121,6 +1297,13 @@ impl PearlUi {
                 BgMsg::Image { key, result } => {
                     self.texture_requests.remove(&key);
                     if let Ok(img) = result {
+                        // Keep raw pixels of the 544 cover so the glass blur source
+                        // can be updated without re-reading/re-decoding (UI thread
+                        // does no decode; this is the already-decoded RGBA).
+                        if self.current_cover_key().as_deref() == Some(key.as_str()) {
+                            self.last_cover_raw =
+                                Some((key.clone(), img.width, img.height, img.rgba.clone()));
+                        }
                         // Build the GPU texture on the UI thread; no IO or decode here.
                         let color = egui::ColorImage::from_rgba_unmultiplied(
                             [img.width as usize, img.height as usize],
@@ -1145,6 +1328,7 @@ impl PearlUi {
                         }
                         self.texture_bytes += bytes;
                         self.evict_textures();
+                        self.maybe_upload_glass_cover();
                         ctx.request_repaint();
                     }
                 }
@@ -1154,7 +1338,10 @@ impl PearlUi {
 
     pub fn ui(&mut self, ctx: &egui::Context) {
         self.frames += 1;
+        self.sync_theme(ctx);
+        self.glass_slot = 0;
         self.poll_background(ctx);
+        self.maybe_upload_glass_cover();
         if self.t_first_frame_ms.is_none() {
             self.t_first_frame_ms = Some(self.process_start.elapsed().as_secs_f64() * 1000.0);
         }
@@ -1169,10 +1356,10 @@ impl PearlUi {
         self.poll_player();
         self.top_bar(ctx);
         self.side_bar(ctx);
-        self.bottom_bar(ctx);
         self.render_queue_drawer(ctx);
         self.central(ctx);
         self.render_playback_bar(ctx);
+        self.render_help_overlay(ctx);
         if self.t_interactive_ms.is_none() {
             self.t_interactive_ms = Some(self.process_start.elapsed().as_secs_f64() * 1000.0);
         }
@@ -1192,7 +1379,9 @@ impl PearlUi {
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let wants_kb = ctx.wants_keyboard_input();
-        let (mut ctrl_k, mut ctrl_comma, mut back, mut forward) = (false, false, false, false);
+        let widget_focused = ctx.memory(|m| m.focused()).is_some();
+        let (mut ctrl_k, mut ctrl_comma, mut back, mut forward, mut space, mut esc, mut help) =
+            (false, false, false, false, false, false, false);
         ctx.input_mut(|i| {
             ctrl_k = i.consume_key(egui::Modifiers::COMMAND, egui::Key::K);
             ctrl_comma = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma);
@@ -1201,6 +1390,17 @@ impl PearlUi {
             if !wants_kb && i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace) {
                 back = true;
             }
+            // P4-B: Space toggles play/pause only when no text input AND no
+            // focused widget (focused buttons use Space to activate themselves).
+            if !wants_kb
+                && !widget_focused
+                && i.consume_key(egui::Modifiers::NONE, egui::Key::Space)
+            {
+                space = true;
+            }
+            esc = i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+            help = i.consume_key(egui::Modifiers::NONE, egui::Key::Questionmark)
+                || i.consume_key(egui::Modifiers::SHIFT, egui::Key::Questionmark);
         });
         if ctrl_k {
             self.state.on_ctrl_k();
@@ -1213,6 +1413,64 @@ impl PearlUi {
         }
         if forward {
             self.state.forward();
+        }
+        if space && !self.player.core().queue.is_empty() {
+            let _ = self.player.handle_op(QueueOp::PlayPause);
+        }
+        if esc {
+            if self.help_open {
+                self.help_open = false;
+            } else if self.queue_open {
+                self.queue_open = false;
+            }
+        }
+        if help {
+            self.help_open = !self.help_open;
+        }
+    }
+
+    /// P4-B shortcut help overlay (`?` or top-bar "?" button; Esc closes).
+    fn render_help_overlay(&mut self, ctx: &egui::Context) {
+        if !self.help_open {
+            return;
+        }
+        let mut open = true;
+        let rows = [
+            (t(Key::ShortcutsRowSearch), "Ctrl+K"),
+            (t(Key::ShortcutsRowNav), "Tab / Shift+Tab"),
+            (t(Key::ShortcutsRowPlayPause), "Space"),
+            (t(Key::ShortcutsRowNextPrev), "⏮ ⏯ ⏭"),
+            (t(Key::ShortcutsRowSettings), "Ctrl+,"),
+            (t(Key::ShortcutsRowEsc), "Esc"),
+            (t(Key::ShortcutsRowHelp), "?"),
+            (t(Key::ShortcutsRowLyrics), "—"),
+        ];
+        egui::Window::new(t(Key::ShortcutsTitle))
+            .id(egui::Id::new("pearl_shortcuts_help"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .frame(pearl_ui_kit::widgets::surface_frame(ctx))
+            .show(ctx, |ui| {
+                ui.set_min_width(380.0);
+                egui::Grid::new("pearl_shortcuts_grid")
+                    .num_columns(2)
+                    .spacing([18.0, 8.0])
+                    .show(ui, |ui| {
+                        for (desc, keys) in rows {
+                            ui.label(egui::RichText::new(keys).strong().color(palette(ui).accent));
+                            ui.label(desc);
+                            ui.end_row();
+                        }
+                    });
+                ui.add_space(8.0);
+                if ui.button(t(Key::ShortcutsClose)).clicked() {
+                    self.help_open = false;
+                }
+            });
+        if !open {
+            self.help_open = false;
         }
     }
 
@@ -1242,10 +1500,27 @@ impl PearlUi {
                     if self.state.take_search_focus() {
                         resp.request_focus();
                     }
+                    // D23-3⑦: 顶栏是唯一的快速搜索入口（Ctrl+K 聚焦，Enter 进入搜索页并查询）；
+                    // 侧栏不再重复放置「搜索」导航项。
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        let q = self.search_text.trim().to_string();
+                        if !q.is_empty() {
+                            self.search.input = q;
+                            self.search.debounce_at = Some(Instant::now());
+                        }
+                        self.state.navigate(Route::Search);
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let capsule = status_capsule(ui, &self.network);
                         if capsule.clicked() {
                             self.state.on_status_capsule_click();
+                        }
+                        if ui
+                            .button("?")
+                            .on_hover_text(t(Key::ShortcutsOpen))
+                            .clicked()
+                        {
+                            self.help_open = !self.help_open;
                         }
                     });
                 });
@@ -1284,11 +1559,11 @@ impl PearlUi {
                         );
                         ui.add_space(6.0);
                     }
+                    // D23-3⑦: 信息架构确认——顶栏搜索框即搜索入口，侧栏不再重复「搜索」。
                     let routes = [
                         Route::Home,
                         Route::Explore,
                         Route::Library,
-                        Route::Search,
                         Route::Settings(SettingsTab::Account),
                     ];
                     for r in routes {
@@ -1338,39 +1613,8 @@ impl PearlUi {
                             self.state.toggle_sidebar();
                         }
                         ui.label(
-                            egui::RichText::new("v0.1.0 · P1")
+                            egui::RichText::new(crate::version_label())
                                 .size(11.0)
-                                .color(palette_ctx(ctx).text_secondary),
-                        );
-                    });
-                });
-            });
-    }
-
-    fn bottom_bar(&self, ctx: &egui::Context) {
-        egui::TopBottomPanel::bottom("pearl_playback")
-            .exact_height(Tokens::BOTTOM_BAR_HEIGHT)
-            .frame(
-                egui::Frame::new()
-                    .fill(palette_ctx(ctx).overlay)
-                    .stroke(egui::Stroke::new(1.0_f32, palette_ctx(ctx).glass_stroke))
-                    .inner_margin(egui::Margin::symmetric(16, 8)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.label(
-                        egui::RichText::new("  ")
-                            .size(40.0)
-                            .background_color(palette_ctx(ctx).surface),
-                    );
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new(t(Key::PlaybackPlaceholder))
-                                .color(palette_ctx(ctx).text),
-                        );
-                        ui.label(
-                            egui::RichText::new("— / —")
-                                .size(12.0)
                                 .color(palette_ctx(ctx).text_secondary),
                         );
                     });
@@ -1588,9 +1832,15 @@ impl PearlUi {
                 ui.set_min_width(600.0_f32.min(ui.available_width()));
                 if tab == SettingsTab::Network {
                     self.network_page(ui);
+                } else if tab == SettingsTab::Appearance {
+                    self.appearance_page(ui);
                 } else if tab == SettingsTab::About {
                     surface_frame(ui.ctx()).show(ui, |ui| {
-                        ui.label("Pearl 0.1.0 · P1 · MIT");
+                        ui.label(format!("Pearl {} · MIT", crate::version_label()));
+                        ui.label(
+                            egui::RichText::new(format!("阶段：{}", crate::APP_STAGE))
+                                .color(palette(ui).text_secondary),
+                        );
                         ui.label(
                             egui::RichText::new(format!("数据目录：{}", self.data_dir.display()))
                                 .color(palette(ui).text_secondary),
@@ -1602,6 +1852,183 @@ impl PearlUi {
                     });
                 }
             });
+        });
+    }
+
+    /// P4-A Appearance tab: four theme tiers (3 palettes + ReducedMotion overlay),
+    /// glass switch + live degrade status, WCAG contrast numbers, live preview.
+    fn appearance_page(&mut self, ui: &mut egui::Ui) {
+        // --- Theme tier ---
+        surface_frame(ui.ctx()).show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(t(Key::AppearanceThemeTitle))
+                    .strong()
+                    .size(16.0),
+            );
+            ui.add_space(6.0);
+            let mut next: Option<ThemeId> = None;
+            ui.horizontal(|ui| {
+                for id in ThemeId::ALL {
+                    let key = match id {
+                        ThemeId::DarkGlass => Key::ThemeDarkGlass,
+                        ThemeId::Light => Key::ThemeLight,
+                        ThemeId::HighContrast => Key::ThemeHighContrast,
+                    };
+                    if ui.selectable_label(self.theme.id == id, t(key)).clicked()
+                        && self.theme.id != id
+                    {
+                        next = Some(id);
+                    }
+                }
+            });
+            if let Some(id) = next {
+                let mut st = self.theme.clone();
+                st.id = id;
+                self.set_theme_state(ui.ctx(), st);
+            }
+            ui.add_space(6.0);
+            let mut rm = self.theme.reduced_motion;
+            if ui.checkbox(&mut rm, t(Key::ThemeReducedMotion)).changed() {
+                let mut st = self.theme.clone();
+                st.reduced_motion = rm;
+                self.set_theme_state(ui.ctx(), st);
+            }
+            ui.label(
+                egui::RichText::new(t(Key::ThemeReducedMotionHint))
+                    .size(12.0)
+                    .color(palette(ui).text_secondary),
+            );
+        });
+
+        ui.add_space(8.0);
+        // --- Glass ---
+        surface_frame(ui.ctx()).show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(t(Key::AppearanceGlassTitle))
+                    .strong()
+                    .size(16.0),
+            );
+            ui.add_space(6.0);
+            let mut on = !self.theme.glass_disabled;
+            let hc = self.theme.id == ThemeId::HighContrast;
+            let cb = ui.add_enabled(
+                !hc,
+                egui::Checkbox::new(&mut on, t(Key::AppearanceGlassToggle)),
+            );
+            if cb.changed() {
+                let mut st = self.theme.clone();
+                st.glass_disabled = !on;
+                self.set_theme_state(ui.ctx(), st);
+            }
+            ui.label(
+                egui::RichText::new(t(Key::AppearanceGlassHint))
+                    .size(12.0)
+                    .color(palette(ui).text_secondary),
+            );
+            ui.add_space(4.0);
+            let pal = self.theme.palette();
+            let g = self.theme.glass_params();
+            if self.glass_active() {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} · 模糊 {}px · 不透明度 {:.0}%",
+                        t(Key::AppearanceGlassOn),
+                        g.blur_radius_px,
+                        g.opacity * 100.0
+                    ))
+                    .size(12.0)
+                    .color(pal.success),
+                );
+            } else {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}{}",
+                        t(Key::AppearanceGlassOffPrefix),
+                        self.flat_reason_text()
+                    ))
+                    .size(12.0)
+                    .color(pal.warning),
+                );
+            }
+        });
+
+        ui.add_space(8.0);
+        // --- Contrast (色值计算) ---
+        surface_frame(ui.ctx()).show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(t(Key::AppearanceContrastTitle))
+                    .strong()
+                    .size(16.0),
+            );
+            ui.add_space(4.0);
+            for (name, ratio) in pearl_ui_kit::tokens::contrast_pairs(&self.theme.palette()) {
+                ui.label(
+                    egui::RichText::new(format!("{name}：{ratio:.2}:1"))
+                        .size(12.0)
+                        .color(palette(ui).text_secondary),
+                );
+            }
+        });
+
+        ui.add_space(8.0);
+        // --- Live preview ---
+        surface_frame(ui.ctx()).show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(t(Key::AppearancePreviewTitle))
+                    .strong()
+                    .size(16.0),
+            );
+            ui.add_space(6.0);
+            let pal = palette(ui);
+            let (rect, _) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width().min(520.0), 96.0),
+                egui::Sense::hover(),
+            );
+            let p = ui.painter();
+            p.rect_filled(rect, 10.0, pal.background);
+            p.rect_stroke(
+                rect,
+                10.0,
+                egui::Stroke::new(1.0_f32, pal.glass_stroke),
+                egui::StrokeKind::Inside,
+            );
+            let card = egui::Rect::from_min_size(
+                rect.min + egui::vec2(12.0, 12.0),
+                egui::vec2(rect.width() - 24.0, 72.0),
+            );
+            p.rect_filled(card, 8.0, pal.surface);
+            p.rect_stroke(
+                card,
+                8.0,
+                egui::Stroke::new(1.0_f32, pal.glass_stroke),
+                egui::StrokeKind::Inside,
+            );
+            p.text(
+                card.min + egui::vec2(12.0, 12.0),
+                egui::Align2::LEFT_TOP,
+                "Pearl 预览 · 正文",
+                egui::FontId::proportional(14.0),
+                pal.text,
+            );
+            p.text(
+                card.min + egui::vec2(12.0, 34.0),
+                egui::Align2::LEFT_TOP,
+                "次要文字 Secondary",
+                egui::FontId::proportional(12.0),
+                pal.text_secondary,
+            );
+            p.circle_filled(card.min + egui::vec2(150.0, 46.0), 8.0, pal.accent);
+            p.circle_filled(card.min + egui::vec2(174.0, 46.0), 8.0, pal.success);
+            p.circle_filled(card.min + egui::vec2(198.0, 46.0), 8.0, pal.warning);
+            p.rect_stroke(
+                egui::Rect::from_min_size(
+                    card.min + egui::vec2(226.0, 32.0),
+                    egui::vec2(96.0, 28.0),
+                ),
+                6.0,
+                egui::Stroke::new(2.0_f32, pal.focus_ring),
+                egui::StrokeKind::Inside,
+            );
         });
     }
 
@@ -1734,15 +2161,17 @@ impl PearlUi {
                     self.spawn_retest();
                 }
             }
-            if let Some(st) = &self.save_status {
-                let color = if st.starts_with(t(Key::SaveOk)) {
-                    palette(ui).success
-                } else {
-                    palette(ui).warning
-                };
-                ui.label(egui::RichText::new(st).color(color));
-            }
         });
+        // D23-3⑥: 状态行独立在按钮下方，不再和按钮挤在同一行像「第三个按钮」。
+        if let Some(st) = &self.save_status {
+            ui.add_space(4.0);
+            let color = if st.starts_with(t(Key::SaveOk)) {
+                palette(ui).success
+            } else {
+                palette(ui).warning
+            };
+            ui.label(egui::RichText::new(st).size(12.0).color(color));
+        }
 
         ui.add_space(8.0);
         surface_frame(ui.ctx()).show(ui, |ui| {
@@ -1782,13 +2211,23 @@ impl PearlUi {
                                 .unwrap_or_else(|| "-".into()),
                             tgt.total_ms
                         ));
+                    }
+                    // D23-3⑤: 按「原因 + 建议」聚合去重，多个目标同样超时只显示一条建议。
+                    let mut seen: Vec<(&str, &str)> = Vec::new();
+                    for tgt in &rep.targets {
+                        let key = (tgt.reason_zh.as_str(), tgt.suggestion_zh.as_str());
+                        if !seen.contains(&key) {
+                            seen.push(key);
+                        }
+                    }
+                    for (reason, suggest) in seen {
                         ui.label(
                             egui::RichText::new(format!(
                                 "  {}{}  {}{}",
                                 t(Key::DiagReasonPrefix),
-                                tgt.reason_zh,
+                                reason,
                                 t(Key::DiagSuggestPrefix),
-                                tgt.suggestion_zh
+                                suggest
                             ))
                             .size(12.0)
                             .color(palette(ui).text_secondary),
@@ -2351,43 +2790,36 @@ impl PearlUi {
         self.player.poll_backend();
     }
 
-    /// Bottom playback bar: prev / play-pause / next, progress, volume, queue.
+    /// Bottom playback bar: prev / play-pause / next, progress, queue.
     fn render_playback_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("playback_bar").show(ctx, |ui| {
             ui.add_space(4.0);
-            let (state, _pos, dur, title) = {
-                let core = self.player.core();
-                (
-                    core.state,
-                    if core.queue.current().is_some() {
-                        core.queue.pos
-                    } else {
-                        None
-                    },
-                    core.queue
-                        .current()
-                        .and_then(|t| t.duration_secs.map(f64::from)),
-                    core.queue
-                        .current()
-                        .map(|t| format!("{} — {}", t.title, t.artists))
-                        .unwrap_or_default(),
-                )
-            };
+            let core = self.player.core().clone();
+            let state = core.state;
+            let current = core.queue.current().cloned();
+            let has_queue = !core.queue.is_empty();
             ui.horizontal(|ui| {
-                if ui.button(t(Key::PlayerPrev)).clicked() {
+                // D23-3③: 空态（无队列）时 上一首 / 播放 / 下一首 置灰。
+                let prev = ui.add_enabled(has_queue, egui::Button::new(t(Key::PlayerPrev)));
+                if prev.clicked() {
                     let _ = self.player.handle_op(QueueOp::Prev);
                 }
                 let pp_label = match state {
                     QueueState::Playing => "⏸",
                     _ => "▶",
                 };
-                if ui.button(pp_label).clicked() {
+                let pp = ui.add_enabled(has_queue, egui::Button::new(pp_label));
+                if pp.clicked() {
                     let _ = self.player.handle_op(QueueOp::PlayPause);
                 }
-                if ui.button(t(Key::PlayerNext)).clicked() {
+                let next = ui.add_enabled(has_queue, egui::Button::new(t(Key::PlayerNext)));
+                if next.clicked() {
                     let _ = self.player.handle_op(QueueOp::Next);
                 }
                 // Progress + title (read-only here; seek handled on drag end).
+                let dur = current
+                    .as_ref()
+                    .and_then(|t| t.duration_secs.map(f64::from));
                 if let (Some(p), Some(d)) = (self.player.backend_position(), dur) {
                     if d > 0.0 {
                         let frac = (p / d).clamp(0.0, 1.0) as f32;
@@ -2398,11 +2830,26 @@ impl PearlUi {
                         );
                     }
                 }
-                ui.label(
-                    egui::RichText::new(title)
-                        .size(12.0)
-                        .color(palette(ui).text_secondary),
-                );
+                match &current {
+                    Some(track) => {
+                        ui.label(
+                            egui::RichText::new(format!("{} — {}", track.title, track.artists))
+                                .size(12.0)
+                                .color(palette(ui).text_secondary),
+                        );
+                    }
+                    None => {
+                        // D23-3②: 正式空态文案（P3-C 三态已交付；不再出现「播放条占位」）。
+                        ui.label(
+                            egui::RichText::new(t(Key::PlaybackEmptyTitle)).color(palette(ui).text),
+                        );
+                        ui.label(
+                            egui::RichText::new(t(Key::PlaybackEmptyHint))
+                                .size(12.0)
+                                .color(palette(ui).text_secondary),
+                        );
+                    }
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button(t(Key::PlayerQueue)).clicked() {
                         self.queue_open = !self.queue_open;
@@ -2411,6 +2858,47 @@ impl PearlUi {
             });
             ui.add_space(4.0);
         });
+    }
+
+    /// Rounded card: GPU glass panel when glass is active, flat token surface otherwise.
+    fn themed_card<R>(
+        &mut self,
+        ui: &mut egui::Ui,
+        width: Option<f32>,
+        add: impl FnOnce(&mut Self, &mut egui::Ui) -> R,
+    ) -> R {
+        let glass = self.glass_active();
+        let theme = self.theme.clone();
+        let slot = self.glass_slot;
+        if glass {
+            self.glass_slot = (self.glass_slot + 1) % crate::glass::PANEL_SLOTS;
+        }
+        let pal = theme.palette();
+        let idx = if glass {
+            Some(ui.painter().add(egui::Shape::Noop))
+        } else {
+            None
+        };
+        let frame = egui::Frame::new()
+            .fill(if glass {
+                egui::Color32::TRANSPARENT
+            } else {
+                pal.surface
+            })
+            .stroke(egui::Stroke::new(1.0_f32, pal.glass_stroke))
+            .corner_radius(14)
+            .inner_margin(16.0);
+        let res = frame.show(ui, |ui| {
+            if let Some(w) = width {
+                ui.set_width(w);
+            }
+            add(self, ui)
+        });
+        if let (true, Some(i)) = (glass, idx) {
+            let shape = crate::glass::panel_shape(ui, res.response.rect, &theme, slot);
+            ui.painter().set(i, shape);
+        }
+        res.inner
     }
 
     /// Right-side queue drawer (list + jump).
@@ -2444,36 +2932,50 @@ impl PearlUi {
         });
     }
 
-    /// Minimal now-playing page (cover / title / artists / progress) with the
-    /// three required states: loading, playing, failure.
+    /// Immersive now-playing page (P4-B): 544 cover (cover LRU) + GPU-blurred
+    /// cover backdrop + lyrics card (text scroll, hidden when unavailable) +
+    /// queue + controls; three states: loading / playing / failure.
     fn render_now_playing(&mut self, ui: &mut egui::Ui) {
-        ui.heading(t(Key::PageNowPlayingTitle));
-        ui.add_space(12.0);
+        let glass = self.glass_active();
+        let theme = self.theme.clone();
+        let page_rect = ui.max_rect();
+        if glass {
+            // Blurred cover backdrop painted first (behind the page content).
+            let idx = ui.painter().add(egui::Shape::Noop);
+            let shape = crate::glass::backdrop_shape(ui, page_rect, &theme, 1.0);
+            ui.painter().set(idx, shape);
+        }
+        ui.horizontal(|ui| {
+            if ui.button(t(Key::NowPlayingBack)).clicked() && !self.state.back() {
+                self.state.navigate(Route::Home);
+            }
+            ui.heading(t(Key::PageNowPlayingTitle));
+        });
+        ui.add_space(10.0);
         let core = self.player.core().clone();
         let state = core.state;
-        let (_title, artists, dur) = match core.queue.current() {
-            Some(t) => (
-                t.title.clone(),
-                t.artists.clone(),
-                t.duration_secs.map(f64::from),
-            ),
-            None => (String::new(), String::new(), None),
-        };
+        let current = core.queue.current().cloned();
 
         match state {
             QueueState::Idle | QueueState::Stopped => {
-                surface_frame(ui.ctx()).show(ui, |ui| {
+                self.themed_card(ui, None, |_, ui| {
                     ui.set_min_width(ui.available_width().clamp(360.0, 520.0));
-                    ui.label(t(Key::QueueEmpty));
+                    ui.heading(t(Key::PlaybackEmptyTitle));
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(t(Key::NowPlayingEmptyHint))
+                            .color(palette(ui).text_secondary),
+                    );
                 });
             }
             QueueState::Loading | QueueState::Buffering => {
-                surface_frame(ui.ctx()).show(ui, |ui| {
+                self.themed_card(ui, None, |this, ui| {
                     ui.set_min_width(ui.available_width().clamp(360.0, 520.0));
-                    ui.add(egui::ProgressBar::new(0.0).text(t(Key::PlaybackLoading)));
-                    if let Some(track) = core.queue.current() {
+                    ui.label(egui::RichText::new(t(Key::PlaybackLoading)).strong());
+                    ui.add(egui::ProgressBar::new(0.0));
+                    if let Some(track) = &current {
                         ui.add_space(8.0);
-                        self.cover_ui(ui, track.thumb_url.as_deref(), ThumbSize::W226, 226.0);
+                        this.cover_ui(ui, track.thumb_url.as_deref(), ThumbSize::W544, 300.0);
                         ui.heading(&track.title);
                         ui.label(
                             egui::RichText::new(&track.artists).color(palette(ui).text_secondary),
@@ -2482,8 +2984,8 @@ impl PearlUi {
                 });
             }
             QueueState::Error => {
-                surface_frame(ui.ctx()).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width().clamp(360.0, 520.0));
+                self.themed_card(ui, None, |this, ui| {
+                    ui.set_min_width(ui.available_width().clamp(360.0, 560.0));
                     ui.heading(t(Key::PlaybackFailedTitle));
                     ui.add_space(6.0);
                     if let Some(err) = core.last_error() {
@@ -2499,71 +3001,149 @@ impl PearlUi {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if ui.button(t(Key::PlaybackRetry)).clicked() {
-                            let _ = self.player.core_mut().retry();
-                            self.push_backend_started();
+                            let _ = this.player.core_mut().retry();
+                            this.push_backend_started();
                         }
                         if ui.button(t(Key::PlaybackOpenNetSettings)).clicked() {
-                            self.state
-                                .navigate(Route::Settings(crate::shell::SettingsTab::Network));
+                            this.state.navigate(Route::Settings(SettingsTab::Network));
                         }
                     });
                 });
             }
             QueueState::Playing | QueueState::Paused => {
-                surface_frame(ui.ctx()).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width().clamp(360.0, 520.0));
-                    if let Some(track) = core.queue.current() {
-                        self.cover_ui(ui, track.thumb_url.as_deref(), ThumbSize::W226, 226.0);
-                        ui.add_space(6.0);
-                        ui.heading(&track.title);
-                        ui.label(egui::RichText::new(&artists).color(palette(ui).text_secondary));
-                    }
-                    ui.add_space(8.0);
-                    let (p, d) = self.player.backend_position_dur(dur);
-                    ui.add(
-                        egui::ProgressBar::new(if d > 0.0 {
-                            ((p / d).clamp(0.0, 1.0)) as f32
-                        } else {
-                            0.0
-                        })
-                        .text(format!(
-                            "{} / {}",
-                            fmt_secs(p),
-                            fmt_secs(d)
-                        )),
-                    );
-                    ui.add_space(8.0);
-                    // P3-G lyrics area: visible only when lyrics exist
-                    // (no dead button/placeholder when unavailable).
-                    if self.lyrics_loading {
-                        ui.label(
-                            egui::RichText::new(t(Key::LyricsLoading))
-                                .size(12.0)
-                                .color(palette(ui).text_secondary),
-                        );
-                    } else if let Some(text) = &self.lyrics.clone() {
-                        ui.label(egui::RichText::new(t(Key::LyricsTitle)).strong().size(12.0));
-                        egui::ScrollArea::vertical()
-                            .id_salt("now_playing_lyrics")
-                            .max_height(140.0)
-                            .show(ui, |ui| {
-                                ui.label(egui::RichText::new(text).size(12.0));
+                self.themed_card(ui, None, |this, ui| {
+                    ui.horizontal_top(|ui| {
+                        if let Some(track) = &current {
+                            // 544 cover through the cover LRU.
+                            this.cover_ui(ui, track.thumb_url.as_deref(), ThumbSize::W544, 300.0);
+                        }
+                        ui.add_space(8.0);
+                        ui.vertical(|ui| {
+                            if let Some(track) = &current {
+                                ui.label(
+                                    egui::RichText::new(&track.title)
+                                        .size(24.0)
+                                        .strong()
+                                        .color(palette(ui).text),
+                                );
+                                ui.label(
+                                    egui::RichText::new(&track.artists)
+                                        .size(14.0)
+                                        .color(palette(ui).text_secondary),
+                                );
+                            }
+                            ui.add_space(10.0);
+                            let dur = current
+                                .as_ref()
+                                .and_then(|t| t.duration_secs.map(f64::from));
+                            let (p, d) = this.player.backend_position_dur(dur);
+                            ui.add(
+                                egui::ProgressBar::new(if d > 0.0 {
+                                    ((p / d).clamp(0.0, 1.0)) as f32
+                                } else {
+                                    0.0
+                                })
+                                .text(format!(
+                                    "{} / {}",
+                                    fmt_secs(p),
+                                    fmt_secs(d)
+                                )),
+                            );
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if ui.button(t(Key::PlayerPrev)).clicked() {
+                                    let _ = this.player.handle_op(QueueOp::Prev);
+                                }
+                                if ui.button(t(Key::PlayerPlayPause)).clicked() {
+                                    let _ = this.player.handle_op(QueueOp::PlayPause);
+                                }
+                                if ui.button(t(Key::PlayerNext)).clicked() {
+                                    let _ = this.player.handle_op(QueueOp::Next);
+                                }
+                                let st = this.player.state();
+                                let st_label = match st {
+                                    QueueState::Paused => "已暂停",
+                                    QueueState::Playing => "播放中",
+                                    _ => "",
+                                };
+                                ui.label(
+                                    egui::RichText::new(st_label)
+                                        .size(12.0)
+                                        .color(palette(ui).text),
+                                );
                             });
+                        });
+                    });
+                    ui.add_space(10.0);
+                    // Lyrics card: pure-text scroll; hidden entirely when unavailable
+                    // (no dead buttons / placeholder entries).
+                    let show_lyrics = this.lyrics_loading || this.lyrics.is_some();
+                    if show_lyrics {
+                        this.themed_card(ui, None, |this2, ui| {
+                            ui.label(egui::RichText::new(t(Key::LyricsTitle)).strong().size(14.0));
+                            ui.add_space(4.0);
+                            if this2.lyrics_loading {
+                                ui.label(
+                                    egui::RichText::new(t(Key::LyricsLoading))
+                                        .size(12.0)
+                                        .color(palette(ui).text_secondary),
+                                );
+                            } else if let Some(text) = this2.lyrics.clone() {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("now_playing_lyrics")
+                                    .max_height(180.0)
+                                    .show(ui, |ui| {
+                                        ui.label(egui::RichText::new(text).size(13.0));
+                                    });
+                            }
+                        });
+                        ui.add_space(8.0);
                     }
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui.button(t(Key::PlayerPrev)).clicked() {
-                            let _ = self.player.handle_op(QueueOp::Prev);
-                        }
-                        if ui.button(t(Key::PlayerPlayPause)).clicked() {
-                            let _ = self.player.handle_op(QueueOp::PlayPause);
-                        }
-                        if ui.button(t(Key::PlayerNext)).clicked() {
-                            let _ = self.player.handle_op(QueueOp::Next);
-                        }
+                    // Queue merged into the immersive page.
+                    this.themed_card(ui, None, |this2, ui| {
+                        this2.now_playing_queue_ui(ui);
                     });
                 });
             }
+        }
+    }
+
+    /// Queue list used by the immersive page (current track marked with ▶).
+    fn now_playing_queue_ui(&mut self, ui: &mut egui::Ui) {
+        let (items, cur) = {
+            let core = self.player.core();
+            (core.queue.items.clone(), core.queue.pos)
+        };
+        ui.label(
+            egui::RichText::new(t(Key::QueueDrawerTitle))
+                .strong()
+                .size(14.0),
+        );
+        ui.add_space(4.0);
+        if items.is_empty() {
+            ui.label(
+                egui::RichText::new(t(Key::NowPlayingQueueEmpty))
+                    .size(12.0)
+                    .color(palette(ui).text_secondary),
+            );
+            return;
+        }
+        let mut jump: Option<usize> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("np_queue_list")
+            .max_height(280.0)
+            .show(ui, |ui| {
+                for (i, it) in items.iter().enumerate() {
+                    let selected = Some(i) == cur;
+                    let marker = if selected { "▶ " } else { "" };
+                    let label = format!("{marker}{} · {}", it.title, it.artists);
+                    if ui.selectable_label(selected, label).clicked() {
+                        jump = Some(i);
+                    }
+                }
+            });
+        if let Some(i) = jump {
+            let _ = self.player.handle_op(QueueOp::Play { index: Some(i) });
         }
     }
 
@@ -2612,6 +3192,25 @@ fn placeholder_box(ui: &mut egui::Ui, dim: f32) {
 fn fmt_secs(secs: f64) -> String {
     let s = secs.max(0.0) as u64;
     format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// Procedural 512×512 demo cover (deep violet → teal → amber waves). Offline.
+fn demo_cover_image(size: u32) -> Result<image::RgbaImage, ()> {
+    let mut buf = Vec::with_capacity((size * size * 4) as usize);
+    for y in 0..size {
+        for x in 0..size {
+            let fx = x as f32 / size as f32;
+            let fy = y as f32 / size as f32;
+            let w1 = 0.5 + 0.5 * ((fx * 3.4 + fy * 2.1) * std::f32::consts::PI).sin();
+            let w2 = 0.5 + 0.5 * ((fy * 4.2 - fx * 1.7) * std::f32::consts::PI).cos();
+            let w3 = 0.5 + 0.5 * (((fx + fy) * 2.6) * std::f32::consts::PI).sin();
+            let r = (26.0 + 120.0 * w1 * (0.35 + 0.65 * fy) + 62.0 * w3) as u8;
+            let g = (30.0 + 95.0 * w2 * (0.4 + 0.6 * fx) + 40.0 * w1) as u8;
+            let b = (62.0 + 150.0 * w3 * (0.3 + 0.7 * (1.0 - fy)) + 30.0 * w2) as u8;
+            buf.extend_from_slice(&[r, g, b, 255]);
+        }
+    }
+    image::RgbaImage::from_raw(size, size, buf).ok_or(())
 }
 
 fn now_secs() -> i64 {

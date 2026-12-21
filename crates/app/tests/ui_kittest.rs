@@ -273,10 +273,15 @@ fn offline_dead_port_flow_keeps_form_and_ui_responsive() {
     let elapsed = t0.elapsed().as_millis();
     let s = harness.state();
     assert!(saw_probing, "must observe Probing transition");
+    // D23-3④: 全部探测失败 = Degraded（离线），不再显示语义冲突的「本地」。
     assert_eq!(
         s.network.status,
-        pearl_core::state::NetworkStatus::Local,
-        "dead proxy => Local"
+        pearl_core::state::NetworkStatus::Degraded,
+        "dead proxy => Degraded (offline)"
+    );
+    assert_eq!(
+        s.network.reason,
+        pearl_core::state::StatusReason::AllProbesFailed
     );
     assert!(
         elapsed <= 8000,

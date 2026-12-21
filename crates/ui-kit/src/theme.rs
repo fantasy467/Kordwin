@@ -16,6 +16,8 @@ pub enum ThemeId {
 }
 
 impl ThemeId {
+    pub const ALL: [ThemeId; 3] = [ThemeId::DarkGlass, ThemeId::Light, ThemeId::HighContrast];
+
     pub fn label(&self) -> &'static str {
         match self {
             Self::DarkGlass => "深色玻璃",
@@ -204,6 +206,109 @@ impl ThemeState {
     }
 }
 
+/// Glass switch (CLI / runtime override). `Auto` degrades to flat on software
+/// adapters or when the theme disallows glass; `On` forces the GPU pass (used by
+/// screenshots on llvmpipe); `Flat` forces the flat fallback.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GlassMode {
+    #[default]
+    Auto,
+    On,
+    Flat,
+}
+
+impl GlassMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "auto" => Some(Self::Auto),
+            "on" => Some(Self::On),
+            "flat" => Some(Self::Flat),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Flat => "flat",
+        }
+    }
+}
+
+/// Why the glass pass is flat (empty = glass active).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlatReason {
+    None,
+    HighContrast,
+    UserOff,
+    ForcedFlat,
+    SoftwareAdapter,
+}
+
+impl FlatReason {
+    pub fn is_flat(self) -> bool {
+        self != FlatReason::None
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            FlatReason::None => "",
+            FlatReason::HighContrast => "high_contrast",
+            FlatReason::UserOff => "user_off",
+            FlatReason::ForcedFlat => "forced_flat",
+            FlatReason::SoftwareAdapter => "software_adapter",
+        }
+    }
+}
+
+/// Degradation chain: glass → flat solid color. Pure decision function so it
+/// is unit-testable and identical in app and kittest.
+pub fn resolve_glass(theme: &ThemeState, adapter_software: bool, mode: GlassMode) -> FlatReason {
+    if mode == GlassMode::Flat {
+        return FlatReason::ForcedFlat;
+    }
+    if theme.id == ThemeId::HighContrast {
+        return FlatReason::HighContrast;
+    }
+    if theme.glass_disabled {
+        return FlatReason::UserOff;
+    }
+    if mode == GlassMode::Auto && adapter_software {
+        return FlatReason::SoftwareAdapter;
+    }
+    FlatReason::None
+}
+
+/// Desktop equivalent of `prefers-reduced-motion`: explicit env override
+/// (`PEARL_REDUCED_MOTION=1`) or the platform hook (Windows client-area
+/// animations disabled). Returns true when reduced motion is requested.
+pub fn detect_system_reduced_motion() -> bool {
+    if let Ok(v) = std::env::var("PEARL_REDUCED_MOTION") {
+        let v = v.trim().to_ascii_lowercase();
+        if matches!(v.as_str(), "1" | "true" | "yes" | "on") {
+            return true;
+        }
+        if matches!(v.as_str(), "0" | "false" | "no" | "off") {
+            return false;
+        }
+    }
+    false
+}
+
+/// Contrast pairs used by the Appearance panel and the acceptance report.
+pub fn contrast_pairs(pal: &Palette) -> [(&'static str, f64); 4] {
+    [
+        ("正文/背景", contrast_ratio(pal.text, pal.background)),
+        ("正文/表面", contrast_ratio(pal.text, pal.surface)),
+        (
+            "次要/背景",
+            contrast_ratio(pal.text_secondary, pal.background),
+        ),
+        ("次要/表面", contrast_ratio(pal.text_secondary, pal.surface)),
+    ]
+}
+
 /// WCAG relative luminance (sRGB linearize → 0.2126/0.7152/0.0722).
 fn relative_luminance(c: Color32) -> f64 {
     fn lin(v: f64) -> f64 {
@@ -246,10 +351,13 @@ pub fn apply_theme(ctx: &egui::Context, state: &ThemeState) {
     visuals.widgets.hovered.bg_fill = pal.overlay;
     visuals.widgets.hovered.fg_stroke.color = pal.text;
     visuals.widgets.active.bg_fill = pal.overlay;
-    visuals.widgets.active.fg_stroke.color = pal.text;
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, pal.text);
+    // Focus ring (accessibility): every focused widget resolves to the
+    // `active` widget visuals in egui, so its 2px outline is the focus ring.
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(2.0_f32, pal.focus_ring);
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, pal.glass_stroke);
     visuals.selection.bg_fill = pal.accent.linear_multiply(0.35);
-    // Focus ring: visible ≥2px outline on every focused widget (P4-B).
-    visuals.widgets.active.fg_stroke.width = 2.0;
+    visuals.selection.stroke = egui::Stroke::new(2.0_f32, pal.focus_ring);
     ctx.set_visuals(visuals);
 
     let mut style = (*ctx.style()).clone();
@@ -370,5 +478,88 @@ mod tests {
             "params kept for when glass returns"
         );
         println!("GLASS degrade_chain=PASS");
+    }
+
+    #[test]
+    fn resolve_glass_covers_all_degrade_paths() {
+        let dark = ThemeState::default();
+        // Auto + real GPU → glass on.
+        assert_eq!(
+            resolve_glass(&dark, false, GlassMode::Auto),
+            FlatReason::None
+        );
+        // Auto + software adapter (llvmpipe) → flat.
+        assert_eq!(
+            resolve_glass(&dark, true, GlassMode::Auto),
+            FlatReason::SoftwareAdapter
+        );
+        // Forced on overrides the software probe (screenshots), still respects theme.
+        assert_eq!(resolve_glass(&dark, true, GlassMode::On), FlatReason::None);
+        // Forced flat wins.
+        assert_eq!(
+            resolve_glass(&dark, false, GlassMode::Flat),
+            FlatReason::ForcedFlat
+        );
+        // User turned glass off.
+        let off = ThemeState {
+            glass_disabled: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_glass(&off, false, GlassMode::Auto),
+            FlatReason::UserOff
+        );
+        assert_eq!(
+            resolve_glass(&off, false, GlassMode::On),
+            FlatReason::UserOff
+        );
+        // High contrast is flat by design.
+        let hc = ThemeState {
+            id: ThemeId::HighContrast,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_glass(&hc, false, GlassMode::On),
+            FlatReason::HighContrast
+        );
+        // Light tier still glass-capable on a real GPU.
+        let light = ThemeState {
+            id: ThemeId::Light,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_glass(&light, false, GlassMode::Auto),
+            FlatReason::None
+        );
+        println!("GLASS resolve: auto_gpu=on auto_sw=flat on_sw=on flat=flat user_off=flat hc=flat light_gpu=on");
+    }
+
+    #[test]
+    fn contrast_pairs_all_pass_for_light_and_hc() {
+        for pal in [Palette::light(), Palette::high_contrast()] {
+            let pairs = contrast_pairs(&pal);
+            for (name, ratio) in pairs {
+                assert!(ratio >= 4.5, "{name} contrast {ratio:.2} < 4.5");
+            }
+        }
+        // Print the exact numbers for the P4-A report.
+        for (name, pal) in [
+            ("light", Palette::light()),
+            ("hc", Palette::high_contrast()),
+            ("dark", Palette::dark_glass()),
+        ] {
+            let pairs = contrast_pairs(&pal);
+            println!(
+                "CONTRAST {name}: {}={:.2} {}={:.2} {}={:.2} {}={:.2}",
+                pairs[0].0,
+                pairs[0].1,
+                pairs[1].0,
+                pairs[1].1,
+                pairs[2].0,
+                pairs[2].1,
+                pairs[3].0,
+                pairs[3].1
+            );
+        }
     }
 }

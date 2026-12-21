@@ -55,6 +55,49 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
 
+    // Windows resources: application icon (ID 101) + DPI-aware manifest.
+    // Compiled with windres from the windows-gnu toolchain and linked only into
+    // the `kordwin` binary; Linux dev/test builds are unaffected.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let root = manifest_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| manifest_dir.clone());
+        let win_dir = root.join("packaging").join("windows");
+        let rc = win_dir.join("kordwin.rc");
+        for f in [
+            &rc,
+            &win_dir.join("kordwin.ico"),
+            &win_dir.join("kordwin.manifest"),
+        ] {
+            println!("cargo:rerun-if-changed={}", f.display());
+        }
+        let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap_or_default());
+        let obj = out_dir.join("kordwin-res.o");
+        let windres = std::env::var("WINDRES").unwrap_or_else(|_| {
+            match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+                Ok("aarch64") => "aarch64-w64-mingw32-windres".to_string(),
+                Ok("x86") => "i686-w64-mingw32-windres".to_string(),
+                _ => "x86_64-w64-mingw32-windres".to_string(),
+            }
+        });
+        let status = std::process::Command::new(&windres)
+            .arg(&rc)
+            .arg("-I")
+            .arg(&win_dir)
+            .args(["-O", "coff", "-o"])
+            .arg(&obj)
+            .status();
+        match status {
+            Ok(st) if st.success() => {
+                println!("cargo:rustc-link-arg-bin=kordwin={}", obj.display());
+            }
+            Ok(st) => panic!("{windres} failed with status {st}"),
+            Err(e) => panic!("failed to run {windres}: {e}"),
+        }
+    }
+
     // Re-run on every HEAD/branch/packed-ref change (commits, checkouts, gc).
     if let Some(git) = git_dir(&manifest_dir) {
         println!("cargo:rerun-if-changed={}", git.join("HEAD").display());

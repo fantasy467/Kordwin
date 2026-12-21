@@ -466,6 +466,9 @@ fn run_login_flow(data_dir: &std::path::Path) -> anyhow::Result<()> {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Must run before any monitor/DPI query or window creation (Windows):
+    // PerMonitorV2 keeps the UI crisp on 125%–200% displays.
+    kordwin_platform_win::init_dpi_awareness();
     let process_start = Instant::now();
     let args = parse_args();
     if let Some(dir) = &args.data_dir {
@@ -527,8 +530,13 @@ fn main() -> anyhow::Result<()> {
         };
         return kordwin_engine::bridge_process::run_bridge_process(&args_p);
     }
+    let log_hint = data_dir.join("logs").join("kordwin.log");
     let boot = boot::boot(data_dir);
     if boot.instance_lock.is_none() {
+        // GUI-subsystem release builds have no console; log only (never
+        // risk a panicking stdout write in a windowless process).
+        log::info!("{}", t(Key::SecondInstanceExit));
+        #[cfg(debug_assertions)]
         println!("{}", t(Key::SecondInstanceExit));
         return Ok(());
     }
@@ -568,6 +576,32 @@ fn main() -> anyhow::Result<()> {
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
     };
+    // Windows: prefer Direct3D 12 by default. egui-wgpu compiles wgpu with
+    // default-features=false, so without the explicitly enabled `dx12`
+    // feature the release binary only had Vulkan — which crashed inside
+    // AMD's amdvlk64.dll on Radeon RX 6650 XT. An explicit WGPU_BACKEND env
+    // var still overrides the backend for diagnostics.
+    #[cfg(windows)]
+    let options = {
+        let mut options = options;
+        let env_override = std::env::var("WGPU_BACKEND")
+            .ok()
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::default();
+        if !env_override {
+            setup.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
+        }
+        let backend = setup.instance_descriptor.backends;
+        log::info!("eframe starting: wgpu backends={backend:?}");
+        options.wgpu_options = eframe::egui_wgpu::WgpuConfiguration {
+            wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(setup),
+            ..Default::default()
+        };
+        options
+    };
+    #[cfg(not(windows))]
+    log::info!("eframe starting: wgpu default backends");
     let args_clone = Args {
         shot: args.shot.clone(),
         shot_delay_ms: args.shot_delay_ms,
@@ -599,6 +633,12 @@ fn main() -> anyhow::Result<()> {
     );
     if let Err(e) = res {
         log::error!("eframe run failed: {e}");
+        let msg = format!(
+            "Kordwin 无法启动图形界面：{e}\n\n请查看日志：{}\n可尝试设置环境变量 WGPU_BACKEND=vulkan 后重新启动。",
+            log_hint.display()
+        );
+        kordwin_platform_win::show_error_dialog(t(Key::AppTitle), &msg);
+        #[cfg(debug_assertions)]
         eprintln!("Kordwin failed to start UI: {e}");
         std::process::exit(1);
     }

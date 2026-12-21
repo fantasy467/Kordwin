@@ -36,6 +36,9 @@ kordwin-engine = { path = "../engine", features = ["bridge"] }
 # Already in the dependency tree via eframe/winit; used under cfg(windows) to
 # query the main-window HWND for SMTC button-event wiring (P4-D R3).
 raw-window-handle = "0.6"
+# Feature-unification only: enable wgpu's Direct3D 12 backend for the Windows
+# release binary (egui-wgpu compiles wgpu with default-features = false).
+wgpu.workspace = true
 
 [dev-dependencies]
 egui_kittest = { version = "0.31", features = ["snapshot", "wgpu"] }

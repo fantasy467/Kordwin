@@ -35,6 +35,10 @@ tokio-rustls = "0.26"
 rustls-native-certs = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "socks", "json"] }
 eframe = { version = "0.31", default-features = false, features = ["wgpu", "default_fonts", "x11", "accesskit"] }
+# Windows release renderer backend: egui-wgpu compiles wgpu with default-features=false,
+# so without this the Windows binary only has the Vulkan backend (which crashes in
+# some AMD amdvlk64.dll drivers). Enabling dx12 gives a stable Direct3D 12 path.
+wgpu = { version = "24", default-features = false, features = ["dx12"] }
 egui = "0.31"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 sha2 = "0.10"

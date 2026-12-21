@@ -99,11 +99,11 @@ mod win {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey;
     use windows_sys::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-        DispatchMessageW, GetCursorPos, GetMessageW, PostMessageW, RegisterClassW,
+        DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, PostMessageW, RegisterClassW,
         SetForegroundWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, MF_SEPARATOR,
         MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_COMMAND,
         WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
@@ -138,6 +138,13 @@ mod win {
         nid.uFlags = NIF_MESSAGE | NIF_TIP;
         nid.uCallbackMessage = vk::WM_TRAYICON;
         nid.szTip = tip_w.try_into().unwrap_or([0; 128]);
+        // Embedded application icon resource (ID 101 in packaging/windows/kordwin.rc).
+        let hicon =
+            unsafe { LoadIconW(GetModuleHandleW(core::ptr::null()), 101usize as *const u16) };
+        if !hicon.is_null() {
+            nid.uFlags |= NIF_ICON;
+            nid.hIcon = hicon;
+        }
         let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
         if ok == 0 {
             return Err(anyhow!("Shell_NotifyIconW(NIM_ADD) failed"));

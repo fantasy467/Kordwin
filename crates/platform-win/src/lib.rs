@@ -22,6 +22,46 @@ pub fn system_proxy_snapshot() -> kordwin_proxy::SystemProxySnapshot {
     system_proxy::platform_snapshot()
 }
 
+/// Declare Per-Monitor-V2 DPI awareness before any window/monitor query.
+/// The embedded manifest already does this at process start; calling the API
+/// here is a harmless no-op when it is already set and covers tools/builds
+/// that launch without the manifest. Non-Windows hosts: no-op.
+pub fn init_dpi_awareness() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::HiDpi::{
+            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+    }
+}
+
+/// Show a native error dialog (used when the GUI cannot start on Windows,
+/// where release builds have no console). No-op on non-Windows hosts.
+pub fn show_error_dialog(title: &str, text: &str) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+        let t = wide(title);
+        let b = wide(text);
+        unsafe {
+            MessageBoxW(
+                core::ptr::null_mut(),
+                b.as_ptr(),
+                t.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (title, text);
+    }
+}
+
 /// Desktop equivalent of `prefers-reduced-motion`: true when the OS reports
 /// client-area animations disabled (Windows `SPI_GETCLIENTAREAANIMATION`).
 /// Non-Windows hosts return None (the app also honours `KORDWIN_REDUCED_MOTION`).

@@ -173,6 +173,26 @@ impl Queue {
         Ok(removed)
     }
 
+    /// P5-D R2: restore persisted queue content + current index without
+    /// starting playback. Out-of-range index → None; order is rebuilt.
+    pub fn restore(
+        &mut self,
+        items: Vec<TrackRef>,
+        pos: Option<usize>,
+        shuffle: bool,
+        repeat: RepeatMode,
+    ) {
+        self.items = items;
+        self.pos = pos.filter(|&p| p < self.items.len());
+        self.shuffle = false;
+        self.repeat = repeat;
+        self.rebuild_order();
+        if shuffle {
+            self.shuffle = true;
+            self.rebuild_order();
+        }
+    }
+
     /// Shuffle toggle. When enabling, the current track stays first in the new
     /// random order; when disabling, order becomes identity.
     pub fn set_shuffle(&mut self, on: bool) {
@@ -308,6 +328,24 @@ impl QueueCore {
             QueueOp::Seek(secs) => self.op_seek(secs),
             QueueOp::Stop => self.op_stop(),
             QueueOp::PlayPause => self.op_resume_or_pause(),
+        }
+    }
+
+    /// P5-D R2: restore a persisted queue into an idle core (no playback
+    /// starts; state becomes `Idle`, error cleared; volume restored if given).
+    pub fn restore_queue(
+        &mut self,
+        items: Vec<TrackRef>,
+        pos: Option<usize>,
+        shuffle: bool,
+        repeat: RepeatMode,
+        volume: Option<f32>,
+    ) {
+        self.queue.restore(items, pos, shuffle, repeat);
+        self.state = QueueState::Idle;
+        self.last_error = None;
+        if let Some(v) = volume.filter(|v| v.is_finite()) {
+            self.volume = v.clamp(0.0, 1.0);
         }
     }
 
@@ -836,5 +874,38 @@ mod tests {
         let evs = c.apply_event(PlayerEvent::VolumeChanged { volume: 0.4 });
         assert_eq!(evs, vec![PlayerEvent::VolumeChanged { volume: 0.4 }]);
         assert!((c.volume - 0.4).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+
+    #[test]
+    fn restore_queue_roundtrip_without_playback() {
+        let items = vec![
+            TrackRef::new("v1", "Track 1", "A", Some(100)),
+            TrackRef::new("v2", "Track 2", "B", Some(200)),
+            TrackRef::new("v3", "Track 3", "C", None),
+        ];
+        let mut c = QueueCore::default();
+        c.restore_queue(items.clone(), Some(1), false, RepeatMode::All, Some(0.6));
+        assert_eq!(c.state, QueueState::Idle);
+        assert_eq!(c.queue.items, items);
+        assert_eq!(c.queue.pos, Some(1));
+        assert_eq!(c.queue.current().unwrap().video_id, "v2");
+        assert_eq!(c.queue.repeat, RepeatMode::All);
+        assert_eq!(c.queue.order(), &[0, 1, 2]);
+        assert!((c.volume - 0.6).abs() < 1e-6);
+        // Out-of-range index is dropped, volume clamped, empty queue tolerated.
+        c.restore_queue(items.clone(), Some(9), true, RepeatMode::Off, Some(5.0));
+        assert_eq!(c.queue.pos, None);
+        assert_eq!(c.queue.items.len(), 3);
+        assert_eq!(c.queue.order().len(), 3);
+        assert_eq!(c.volume, 1.0);
+        c.restore_queue(vec![], None, false, RepeatMode::Off, None);
+        assert!(c.queue.is_empty());
+        assert_eq!(c.state, QueueState::Idle);
+        println!("QUEUE restore items/pos/shuffle/repeat/volume=PASS");
     }
 }

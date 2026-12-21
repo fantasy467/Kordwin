@@ -3043,6 +3043,7 @@ impl KordwinUi {
                 ui.set_min_width(600.0_f32.min(ui.available_width()));
                 egui::ScrollArea::vertical()
                     .id_salt(("settings_scroll", format!("{tab:?}")))
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if tab == SettingsTab::Network {

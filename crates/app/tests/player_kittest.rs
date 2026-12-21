@@ -198,6 +198,8 @@ fn now_playing_playing_state_shows_track_info() {
 #[test]
 #[ignore]
 fn snapshot_player_states() {
+    // Pin the build id so committed snapshots do not churn on every commit.
+    std::env::set_var("PEARL_SNAPSHOT_BUILD_ID", "0000000");
     // Playing (bar + now playing page).
     let dir = temp_dir("snap-playing");
     let mut ui = make_ui(&dir);

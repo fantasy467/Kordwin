@@ -157,6 +157,8 @@ fn relogin_click_restores_authenticated_session() {
 #[test]
 #[ignore]
 fn snapshot_library_states() {
+    // Pin the build id so committed snapshots do not churn on every commit.
+    std::env::set_var("PEARL_SNAPSHOT_BUILD_ID", "0000000");
     // Anonymous: login card.
     let dir = temp_dir("snap-anon");
     let mut ui = make_ui(&dir);

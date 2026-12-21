@@ -52,6 +52,8 @@ fn harness_for(ui: PearlUi) -> Harness<'static, PearlUi> {
 #[test]
 #[ignore]
 fn snapshot_r2_states() {
+    // Pin the build id so committed snapshots do not churn on every commit.
+    std::env::set_var("PEARL_SNAPSHOT_BUILD_ID", "0000000");
     // 1) Home · error (diagnostics expanded).
     let dir = temp_dir("home-err");
     let mut ui = make_ui(&dir);

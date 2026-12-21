@@ -9,12 +9,16 @@ pub mod ui;
 /// Current development stage shown in the sidebar / About (D23-3①).
 pub const APP_STAGE: &str = "P4-R3";
 
-/// Build label: `v0.1.0 · P4-R1 · <short-hash>`.
+/// Build label: `v0.1.0 · P4-R3 · <short-hash>`.
+///
+/// The short hash is baked in by `build.rs` (reruns on every commit via the
+/// branch ref watch). `PEARL_SNAPSHOT_BUILD_ID` is a test-only override used
+/// by the `#[ignore]` image-snapshot tests so committed PNGs do not churn on
+/// every commit; it is never set by the app itself.
 pub fn version_label() -> String {
-    format!(
-        "v{} · {} · {}",
-        env!("CARGO_PKG_VERSION"),
-        APP_STAGE,
-        env!("PEARL_BUILD_ID")
-    )
+    let build = std::env::var("PEARL_SNAPSHOT_BUILD_ID")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| env!("PEARL_BUILD_ID").to_string());
+    format!("v{} · {} · {build}", env!("CARGO_PKG_VERSION"), APP_STAGE)
 }

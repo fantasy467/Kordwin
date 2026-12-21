@@ -601,6 +601,8 @@ fn d23_3_defects_regressions_network_page() {
 #[test]
 #[ignore]
 fn snapshot_p4_states() {
+    // Pin the build id so committed snapshots do not churn on every commit.
+    std::env::set_var("PEARL_SNAPSHOT_BUILD_ID", "0000000");
     // Focus ring on a focused sidebar button.
     let dir = temp_dir("snap-focus");
     let ui = make_ui(&dir);

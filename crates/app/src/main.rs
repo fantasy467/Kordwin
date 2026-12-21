@@ -211,6 +211,12 @@ impl ShellApp {
                 ui.show_welcome = false;
                 ui.state.navigate(Route::Settings(SettingsTab::About));
             }
+            Some("onboard-proxy") => {
+                ui.goto_onboard_step(pearl_app::ui::OnboardStep::Proxy);
+            }
+            Some("onboard-import") => {
+                ui.goto_onboard_step(pearl_app::ui::OnboardStep::PearImport);
+            }
             Some("detail") => {
                 ui.show_welcome = false;
                 let kind = match args.detail_kind.as_deref() {

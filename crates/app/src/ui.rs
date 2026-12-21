@@ -89,6 +89,29 @@ struct TextureEntry {
     last_used: u64,
 }
 
+/// P5-F: first-run onboarding wizard steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnboardStep {
+    /// Welcome + language (zh default / en).
+    Welcome,
+    /// Proxy preference (direct / system / manual) + optional test.
+    Proxy,
+    /// Optional read-only import from pear-desktop config.
+    PearImport,
+}
+
+impl OnboardStep {
+    pub const TOTAL: usize = 3;
+
+    pub fn index(self) -> usize {
+        match self {
+            OnboardStep::Welcome => 1,
+            OnboardStep::Proxy => 2,
+            OnboardStep::PearImport => 3,
+        }
+    }
+}
+
 enum BgMsg {
     Saved(Result<ProxyConfig, String>),
     Diagnostics(DiagnosisReport),
@@ -263,6 +286,16 @@ pub struct PearlUi {
     pub update_auto_checked: bool,
     /// About · Software Update state machine (check → download → install).
     pub update_state: crate::update::UpdateUiState,
+    /// P5-F: current onboarding step (used while `show_welcome` is true).
+    pub onboard_step: OnboardStep,
+    /// P5-F: discovered pear-desktop config path (read-only; None = not found).
+    pub pear_config_path: Option<std::path::PathBuf>,
+    /// P5-F: cached read/parse result of the pear config (read at boot, never in a frame).
+    pub pear_read: crate::pear_import::PearReadResult,
+    /// P5-F: onboarding/About checkbox "import proxy + appearance from pear" (default off).
+    pub pear_import_enabled: bool,
+    /// P5-F: last import outcome (idempotent, never overwrites saved Pearl settings).
+    pub pear_import_status: Option<crate::pear_import::PearImportStatus>,
     /// Update trust anchor (defaults to embedded [`crate::update::UPDATE_PUBLIC_KEY_HEX`];
     /// injectable in tests with ephemeral key pairs).
     pub update_pubkey_hex: String,
@@ -378,6 +411,8 @@ impl PearlUi {
         let form = NetworkForm::from_config(&initial_cfg, creds.as_ref());
         let (tx, rx) = mpsc::channel();
         let show_welcome = !boot.welcome_done;
+        let pear_config_path = boot.pear_config_path.clone();
+        let pear_read = boot.pear_read.clone();
         let (cached_page, cached_at) = match boot.cached_home {
             Some((page, ts)) => (Some(page), Some(ts)),
             None => (None, None),
@@ -502,6 +537,11 @@ impl PearlUi {
                 crate::update::UpdateUiState::NotConfigured
             },
             update_pubkey_hex: crate::update::UPDATE_PUBLIC_KEY_HEX.to_string(),
+            onboard_step: OnboardStep::Welcome,
+            pear_config_path,
+            pear_read,
+            pear_import_enabled: false,
+            pear_import_status: None,
             ui_ctx: None,
         };
         // P5-D R2: restore persisted queue (items + current index + position).
@@ -825,15 +865,39 @@ impl PearlUi {
         self.handle.clone()
     }
 
-    fn persist_welcome_done(&self) {
+    /// Persist onboarding completion: `onboarded=1` (P5-F) + legacy `welcome.done=1`.
+    fn persist_onboarded(&self) {
         let Some(store) = self.store.clone() else {
             return;
         };
+        let write = move |s: &pearl_store::Store| {
+            let _ = s.set(crate::boot::ONBOARDED_KEY, "1");
+            let _ = s.set(WELCOME_DONE_KEY, "1");
+        };
         if let Some(h) = &self.handle {
-            h.spawn_blocking(move || {
-                let _ = store.set(WELCOME_DONE_KEY, "1");
-            });
+            h.spawn_blocking(move || write(&store));
+        } else {
+            write(&store);
         }
+    }
+
+    /// Jump to an onboarding step (screenshots/tests and step buttons).
+    pub fn goto_onboard_step(&mut self, step: OnboardStep) {
+        self.show_welcome = true;
+        self.onboard_step = step;
+        if step == OnboardStep::Proxy {
+            self.form = self.onboard_proxy_form();
+        }
+    }
+
+    /// Finish/skip onboarding → Home, persisted so restart never shows it again.
+    pub fn skip_onboarding(&mut self) {
+        if !self.show_welcome {
+            return;
+        }
+        self.show_welcome = false;
+        self.state.navigate(Route::Home);
+        self.persist_onboarded();
     }
 
     pub fn start_home_load(&mut self) {
@@ -1916,7 +1980,9 @@ impl PearlUi {
             let _ = self.player.handle_op(QueueOp::PlayPause);
         }
         if esc {
-            if self.help_open {
+            if self.show_welcome {
+                self.skip_onboarding();
+            } else if self.help_open {
                 self.help_open = false;
             } else if self.queue_open {
                 self.queue_open = false;
@@ -2271,44 +2337,573 @@ impl PearlUi {
         }
     }
 
-    fn welcome_page(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(24.0);
-        surface_frame(ui.ctx()).show(ui, |ui| {
-            ui.set_min_width(560.0_f32.min(ui.available_width()));
-            ui.heading(t(Key::WelcomeTitle));
-            ui.add_space(8.0);
-            ui.label(egui::RichText::new(t(Key::WelcomeBody)).color(palette(ui).text_secondary));
-            ui.add_space(14.0);
-            let mut action: Option<u8> = None;
-            ui.horizontal(|ui| {
-                if ui.button(t(Key::WelcomeRetry)).clicked() {
-                    action = Some(0);
-                }
-                if ui.button(t(Key::WelcomeSetProxy)).clicked() {
-                    action = Some(1);
-                }
-                if ui.button(t(Key::WelcomeBrowseCache)).clicked() {
-                    action = Some(2);
-                }
+    // ---------------- P5-F: first-run onboarding wizard (language → proxy → pear import) ----------------
+
+    fn onboard_proxy_form(&self) -> NetworkForm {
+        let mut f = NetworkForm::from_config(&self.current_config, self.creds.as_ref());
+        // Onboarding stays simple: credentials are configured later in Settings
+        // (password never kept in form JSON; CredStore handles it there).
+        f.auth_on = false;
+        f.username.clear();
+        f.password.clear();
+        f.has_saved_credential = false;
+        f.errors.clear();
+        f
+    }
+
+    /// Apply a proxy config imported from pear (or tested in onboarding):
+    /// save doc to kv + apply via Egress + run connectivity diagnostics, all on
+    /// the background runtime (UI thread does no disk/network work).
+    fn spawn_apply_imported_proxy(&mut self, cfg: ProxyConfig) {
+        self.form.errors.clear();
+        self.save_status = None;
+        let Some(store) = self.store.clone() else {
+            let _ = self.manager.apply(cfg, self.creds.as_ref());
+            self.network = self.manager.state();
+            return;
+        };
+        let Some(handle) = self.handle.clone() else {
+            if let Ok(json) = serde_json::to_string(&ProxyConfigDoc::new(cfg.clone())) {
+                let _ = store.set(crate::boot::PROXY_CONFIG_KEY, &json);
+            }
+            let _ = self.manager.apply(cfg, self.creds.as_ref());
+            self.network = self.manager.state();
+            return;
+        };
+        self.pending_save = true;
+        self.pending_probe = true;
+        self.probe_started_at = Some(Instant::now());
+        self.probe_frames_start = Some(self.frames);
+        self.network = NetworkState::probing();
+        self.manager.set_state(NetworkState::probing());
+        let creds = self.creds.clone();
+        let manager = self.manager.clone();
+        let mgr2 = manager.clone();
+        let tx = self.tx.clone();
+        let h2 = handle.clone();
+        handle.spawn(async move {
+            let join = tokio::task::spawn_blocking(move || -> Result<ProxyConfig, String> {
+                let _guard = h2.enter();
+                let doc = ProxyConfigDoc::new(cfg.clone());
+                let json = serde_json::to_string(&doc).map_err(|e| e.to_string())?;
+                store
+                    .set(crate::boot::PROXY_CONFIG_KEY, &json)
+                    .map_err(|e| format!("{e:#}"))?;
+                log::info!("proxy config applied: {}", cfg.redacted_summary());
+                mgr2.apply(cfg.clone(), creds.as_ref())
+                    .map_err(|e| format!("{e:#}"))?;
+                Ok(cfg)
             });
-            match action {
-                Some(0) => {
-                    self.start_probe_only();
-                    ui.ctx().request_repaint();
+            match join.await {
+                Ok(Ok(cfg)) => {
+                    let timeout = cfg.timeout_ms;
+                    let _ = tx.send(BgMsg::Saved(Ok(cfg)));
+                    let report = manager.run_diagnostics(timeout).await;
+                    let _ = tx.send(BgMsg::Diagnostics(report));
                 }
-                Some(1) => {
-                    self.show_welcome = false;
-                    self.state.navigate(Route::Settings(SettingsTab::Network));
-                    self.persist_welcome_done();
-                    ui.ctx().request_repaint();
+                Ok(Err(e)) => {
+                    let _ = tx.send(BgMsg::Saved(Err(e)));
                 }
-                Some(2) => {
-                    self.show_welcome = false;
-                    self.state.navigate(Route::Home);
-                    self.persist_welcome_done();
-                    ui.ctx().request_repaint();
+                Err(e) => {
+                    let _ = tx.send(BgMsg::Saved(Err(fmt_n(
+                        t(Key::ErrBgTaskPrefix),
+                        &[&e.to_string()],
+                    ))));
                 }
-                _ => {}
+            }
+        });
+    }
+
+    /// Onboarding proxy step: validate form → save/apply → run diagnostics.
+    pub fn onboard_test_connection(&mut self) {
+        if self.pending_save || self.pending_probe {
+            return;
+        }
+        let errs = self.form.validate();
+        if !errs.is_empty() {
+            self.form.errors = errs;
+            return;
+        }
+        match self.form.build_config(None, self.creds.as_ref()) {
+            Ok(cfg) => {
+                self.current_config = cfg.clone();
+                self.spawn_apply_imported_proxy(cfg);
+            }
+            Err(e) => self.form.errors.push(e),
+        }
+    }
+
+    /// Onboarding proxy step "下一步": save/apply valid config then continue.
+    fn onboard_proxy_next(&mut self) {
+        let errs = self.form.validate();
+        if !errs.is_empty() {
+            self.form.errors = errs;
+            return;
+        }
+        match self.form.build_config(None, self.creds.as_ref()) {
+            Ok(cfg) => {
+                let changed = cfg != self.current_config;
+                self.current_config = cfg.clone();
+                if changed || self.store.is_some() {
+                    self.spawn_apply_imported_proxy(cfg);
+                }
+                self.onboard_step = OnboardStep::PearImport;
+            }
+            Err(e) => self.form.errors.push(e),
+        }
+    }
+
+    fn pear_note_text(note: crate::pear_import::ImportNote) -> &'static str {
+        use crate::pear_import::ImportNote as N;
+        match note {
+            N::ProxyCredentialsSkipped => t(Key::PearNoteProxyCredsSkipped),
+            N::AccentNotMappable => t(Key::PearNoteAccentNotMappable),
+            N::InvalidThemeValue => t(Key::PearNoteInvalidTheme),
+            N::InvalidProxyUrl => t(Key::PearNoteInvalidProxy),
+            N::UnsupportedProxyScheme => t(Key::PearNoteUnsupportedProxy),
+            N::SomeBypassRulesSkipped => t(Key::PearNoteBypassSkipped),
+            N::SensitiveFieldsIgnored => t(Key::PearNoteSensitiveIgnored),
+            N::FileTooLarge => t(Key::PearNoteFileTooLarge),
+            N::InvalidJson => t(Key::PearNoteInvalidJson),
+            N::FileUnreadable => t(Key::PearNoteFileUnreadable),
+            N::NoImportableFields => t(Key::PearNoteNoFields),
+        }
+    }
+
+    fn pear_proxy_summary(p: &crate::pear_import::ImportedProxy) -> String {
+        let mut s = match p.mode {
+            ProxyMode::Direct => t(Key::ModeDirect).to_string(),
+            ProxyMode::System => t(Key::ModeSystem).to_string(),
+            ProxyMode::Manual => format!(
+                "{} {}",
+                t(Key::ModeManual),
+                p.url.as_deref().unwrap_or("(none)")
+            ),
+        };
+        if !p.rules.is_empty() {
+            s.push_str(&format!(
+                " · {}",
+                fmt_n(t(Key::PearImportRulesFmt), &[&p.rules.len().to_string()])
+            ));
+        }
+        s
+    }
+
+    fn pear_appearance_summary(a: &crate::pear_import::ImportedAppearance) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(id) = a.theme {
+            let key = match id {
+                ThemeId::DarkGlass => Key::ThemeDarkGlass,
+                ThemeId::Light => Key::ThemeLight,
+                ThemeId::HighContrast => Key::ThemeHighContrast,
+            };
+            parts.push(t(key).to_string());
+        }
+        if let Some(rm) = a.reduced_motion {
+            parts.push(format!(
+                "{}: {}",
+                t(Key::ThemeReducedMotion),
+                if rm {
+                    t(Key::OnboardYes)
+                } else {
+                    t(Key::OnboardNo)
+                }
+            ));
+        }
+        if let Some(gd) = a.glass_disabled {
+            parts.push(
+                if gd {
+                    t(Key::PearAppearanceGlassOff)
+                } else {
+                    t(Key::PearAppearanceGlassOn)
+                }
+                .to_string(),
+            );
+        }
+        parts.join(" · ")
+    }
+
+    /// Read-only import of the cached pear plan into Pearl. Never overwrites
+    /// settings already saved in Pearl (idempotent). Returns the outcome.
+    pub fn apply_pear_import(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> crate::pear_import::PearImportStatus {
+        use crate::pear_import::{ImportNote, PearImportStatus, PearReadResult};
+        let mut status = PearImportStatus::default();
+        let PearReadResult::Parsed(plan) = self.pear_read.clone() else {
+            if let PearReadResult::Invalid(note) = self.pear_read.clone() {
+                status.notes.push(note);
+            }
+            status.nothing = true;
+            self.pear_import_status = Some(status.clone());
+            return status;
+        };
+        status.notes = plan.notes.clone();
+        let proxy_saved = self
+            .store
+            .as_ref()
+            .and_then(|s| s.get(crate::boot::PROXY_CONFIG_KEY).ok().flatten())
+            .is_some();
+        let theme_saved = self
+            .store
+            .as_ref()
+            .and_then(|s| s.get(crate::boot::THEME_STATE_KEY).ok().flatten())
+            .is_some();
+        if let Some(proxy) = &plan.proxy {
+            if proxy_saved {
+                status.skipped_saved_proxy = true;
+            } else {
+                let cfg = proxy.to_config();
+                if cfg.validate().is_ok() {
+                    self.current_config = cfg.clone();
+                    self.form = NetworkForm::from_config(&cfg, self.creds.as_ref());
+                    self.spawn_apply_imported_proxy(cfg);
+                    status.imported_proxy = true;
+                } else {
+                    status.notes.push(ImportNote::InvalidProxyUrl);
+                }
+            }
+        }
+        if let Some(app) = &plan.appearance {
+            if theme_saved {
+                status.skipped_saved_appearance = true;
+            } else {
+                let mut st = self.theme.clone();
+                if let Some(id) = app.theme {
+                    st.id = id;
+                }
+                if let Some(rm) = app.reduced_motion {
+                    st.reduced_motion = rm;
+                }
+                if let Some(gd) = app.glass_disabled {
+                    st.glass_disabled = gd;
+                }
+                if st != self.theme {
+                    self.set_theme_state(ctx, st);
+                }
+                if app.theme.is_some()
+                    || app.reduced_motion.is_some()
+                    || app.glass_disabled.is_some()
+                {
+                    status.imported_appearance = true;
+                }
+            }
+        }
+        if !status.imported_proxy
+            && !status.imported_appearance
+            && !status.skipped_saved_proxy
+            && !status.skipped_saved_appearance
+        {
+            status.nothing = true;
+        }
+        self.pear_import_status = Some(status.clone());
+        status
+    }
+
+    fn render_pear_status_lines(
+        &self,
+        ui: &mut egui::Ui,
+        status: &crate::pear_import::PearImportStatus,
+    ) {
+        let pal = palette(ui);
+        let mut parts: Vec<&'static str> = Vec::new();
+        if status.imported_proxy {
+            parts.push(t(Key::PearImportDoneProxy));
+        }
+        if status.imported_appearance {
+            parts.push(t(Key::PearImportDoneAppearance));
+        }
+        if status.skipped_saved_proxy || status.skipped_saved_appearance {
+            parts.push(t(Key::PearImportSkippedSaved));
+        }
+        if status.nothing || parts.is_empty() {
+            parts.push(t(Key::PearImportNothing));
+        }
+        let color = if status.imported_proxy || status.imported_appearance {
+            pal.success
+        } else {
+            pal.warning
+        };
+        let text = fmt_n(t(Key::PearImportSavedFmt), &[&parts.join(" ")]);
+        ui.add(egui::Label::new(egui::RichText::new(text).size(12.0).color(color)).wrap());
+        for n in &status.notes {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(Self::pear_note_text(*n))
+                        .size(11.0)
+                        .color(pal.text_secondary),
+                )
+                .wrap(),
+            );
+        }
+    }
+
+    fn render_pear_plan_summary(
+        &self,
+        ui: &mut egui::Ui,
+        plan: &crate::pear_import::PearImportPlan,
+    ) {
+        let pal = palette(ui);
+        if let Some(p) = &plan.proxy {
+            ui.label(
+                egui::RichText::new(fmt_n(
+                    t(Key::PearImportProxyFmt),
+                    &[&Self::pear_proxy_summary(p)],
+                ))
+                .size(12.0),
+            );
+        }
+        if let Some(a) = &plan.appearance {
+            if !a.is_empty() {
+                ui.label(
+                    egui::RichText::new(fmt_n(
+                        t(Key::PearImportAppearanceFmt),
+                        &[&Self::pear_appearance_summary(a)],
+                    ))
+                    .size(12.0),
+                );
+            }
+        }
+        if !plan.has_importable() {
+            ui.label(
+                egui::RichText::new(t(Key::PearImportNothing))
+                    .size(12.0)
+                    .color(pal.warning),
+            );
+        }
+        for n in &plan.notes {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(Self::pear_note_text(*n))
+                        .size(11.0)
+                        .color(pal.text_secondary),
+                )
+                .wrap(),
+            );
+        }
+    }
+
+    /// P5-F first-run onboarding (language → proxy → optional pear import).
+    /// Keyboard: Tab moves focus, Enter activates buttons, Esc skips onboarding.
+    fn welcome_page(&mut self, ui: &mut egui::Ui) {
+        let step = self.onboard_step;
+        ui.add_space(16.0);
+        surface_frame(ui.ctx()).show(ui, |ui| {
+            ui.set_min_width(620.0_f32.min(ui.available_width()));
+            ui.label(
+                egui::RichText::new(fmt_n(
+                    t(Key::OnboardStepFmt),
+                    &[&step.index().to_string(), &OnboardStep::TOTAL.to_string()],
+                ))
+                .size(12.0)
+                .color(palette(ui).text_secondary),
+            );
+            ui.add_space(2.0);
+            match step {
+                OnboardStep::Welcome => {
+                    ui.heading(t(Key::WelcomeTitle));
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(t(Key::OnboardWelcomeBody))
+                                .color(palette(ui).text_secondary),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(12.0);
+                    ui.label(egui::RichText::new(t(Key::OnboardLangLabel)).strong());
+                    ui.horizontal(|ui| {
+                        for l in [Lang::Zh, Lang::En] {
+                            let lab = match l {
+                                Lang::Zh => t(Key::LanguageZh),
+                                Lang::En => t(Key::LanguageEn),
+                            };
+                            if ui.selectable_label(lang() == l, lab).clicked() && lang() != l {
+                                set_lang(l);
+                                self.persist_lang(l);
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                    });
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(t(Key::OnboardNext)).clicked() {
+                            self.goto_onboard_step(OnboardStep::Proxy);
+                        }
+                        if ui.button(t(Key::OnboardSkip)).clicked() {
+                            self.skip_onboarding();
+                        }
+                    });
+                }
+                OnboardStep::Proxy => {
+                    ui.heading(t(Key::OnboardProxyTitle));
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(t(Key::OnboardProxyBody))
+                                .color(palette(ui).text_secondary),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(self.status_line_text())
+                            .color(palette(ui).text_secondary),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        for (m, key) in [
+                            (ProxyMode::Direct, Key::ModeDirect),
+                            (ProxyMode::System, Key::ModeSystem),
+                            (ProxyMode::Manual, Key::ModeManual),
+                        ] {
+                            if ui.selectable_label(self.form.mode == m, t(key)).clicked() {
+                                self.form.mode = m;
+                                self.form.errors.clear();
+                            }
+                        }
+                    });
+                    if self.form.mode == ProxyMode::Manual {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            for k in ManualKind::ALL {
+                                let lab = match k {
+                                    ManualKind::Socks5 => t(Key::ManualKindSocks5),
+                                    ManualKind::Http => t(Key::ManualKindHttp),
+                                    ManualKind::Https => t(Key::ManualKindHttps),
+                                };
+                                if ui.selectable_label(self.form.kind == k, lab).clicked() {
+                                    self.form.kind = k;
+                                    self.form.errors.clear();
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            let lab = ui.label(t(Key::FieldAddress));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.form.host)
+                                    .hint_text("127.0.0.1")
+                                    .desired_width(180.0),
+                            )
+                            .labelled_by(lab.id);
+                            let plab = ui.label(t(Key::FieldPort));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.form.port)
+                                    .hint_text("1080")
+                                    .desired_width(70.0),
+                            )
+                            .labelled_by(plab.id);
+                        });
+                        if let Some(e) = self.error_for(FormField::Address) {
+                            ui.label(egui::RichText::new(e).color(palette(ui).warning));
+                        }
+                        if let Some(e) = self.error_for(FormField::Port) {
+                            ui.label(egui::RichText::new(e).color(palette(ui).warning));
+                        }
+                    }
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(t(Key::OnboardTestHint))
+                                .size(12.0)
+                                .color(palette(ui).text_secondary),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(t(Key::OnboardBack)).clicked() {
+                            self.onboard_step = OnboardStep::Welcome;
+                        }
+                        let busy = self.pending_save || self.pending_probe;
+                        if ui
+                            .add_enabled(!busy, egui::Button::new(t(Key::BtnOnboardTest)))
+                            .clicked()
+                        {
+                            self.onboard_test_connection();
+                        }
+                        if ui.button(t(Key::OnboardNext)).clicked() {
+                            self.onboard_proxy_next();
+                        }
+                        if ui.button(t(Key::OnboardSkipStep)).clicked() {
+                            self.onboard_step = OnboardStep::PearImport;
+                        }
+                        if ui.button(t(Key::OnboardSkip)).clicked() {
+                            self.skip_onboarding();
+                        }
+                    });
+                }
+                OnboardStep::PearImport => {
+                    ui.heading(t(Key::OnboardImportTitle));
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(t(Key::OnboardImportBody))
+                                .color(palette(ui).text_secondary),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(8.0);
+                    match self.pear_read.clone() {
+                        crate::pear_import::PearReadResult::NotFound => {
+                            ui.label(
+                                egui::RichText::new(t(Key::OnboardImportNone))
+                                    .color(palette(ui).text_secondary),
+                            );
+                        }
+                        crate::pear_import::PearReadResult::Invalid(note) => {
+                            ui.label(
+                                egui::RichText::new(fmt_n(
+                                    t(Key::PearImportInvalidFmt),
+                                    &[Self::pear_note_text(note)],
+                                ))
+                                .color(palette(ui).warning),
+                            );
+                        }
+                        crate::pear_import::PearReadResult::Parsed(plan) => {
+                            if let Some(p) = &self.pear_config_path {
+                                ui.label(
+                                    egui::RichText::new(p.display().to_string())
+                                        .size(11.0)
+                                        .color(palette(ui).text_secondary),
+                                );
+                            }
+                            ui.add_space(4.0);
+                            self.render_pear_plan_summary(ui, &plan);
+                            ui.add_space(6.0);
+                            if plan.has_importable() {
+                                ui.checkbox(
+                                    &mut self.pear_import_enabled,
+                                    t(Key::OnboardPearEnabledCheck),
+                                );
+                            }
+                        }
+                    }
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(t(Key::OnboardBack)).clicked() {
+                            self.goto_onboard_step(OnboardStep::Proxy);
+                        }
+                        if ui.button(t(Key::OnboardSkipStep)).clicked() {
+                            self.skip_onboarding();
+                        }
+                        if ui
+                            .add(egui::Button::new(
+                                egui::RichText::new(t(Key::OnboardFinish)).strong(),
+                            ))
+                            .clicked()
+                        {
+                            if self.pear_import_enabled {
+                                let _ = self.apply_pear_import(ui.ctx());
+                            }
+                            self.skip_onboarding();
+                        }
+                        if ui.button(t(Key::OnboardSkip)).clicked() {
+                            self.skip_onboarding();
+                        }
+                    });
+                }
             }
         });
     }
@@ -2578,6 +3173,70 @@ impl PearlUi {
                                         });
                                 }
                             }
+                        }
+                    });
+                    ui.add_space(8.0);
+                    // P5-F: read-only pear-desktop import (idempotent; never overwrites saved Pearl settings).
+                    surface_frame(ui.ctx()).show(ui, |ui| {
+                        let pal = palette(ui);
+                        ui.label(
+                            egui::RichText::new(t(Key::AboutPearTitle))
+                                .strong()
+                                .size(16.0),
+                        );
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(t(Key::PearImportHint))
+                                    .size(12.0)
+                                    .color(pal.text_secondary),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(6.0);
+                        let mut can_import = false;
+                        match self.pear_read.clone() {
+                            crate::pear_import::PearReadResult::NotFound => {
+                                ui.label(
+                                    egui::RichText::new(t(Key::PearImportNotFound))
+                                        .size(12.0)
+                                        .color(pal.text_secondary),
+                                );
+                            }
+                            crate::pear_import::PearReadResult::Invalid(note) => {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(fmt_n(
+                                            t(Key::PearImportInvalidFmt),
+                                            &[Self::pear_note_text(note)],
+                                        ))
+                                        .size(12.0)
+                                        .color(pal.warning),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                            crate::pear_import::PearReadResult::Parsed(plan) => {
+                                can_import = plan.has_importable();
+                                if let Some(p) = &self.pear_config_path {
+                                    ui.label(
+                                        egui::RichText::new(p.display().to_string())
+                                            .size(11.0)
+                                            .color(pal.text_secondary),
+                                    );
+                                }
+                                self.render_pear_plan_summary(ui, &plan);
+                            }
+                        }
+                        ui.add_space(6.0);
+                        if ui
+                            .add_enabled(can_import, egui::Button::new(t(Key::BtnPearImport)))
+                            .clicked()
+                        {
+                            let _ = self.apply_pear_import(ui.ctx());
+                        }
+                        if let Some(st) = self.pear_import_status.clone() {
+                            self.render_pear_status_lines(ui, &st);
                         }
                     });
                 } else {

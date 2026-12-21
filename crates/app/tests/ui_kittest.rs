@@ -56,25 +56,26 @@ fn wait_idle(harness: &mut Harness<'static, PearlUi>, max_steps: usize) -> usize
 }
 
 #[test]
-fn offline_first_launch_welcome_and_browse_cache() {
+fn offline_first_launch_onboarding_and_skip_to_home() {
     let dir = temp_dir("welcome");
     let ui = make_ui(&dir);
-    assert!(ui.show_welcome, "fresh launch must show welcome page");
+    assert!(ui.show_welcome, "fresh launch must show onboarding");
     let mut harness = harness_for(ui);
     harness.run();
     assert!(
         harness.query_by_label("欢迎使用 Pearl").is_some(),
-        "welcome title missing"
+        "onboarding welcome title missing"
     );
-    assert!(harness.query_by_label("重试连接").is_some());
-    assert!(harness.query_by_label("设置代理").is_some());
-    assert!(harness.query_by_label("先看看缓存").is_some());
+    assert!(harness.query_by_label("中文").is_some());
+    assert!(harness.query_by_label("English").is_some());
+    assert!(harness.query_by_label("下一步").is_some());
+    assert!(harness.query_by_label("跳过引导，直接进入").is_some());
     println!(
-        "SNAPSHOT offline_first_launch labels=[欢迎使用 Pearl, 重试连接, 设置代理, 先看看缓存] route={:?} show_welcome={}",
+        "SNAPSHOT offline_first_launch labels=[欢迎使用 Pearl, 中文, English, 下一步, 跳过引导，直接进入] route={:?} show_welcome={}",
         harness.state().state.route(),
         harness.state().show_welcome
     );
-    harness.get_by_label("先看看缓存").click();
+    harness.get_by_label("跳过引导，直接进入").click();
     harness.run();
     assert!(!harness.state().show_welcome);
     assert_eq!(harness.state().state.route(), Route::Home);
@@ -82,18 +83,38 @@ fn offline_first_launch_welcome_and_browse_cache() {
         harness.query_by_label("暂无缓存").is_some(),
         "home empty cache state missing"
     );
-    println!("after_browse_cache: route=Home, home_label=暂无缓存");
+    // `onboarded` flag is persisted (background write); restart does not show it again.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        harness.step();
+        if let Ok(Some(v)) = pearl_store::Store::open(&dir.join("pearl.db"))
+            .unwrap()
+            .get("onboarded")
+        {
+            if v == "1" {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "onboarded flag was never persisted"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
     drop(harness);
+    let ui2 = make_ui(&dir);
+    assert!(!ui2.show_welcome, "onboarded=1 => restart skips onboarding");
+    println!("after_skip: route=Home, home_label=暂无缓存, onboarded=1 persisted, restart_skips=1");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn fill_proxy_save_persist_and_reopen_consistent() {
     let dir = temp_dir("save");
-    let ui = make_ui(&dir);
+    let mut ui = make_ui(&dir);
+    ui.show_welcome = false;
+    ui.state.navigate(Route::Settings(SettingsTab::Network));
     let mut harness = harness_for(ui);
-    harness.run();
-    harness.get_by_label("设置代理").click();
     harness.run();
     assert_eq!(
         harness.state().state.route(),
@@ -176,10 +197,10 @@ fn fill_proxy_save_persist_and_reopen_consistent() {
 #[test]
 fn validation_errors_are_inline_and_do_not_save() {
     let dir = temp_dir("validate");
-    let ui = make_ui(&dir);
+    let mut ui = make_ui(&dir);
+    ui.show_welcome = false;
+    ui.state.navigate(Route::Settings(SettingsTab::Network));
     let mut harness = harness_for(ui);
-    harness.run();
-    harness.get_by_label("设置代理").click();
     harness.run();
     harness.get_by_label("手动").click();
     harness.run();
@@ -232,11 +253,10 @@ fn offline_dead_port_flow_keeps_form_and_ui_responsive() {
         let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         l.local_addr().unwrap().port()
     };
-    let ui = make_ui(&dir);
+    let mut ui = make_ui(&dir);
+    ui.show_welcome = false;
+    ui.state.navigate(Route::Settings(SettingsTab::Network));
     let mut harness = harness_for(ui);
-    harness.run();
-    assert!(harness.state().show_welcome);
-    harness.get_by_label("设置代理").click();
     harness.run();
     assert_eq!(
         harness.state().state.route(),

@@ -6,6 +6,8 @@ use std::time::Instant;
 
 pub const PROXY_CONFIG_KEY: &str = "proxy.config";
 pub const WELCOME_DONE_KEY: &str = "welcome.done";
+/// P5-F: first-run onboarding completed flag (`onboarded`); legacy `welcome.done=1` is honored.
+pub const ONBOARDED_KEY: &str = "onboarded";
 pub const HOME_CACHE_KEY: &str = "home";
 pub const EXPLORE_CACHE_KEY: &str = "explore";
 pub const LIBRARY_CACHE_KEY: &str = "library";
@@ -34,6 +36,10 @@ pub struct Boot {
     pub update_feed_url: Option<String>,
     /// P5-E: "auto check for updates on startup" switch (default off).
     pub update_auto_check: bool,
+    /// P5-F: discovered pear-desktop `config.json` (read-only; None = not found).
+    pub pear_config_path: Option<PathBuf>,
+    /// P5-F: parsed (whitelisted) pear config; read once at boot, never in a UI frame.
+    pub pear_read: crate::pear_import::PearReadResult,
     pub t_db_open_ms: f64,
     pub cached_home: Option<(ytm_api::HomePage, i64)>,
     pub visitor_data: Option<String>,
@@ -75,6 +81,8 @@ pub fn boot(data_dir: PathBuf) -> Boot {
             queue_raw: None,
             update_feed_url: None,
             update_auto_check: false,
+            pear_config_path: None,
+            pear_read: crate::pear_import::PearReadResult::NotFound,
             t_db_open_ms: 0.0,
             cached_home: None,
             visitor_data: None,
@@ -99,6 +107,7 @@ pub fn boot(data_dir: PathBuf) -> Boot {
     let mut proxy_doc = ProxyConfigDoc::new(Default::default());
     let mut proxy_config_error = None;
     let mut welcome_done = false;
+    let mut onboarded = false;
     let mut theme_state = default_theme_state();
     let mut lang = pearl_ui_kit::tokens::Lang::Zh;
     let mut queue_raw: Option<String> = None;
@@ -111,6 +120,17 @@ pub fn boot(data_dir: PathBuf) -> Boot {
     let mut cached_library = None;
 
     // Cookie store (P2-G): read the jar; values are never logged.
+    // P5-F: read-only discovery of pear-desktop config (never creates/modifies).
+    let pear_config_path =
+        crate::pear_import::discover(&crate::pear_import::default_candidate_paths());
+    let pear_read = match &pear_config_path {
+        Some(p) => {
+            log::info!("pear-desktop config detected at {}", p.display());
+            crate::pear_import::read_config_file(p)
+        }
+        None => crate::pear_import::PearReadResult::NotFound,
+    };
+
     let cookie_store = pearl_ytm_auth::default_store(&data_dir).ok();
     if let Some(cs) = &cookie_store {
         match cs.load() {
@@ -183,8 +203,19 @@ pub fn boot(data_dir: PathBuf) -> Boot {
             .flatten()
             .map(|v| v == "1")
             .unwrap_or(false);
+        // P5-F: new onboarding flag; legacy `welcome.done=1` keeps old installs onboarded.
+        onboarded = s
+            .get(ONBOARDED_KEY)
+            .ok()
+            .flatten()
+            .map(|v| v == "1")
+            .unwrap_or(false)
+            || welcome_done;
     }
 
+    if onboarded {
+        welcome_done = true;
+    }
     // Apply the loaded language process-wide before any UI text is rendered.
     pearl_ui_kit::tokens::set_lang(lang);
     Boot {
@@ -201,6 +232,8 @@ pub fn boot(data_dir: PathBuf) -> Boot {
         queue_raw,
         update_feed_url,
         update_auto_check,
+        pear_config_path,
+        pear_read,
         t_db_open_ms,
         cached_home,
         visitor_data,

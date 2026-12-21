@@ -17,6 +17,8 @@
 
 mod pe;
 
+use ring::signature::KeyPair;
+
 use pearl_core::zip::{read_entries, ZipWriter};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -29,7 +31,7 @@ Pearl 便携版（Windows x64）
 4. 网络与代理在「设置 · 网络与代理」配置，诊断结果可一键复制。
 5. 排查问题：在「设置 · 关于 → 导出诊断包」生成 zip（本地生成，不含 Cookie、密码或数据库）。
 6. 系统需已安装 WebView2 运行时（Windows 11 已内置）；未签名程序如出现 SmartScreen 提示请选择「仍要运行」。
-7. 卸载：退出程序后删除程序文件夹与 %LOCALAPPDATA%\\Pearl 即可（便携版不写注册表）。
+7. 卸载：安装版卸载默认保留用户数据 %LOCALAPPDATA%\\Pearl（可在卸载确认中显式选择一并删除）；便携版手动删除程序文件夹与 %LOCALAPPDATA%\\Pearl。
 8. 本程序无遥测、不自动上传任何数据；性能与稳定性以真机 G3/beta 验收为准。
 ";
 
@@ -53,6 +55,9 @@ pub fn build_portable_zip(
 ) -> Result<PortableBuild, String> {
     if exe_bytes.is_empty() || webview2_bytes.is_empty() {
         return Err("exe or WebView2Loader.dll is empty".into());
+    }
+    if !webview2_bytes.starts_with(b"MZ") {
+        return Err("WebView2Loader.dll does not start with an MZ header".into());
     }
     let info = pe::parse_pe(exe_bytes)?;
     if info.machine != 0x8664 {
@@ -169,64 +174,193 @@ pub fn discover_webview2_in(root: &Path) -> Option<PathBuf> {
     None
 }
 
-struct Args {
+#[derive(Clone, Debug)]
+struct WinArgs {
     exe: PathBuf,
     webview2: Option<PathBuf>,
-    out: PathBuf,
+    out: Option<PathBuf>,
 }
 
-fn parse_args() -> Result<Args, String> {
+enum Cmd {
+    PortableWin(WinArgs),
+    SetupWin(WinArgs),
+    UpdateKeygen {
+        key: PathBuf,
+        force: bool,
+    },
+    UpdateSign {
+        file: PathBuf,
+        key: PathBuf,
+        out: PathBuf,
+    },
+    UpdateVerify {
+        file: PathBuf,
+        pubkey: String,
+    },
+}
+
+const USAGE: &str = "usage: xtask <portable-win|setup-win|update-keygen|update-sign|update-verify> [options]\n  portable-win [--exe <path>] [--webview2-dll <path>] [--out <zip>]\n  setup-win [--exe <path>] [--webview2-dll <path>] [--out <exe>]\n  update-keygen [--key <path>] [--force]\n  update-sign --file <unsigned.json> [--key <path>] --out <signed.json>\n  update-verify --file <manifest.json> --pubkey <hex>";
+
+fn default_signing_key() -> PathBuf {
+    let home = std::env::var("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."));
+    home.join(".pearl-update-signing.key")
+}
+
+fn parse_args() -> Result<Cmd, String> {
     let mut it = std::env::args().skip(1);
     let Some(cmd) = it.next() else {
-        return Err(
-            "usage: xtask portable-win [--exe <path>] [--webview2-dll <path>] [--out <zip>]".into(),
-        );
+        return Err(USAGE.into());
     };
-    if cmd != "portable-win" {
-        return Err(format!(
-            "unknown subcommand `{cmd}` (expected `portable-win`)"
-        ));
-    }
-    let mut a = Args {
-        exe: PathBuf::from("target/x86_64-pc-windows-gnu/release/pearl.exe"),
-        webview2: None,
-        out: PathBuf::from("out/pearl-p5-portable-win.zip"),
-    };
-    while let Some(flag) = it.next() {
-        let mut val = || {
-            it.next()
-                .map(PathBuf::from)
-                .ok_or_else(|| format!("{flag} needs a value"))
-        };
-        match flag.as_str() {
-            "--exe" => a.exe = val()?,
-            "--webview2-dll" => a.webview2 = Some(val()?),
-            "--out" => a.out = val()?,
-            other => return Err(format!("unknown flag `{other}`")),
+    match cmd.as_str() {
+        "portable-win" | "setup-win" => {
+            let mut exe = PathBuf::from("target/x86_64-pc-windows-gnu/release/pearl.exe");
+            let mut webview2 = None;
+            let mut out = None;
+            while let Some(flag) = it.next() {
+                let mut val = || {
+                    it.next()
+                        .map(PathBuf::from)
+                        .ok_or_else(|| format!("{flag} needs a value"))
+                };
+                match flag.as_str() {
+                    "--exe" => exe = val()?,
+                    "--webview2-dll" => webview2 = Some(val()?),
+                    "--out" => out = Some(val()?),
+                    other => return Err(format!("unknown flag `{other}`")),
+                }
+            }
+            let wa = WinArgs { exe, webview2, out };
+            Ok(if cmd == "portable-win" {
+                Cmd::PortableWin(wa)
+            } else {
+                Cmd::SetupWin(wa)
+            })
         }
+        "update-keygen" => {
+            let mut key = default_signing_key();
+            let mut force = false;
+            while let Some(flag) = it.next() {
+                match flag.as_str() {
+                    "--key" => {
+                        key = PathBuf::from(
+                            it.next().ok_or_else(|| "--key needs a value".to_string())?,
+                        )
+                    }
+                    "--force" => force = true,
+                    other => return Err(format!("unknown flag `{other}`")),
+                }
+            }
+            Ok(Cmd::UpdateKeygen { key, force })
+        }
+        "update-sign" => {
+            let mut file = None;
+            let mut key = default_signing_key();
+            let mut out = None;
+            while let Some(flag) = it.next() {
+                let mut val = || {
+                    it.next()
+                        .map(PathBuf::from)
+                        .ok_or_else(|| format!("{flag} needs a value"))
+                };
+                match flag.as_str() {
+                    "--file" => file = Some(val()?),
+                    "--key" => key = val()?,
+                    "--out" => out = Some(val()?),
+                    other => return Err(format!("unknown flag `{other}`")),
+                }
+            }
+            Ok(Cmd::UpdateSign {
+                file: file.ok_or("--file is required")?,
+                key,
+                out: out.ok_or("--out is required")?,
+            })
+        }
+        "update-verify" => {
+            let mut file = None;
+            let mut pubkey = None;
+            while let Some(flag) = it.next() {
+                let mut val = || it.next().ok_or_else(|| format!("{flag} needs a value"));
+                match flag.as_str() {
+                    "--file" => file = Some(PathBuf::from(val()?)),
+                    "--pubkey" => pubkey = Some(val()?),
+                    other => return Err(format!("unknown flag `{other}`")),
+                }
+            }
+            Ok(Cmd::UpdateVerify {
+                file: file.ok_or("--file is required")?,
+                pubkey: pubkey.ok_or("--pubkey is required")?,
+            })
+        }
+        other => Err(format!("unknown subcommand `{other}`\n{USAGE}")),
     }
-    Ok(a)
 }
 
-fn run() -> Result<(), String> {
-    let args = parse_args()?;
+/// Shared release-exe gate (machine / GUI subsystem / imports / no MinGW runtime).
+fn validate_release_exe(info: &pe::PeInfo) -> Result<(), String> {
+    if info.machine != 0x8664 {
+        return Err(format!(
+            "exe machine {:#x} ({}) is not x86-64",
+            info.machine,
+            pe::machine_name(info.machine)
+        ));
+    }
+    if info.subsystem != 2 {
+        return Err(format!(
+            "release exe subsystem {} ({}) is not Windows GUI (2); rebuild release",
+            info.subsystem,
+            pe::subsystem_name(info.subsystem)
+        ));
+    }
+    if !pe::has_dll_ci(&info.dlls, "WebView2Loader.dll") {
+        return Err("exe does not import WebView2Loader.dll".into());
+    }
+    if !pe::has_dll_ci(&info.dlls, "crypt32.dll") {
+        return Err("exe does not import crypt32.dll".into());
+    }
+    let mingw = pe::mingw_runtime_dlls(&info.dlls);
+    if !mingw.is_empty() {
+        return Err(format!("exe imports MinGW runtime DLLs: {mingw:?}"));
+    }
+    Ok(())
+}
+
+fn resolve_inputs(wa: &WinArgs) -> Result<(Vec<u8>, Vec<u8>, pe::PeInfo, PathBuf), String> {
     let exe_bytes =
-        std::fs::read(&args.exe).map_err(|e| format!("read exe {}: {e}", args.exe.display()))?;
-    let dll_path = find_webview2_dll(args.webview2.as_deref())
+        std::fs::read(&wa.exe).map_err(|e| format!("read exe {}: {e}", wa.exe.display()))?;
+    let info = pe::parse_pe(&exe_bytes)?;
+    validate_release_exe(&info)?;
+    let dll_path = find_webview2_dll(wa.webview2.as_deref())
         .ok_or_else(|| "WebView2Loader.dll not found (pass --webview2-dll <path>)".to_string())?;
     let dll_bytes =
         std::fs::read(&dll_path).map_err(|e| format!("read {}: {e}", dll_path.display()))?;
+    if !dll_bytes.starts_with(b"MZ") {
+        return Err(format!(
+            "{} is not a PE DLL (missing MZ header)",
+            dll_path.display()
+        ));
+    }
+    Ok((exe_bytes, dll_bytes, info, dll_path))
+}
+
+fn run_portable_win(wa: &WinArgs) -> Result<(), String> {
+    let (exe_bytes, dll_bytes, info, dll_path) = resolve_inputs(wa)?;
+    let out = wa
+        .out
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("out/pearl-p5-portable-win.zip"));
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let built = build_portable_zip(&exe_bytes, &dll_bytes, now)?;
-    if let Some(parent) = args.out.parent() {
+    if let Some(parent) = out.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
     }
-    std::fs::write(&args.out, &built.bytes).map_err(|e| e.to_string())?;
+    std::fs::write(&out, &built.bytes).map_err(|e| e.to_string())?;
     // Self-verify: re-read the archive and confirm the exact whitelist.
     let entries = read_entries(&built.bytes)?;
     let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
@@ -243,19 +377,19 @@ fn run() -> Result<(), String> {
     }
     println!(
         "PORTABLE_WIN exe={} machine={:#x}({}) subsystem={}({}) dlls={} webview2_import={} crypt32_import={} mingw_runtime={}",
-        args.exe.display(),
-        built.info.machine,
-        pe::machine_name(built.info.machine),
-        built.info.subsystem,
-        pe::subsystem_name(built.info.subsystem),
-        built.info.dlls.len(),
-        u8::from(pe::has_dll_ci(&built.info.dlls, "WebView2Loader.dll")),
-        u8::from(pe::has_dll_ci(&built.info.dlls, "crypt32.dll")),
-        pe::mingw_runtime_dlls(&built.info.dlls).len(),
+        wa.exe.display(),
+        info.machine,
+        pe::machine_name(info.machine),
+        info.subsystem,
+        pe::subsystem_name(info.subsystem),
+        info.dlls.len(),
+        u8::from(pe::has_dll_ci(&info.dlls, "WebView2Loader.dll")),
+        u8::from(pe::has_dll_ci(&info.dlls, "crypt32.dll")),
+        pe::mingw_runtime_dlls(&info.dlls).len(),
     );
     println!(
         "PORTABLE_WIN zip={} bytes={} readme_lines={} webview2_dll={}({} bytes)",
-        args.out.display(),
+        out.display(),
         built.bytes.len(),
         readme_numbered_lines(README),
         dll_path.display(),
@@ -265,6 +399,177 @@ fn run() -> Result<(), String> {
         println!("  entry {name} {size} bytes");
     }
     Ok(())
+}
+
+fn run_setup_win(wa: &WinArgs) -> Result<(), String> {
+    let (exe_bytes, dll_bytes, info, dll_path) = resolve_inputs(wa)?;
+    let version = env!("CARGO_PKG_VERSION");
+    let out = wa
+        .out
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(format!("out/pearl-p5-setup-{version}.exe")));
+    // Staging dir: only the three whitelisted files (never scans user dirs).
+    let stage = PathBuf::from("target/p5-setup-stage");
+    let _ = std::fs::remove_dir_all(&stage);
+    std::fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
+    std::fs::write(stage.join("pearl.exe"), &exe_bytes).map_err(|e| e.to_string())?;
+    std::fs::write(stage.join("WebView2Loader.dll"), &dll_bytes).map_err(|e| e.to_string())?;
+    std::fs::write(stage.join("README.txt"), README.as_bytes()).map_err(|e| e.to_string())?;
+    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
+    let stage_abs = cwd.join(&stage);
+    let out_abs = if out.is_absolute() {
+        out.clone()
+    } else {
+        cwd.join(&out)
+    };
+    if let Some(parent) = out_abs.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let _ = std::fs::remove_file(&out_abs);
+    let script = cwd.join("packaging/nsis/pearl.nsi");
+    if !script.is_file() {
+        return Err(format!("NSIS script missing: {}", script.display()));
+    }
+    let output = std::process::Command::new("makensis")
+        .arg("-V2")
+        .arg(format!("-DSTAGE={}", stage_abs.display()))
+        .arg(format!("-DOUTFILE={}", out_abs.display()))
+        .arg(format!("-DVERSION={version}"))
+        .arg(&script)
+        .output()
+        .map_err(|e| format!("failed to run makensis (is nsis installed?): {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    println!("MAKENSIS_BEGIN\n{stdout}{stderr}MAKENSIS_END");
+    if !output.status.success() {
+        return Err(format!("makensis failed with status {}", output.status));
+    }
+    let bytes = std::fs::metadata(&out_abs)
+        .map_err(|e| format!("installer not produced: {e}"))?
+        .len();
+    let budget = 35 * 1024 * 1024;
+    if bytes > budget {
+        return Err(format!(
+            "installer {bytes} B exceeds 35MB budget ({budget} B)"
+        ));
+    }
+    println!(
+        "SETUP_WIN out={} bytes={} version={} exe_bytes={} dll_bytes={} dll={} PE: machine={:#x}({}) subsystem={}({}) webview2_import={} crypt32_import={} mingw_runtime={} stage_files=pearl.exe,WebView2Loader.dll,README.txt",
+        out.display(),
+        bytes,
+        version,
+        exe_bytes.len(),
+        dll_bytes.len(),
+        dll_path.display(),
+        info.machine,
+        pe::machine_name(info.machine),
+        info.subsystem,
+        pe::subsystem_name(info.subsystem),
+        u8::from(pe::has_dll_ci(&info.dlls, "WebView2Loader.dll")),
+        u8::from(pe::has_dll_ci(&info.dlls, "crypt32.dll")),
+        pe::mingw_runtime_dlls(&info.dlls).len(),
+    );
+    Ok(())
+}
+
+fn pubkey_fingerprint(pk_hex: &str) -> String {
+    let pk = pearl_core::update::decode_hex(pk_hex).unwrap_or_default();
+    pearl_core::update::sha256_hex(&pk)
+}
+
+fn load_signing_key(path: &Path) -> Result<ring::signature::Ed25519KeyPair, String> {
+    let hex = std::fs::read_to_string(path)
+        .map_err(|e| format!("read signing key {}: {e}", path.display()))?;
+    let pkcs8 = pearl_core::update::decode_hex(&hex)
+        .ok_or_else(|| "signing key file is not valid hex".to_string())?;
+    ring::signature::Ed25519KeyPair::from_pkcs8(&pkcs8)
+        .map_err(|_| "signing key is not a valid Ed25519 PKCS#8 document".to_string())
+}
+
+fn run_update_keygen(key: &Path, force: bool) -> Result<(), String> {
+    if key.exists() && !force {
+        return Err(format!(
+            "signing key already exists at {} (refusing to overwrite; use --force to rotate)",
+            key.display()
+        ));
+    }
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng)
+        .map_err(|_| "key generation failed".to_string())?;
+    let kp = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
+        .map_err(|_| "generated key invalid".to_string())?;
+    if let Some(parent) = key.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(key, pearl_core::update::encode_hex(pkcs8.as_ref()))
+        .map_err(|e| format!("write key: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(key, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod 600 failed: {e}"))?;
+    }
+    let pk_hex = pearl_core::update::encode_hex(kp.public_key().as_ref());
+    println!(
+        "UPDATE_KEYGEN key={} pubkey={} fingerprint={}",
+        key.display(),
+        pk_hex,
+        pubkey_fingerprint(&pk_hex)
+    );
+    Ok(())
+}
+
+fn sign_manifest_json(unsigned_json: &[u8], key_path: &Path) -> Result<(String, String), String> {
+    let mut m: pearl_core::update::UpdateManifest =
+        serde_json::from_slice(unsigned_json).map_err(|e| format!("parse manifest: {e}"))?;
+    let kp = load_signing_key(key_path)?;
+    let sig = kp.sign(&pearl_core::update::canonical_payload(&m));
+    m.signature = Some(pearl_core::update::encode_hex(sig.as_ref()));
+    let pk_hex = pearl_core::update::encode_hex(kp.public_key().as_ref());
+    let out = serde_json::to_string_pretty(&m).map_err(|e| e.to_string())?;
+    Ok((out, pk_hex))
+}
+
+fn run_update_sign(file: &Path, key: &Path, out: &Path) -> Result<(), String> {
+    let raw = std::fs::read(file).map_err(|e| format!("read {}: {e}", file.display()))?;
+    let (signed, pk_hex) = sign_manifest_json(&raw, key)?;
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    std::fs::write(out, &signed).map_err(|e| format!("write {}: {e}", out.display()))?;
+    let m: pearl_core::update::UpdateManifest =
+        serde_json::from_str(&signed).map_err(|e| e.to_string())?;
+    println!(
+        "UPDATE_SIGN version={} out={} pubkey={} fingerprint={}",
+        m.version,
+        out.display(),
+        pk_hex,
+        pubkey_fingerprint(&pk_hex)
+    );
+    Ok(())
+}
+
+fn run_update_verify(file: &Path, pubkey_hex: &str) -> Result<(), String> {
+    let raw = std::fs::read(file).map_err(|e| format!("read {}: {e}", file.display()))?;
+    let m = pearl_core::update::verify_manifest_with_key(pubkey_hex, &raw)
+        .map_err(|e| format!("manifest rejected: {e}"))?;
+    println!(
+        "UPDATE_VERIFY ok version={} sha256={} url={}",
+        m.version, m.sha256, m.url
+    );
+    Ok(())
+}
+
+fn run() -> Result<(), String> {
+    match parse_args()? {
+        Cmd::PortableWin(wa) => run_portable_win(&wa),
+        Cmd::SetupWin(wa) => run_setup_win(&wa),
+        Cmd::UpdateKeygen { key, force } => run_update_keygen(&key, force),
+        Cmd::UpdateSign { file, key, out } => run_update_sign(&file, &key, &out),
+        Cmd::UpdateVerify { file, pubkey } => run_update_verify(&file, &pubkey),
+    }
 }
 
 fn main() {
@@ -335,7 +640,7 @@ mod tests {
 
     #[test]
     fn rejects_console_or_mingw_or_missing_imports() {
-        let dll = b"dll";
+        let dll = b"MZ dll";
         // Console subsystem (debug-like) is rejected for release packaging.
         let console = pe::testutil::synth_pe(3, 0x8664, &["WebView2Loader.dll", "crypt32.dll"]);
         let err = build_portable_zip(&console, dll, 1).unwrap_err();
@@ -379,5 +684,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         let _ = std::fs::remove_dir_all(&root2);
         println!("XTASK discover webview2 loader from cargo layout PASS");
+    }
+
+    #[test]
+    fn readme_mentions_uninstall_keeps_user_data() {
+        assert!(README.contains("安装版卸载默认保留用户数据"));
+        assert!(README.contains("显式选择一并删除"));
+        println!("XTASK readme uninstall_keeps_data=PASS");
+    }
+
+    #[test]
+    fn portable_rejects_non_mz_webview2_dll() {
+        let exe = synth_gui_pe();
+        let err = build_portable_zip(&exe, b"not a dll", 1).unwrap_err();
+        assert!(err.contains("MZ"), "err={err}");
+        println!("XTASK rejects non-MZ WebView2Loader.dll PASS");
+    }
+
+    #[test]
+    fn update_keygen_sign_verify_roundtrip_with_temp_key() {
+        let tmp = std::env::temp_dir().join(format!(
+            "xtask-updkey-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let key_path = tmp.join("signing.key");
+        // Generate key (chmod 600 on unix).
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let pk_hex = pearl_core::update::encode_hex(kp.public_key().as_ref());
+        std::fs::write(&key_path, pearl_core::update::encode_hex(pkcs8.as_ref())).unwrap();
+        let unsigned = pearl_core::update::UpdateManifest {
+            version: "0.2.0".into(),
+            notes: "notes".into(),
+            url: "https://example.invalid/pearl-setup-0.2.0.exe".into(),
+            sha256: "b".repeat(64),
+            published_at: "2026-12-21T00:00:00Z".into(),
+            signature: None,
+        };
+        let raw = serde_json::to_vec(&unsigned).unwrap();
+        let (signed, pk2) = sign_manifest_json(&raw, &key_path).unwrap();
+        assert_eq!(pk2, pk_hex);
+        let m = pearl_core::update::verify_manifest_with_key(&pk_hex, signed.as_bytes()).unwrap();
+        assert_eq!(m.version, "0.2.0");
+        assert_eq!(m.signature.as_deref().map(|s| s.len()), Some(128));
+        // Tamper → rejected.
+        let tampered = signed.replace("\"notes\": \"notes\"", "\"notes\": \"evil\"");
+        assert!(
+            pearl_core::update::verify_manifest_with_key(&pk_hex, tampered.as_bytes()).is_err()
+        );
+        // Wrong pubkey → rejected.
+        assert!(
+            pearl_core::update::verify_manifest_with_key(&"0".repeat(64), signed.as_bytes())
+                .is_err()
+        );
+        println!("XTASK update_sign_verify roundtrip=PASS tamper_rejected=PASS");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

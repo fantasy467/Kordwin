@@ -1,6 +1,6 @@
 # Kordwin
 
-Kordwin 是一个原生 Rust（egui / wgpu）的 Windows 优先桌面音乐播放器：深色玻璃界面、代入感播放页，代理是一等公民，零遥测。
+Kordwin 是一个**第三方、非官方的 YouTube Music 桌面客户端**（原生 Rust / egui / wgpu 重写，Windows 优先）：深色玻璃界面、沉浸播放页，代理是一等公民，零遥测。
 
 > 状态：早期测试版（v0.1.0 开发中），Windows 真机验证进行中，接口与行为仍可能变化。
 
@@ -17,7 +17,7 @@ Kordwin 是一个原生 Rust（egui / wgpu）的 Windows 优先桌面音乐播�
 
 ## 下载
 
-暂未发布正式 Release。CI 构建产物可在 GitHub Actions 的 workflow run 页面以 artifact 形式下载（`kordwin-windows-x64`：`kordwin.exe`、便携包、安装器与 G3 包，保留 14 天）。
+从 GitHub Releases 下载最新 Pre-release：`kordwin-setup-<version>.exe`（安装版）、`kordwin-portable-win.zip`（便携版）、`kordwin-g3-win.zip`（G3 候选包）、`SHA256SUMS.txt`（校验和）；每个 Release 由 GitHub Actions 从对应 tag 自动构建。CI 构建产物也可在 Actions 的 workflow run 页面以 artifact（`kordwin-windows-x64`，保留 14 天）下载。
 
 ## 从源码构建
 
@@ -41,7 +41,7 @@ Linux 上无显示器环境可用 Xvfb 跑测试：`xvfb-run -a cargo test --wor
 
 ## 免责声明
 
-本项目与 YouTube、Google 或 Pear Desktop 官方无任何关联，仅供个人学习与自用。使用第三方服务时请遵守其服务条款。
+Kordwin 是独立的第三方开源项目，是**非官方**的 YouTube Music 客户端，与 YouTube、Google 及 Pear Desktop 官方没有任何关联，也未获其认可或背书。「YouTube Music」是 Google LLC 的商标，此处仅用于说明所兼容的服务。本项目仅供个人学习与自用，不提供内容下载或绕过付费/地区限制的能力；使用第三方服务时请遵守其服务条款。
 
 ## 致谢
 

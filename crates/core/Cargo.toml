@@ -11,3 +11,5 @@ serde_json.workspace = true
 log.workspace = true
 fs2.workspace = true
 flate2.workspace = true
+ring.workspace = true
+sha2.workspace = true

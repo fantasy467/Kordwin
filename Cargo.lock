@@ -3454,8 +3454,10 @@ dependencies = [
  "pearl-ui-kit",
  "pearl-ytm-auth",
  "raw-window-handle",
+ "ring",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "url",
  "ytm-api",
@@ -3479,8 +3481,10 @@ dependencies = [
  "flate2",
  "fs2",
  "log",
+ "ring",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -6267,6 +6271,8 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "pearl-core",
+ "ring",
+ "serde_json",
 ]
 
 [[package]]

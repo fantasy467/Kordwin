@@ -1,4 +1,4 @@
-//! SQLite settings store for Pearl (`<data_dir>/pearl.db`, rusqlite bundled).
+//! SQLite settings store for Kordwin (`<data_dir>/kordwin.db`, rusqlite bundled).
 //!
 //! Schema (user_version = 2):
 //!   settings(key, value, updated_at) — v1
@@ -400,7 +400,7 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
-            "pearl-store-{tag}-{}-{}",
+            "kordwin-store-{tag}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -414,7 +414,7 @@ mod tests {
     #[test]
     fn migrates_schema_and_roundtrips_settings() {
         let dir = temp_dir("rt");
-        let db = dir.join("pearl.db");
+        let db = dir.join("kordwin.db");
         let store = Store::open(&db).unwrap();
         assert_eq!(store.schema_version().unwrap(), 2);
         assert_eq!(store.get("proxy.config").unwrap(), None);
@@ -447,19 +447,19 @@ mod tests {
         let dir = temp_dir("bad");
         let file = dir.join("not-a-dir");
         std::fs::write(&file, b"x").unwrap();
-        let db = file.join("pearl.db");
+        let db = file.join("kordwin.db");
         let err = Store::open(&db)
             .err()
             .expect("opening under a file must fail");
         let msg = format!("{err:#}");
-        assert!(msg.contains("pearl.db") || msg.contains("data dir") || msg.contains("sqlite"));
+        assert!(msg.contains("kordwin.db") || msg.contains("data dir") || msg.contains("sqlite"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn persists_across_reopen() {
         let dir = temp_dir("persist");
-        let db = dir.join("pearl.db");
+        let db = dir.join("kordwin.db");
         {
             let store = Store::open(&db).unwrap();
             store.set("theme", "dark").unwrap();
@@ -476,7 +476,7 @@ mod v2_tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
-            "pearl-store-v2-{tag}-{}-{}",
+            "kordwin-store-v2-{tag}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -490,7 +490,7 @@ mod v2_tests {
     #[test]
     fn migrates_v1_database_to_v2_preserving_settings_idempotently() {
         let dir = temp_dir("migrate");
-        let db = dir.join("pearl.db");
+        let db = dir.join("kordwin.db");
         {
             let conn = Connection::open(&db).unwrap();
             conn.execute_batch(
@@ -528,7 +528,7 @@ mod v2_tests {
     #[test]
     fn cache_pages_roundtrip_update_delete() {
         let dir = temp_dir("pages");
-        let store = Store::open(&dir.join("pearl.db")).unwrap();
+        let store = Store::open(&dir.join("kordwin.db")).unwrap();
         assert!(store.get_page("home").unwrap().is_none());
         let ts = store.set_page("home", "{\"v\":1}", Some(123)).unwrap();
         assert_eq!(ts, 123);
@@ -544,7 +544,7 @@ mod v2_tests {
     #[test]
     fn search_history_keeps_latest_ten_and_dedupes() {
         let dir = temp_dir("history");
-        let store = Store::open(&dir.join("pearl.db")).unwrap();
+        let store = Store::open(&dir.join("kordwin.db")).unwrap();
         for i in 0..12 {
             store.record_search(&format!("query-{i:02}")).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -570,7 +570,7 @@ mod v2_tests {
     #[test]
     fn session_meta_roundtrip() {
         let dir = temp_dir("meta");
-        let store = Store::open(&dir.join("pearl.db")).unwrap();
+        let store = Store::open(&dir.join("kordwin.db")).unwrap();
         assert_eq!(store.get_meta("visitor_data").unwrap(), None);
         store.set_meta("visitor_data", "CgtTEST").unwrap();
         assert_eq!(

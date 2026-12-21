@@ -1,4 +1,4 @@
-//! `pearl-engine` — P3 playback core: queue state machine + `PlayerBackend`
+//! `kordwin-engine` — P3 playback core: queue state machine + `PlayerBackend`
 //! dual-channel abstraction + controller + event bus integration.
 //!
 //! - `queue`: pure state machine (no IO, fully offline-testable)

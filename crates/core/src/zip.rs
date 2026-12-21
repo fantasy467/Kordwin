@@ -282,7 +282,10 @@ mod tests {
     fn zip_roundtrip_files_and_dirs() {
         let mut w = ZipWriter::new(1_797_868_800);
         w.add_dir("logs");
-        w.add_file("logs/pearl.log", b"hello log line\n".repeat(40).as_slice());
+        w.add_file(
+            "logs/kordwin.log",
+            b"hello log line\n".repeat(40).as_slice(),
+        );
         w.add_file("tiny.txt", b"x");
         w.add_file("empty.txt", b"");
         w.add_file("中文/说明.txt", "单元测试内容".as_bytes());
@@ -296,7 +299,7 @@ mod tests {
             names,
             vec![
                 "logs/",
-                "logs/pearl.log",
+                "logs/kordwin.log",
                 "tiny.txt",
                 "empty.txt",
                 "中文/说明.txt"

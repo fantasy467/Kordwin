@@ -1,12 +1,12 @@
 use std::path::PathBuf;
 
-/// Pure resolver for Pearl's per-user data directory.
+/// Pure resolver for Kordwin's per-user data directory.
 ///
 /// Priority (D13 / 01-P1 §全局约束 6):
-/// 1. `PEARL_DATA_DIR` (non-empty)
-/// 2. Windows: `%LOCALAPPDATA%\Pearl`
-/// 3. `$XDG_DATA_HOME/pearl`
-/// 4. `$HOME/.local/share/pearl`
+/// 1. `KORDWIN_DATA_DIR` (non-empty)
+/// 2. Windows: `%LOCALAPPDATA%\Kordwin`
+/// 3. `$XDG_DATA_HOME/kordwin`
+/// 4. `$HOME/.local/share/kordwin`
 pub fn resolve_data_dir(
     env_override: Option<&str>,
     local_app_data: Option<&str>,
@@ -19,21 +19,24 @@ pub fn resolve_data_dir(
     }
     if is_windows {
         if let Some(v) = local_app_data.map(str::trim).filter(|s| !s.is_empty()) {
-            return PathBuf::from(v).join("Pearl");
+            return PathBuf::from(v).join("Kordwin");
         }
     }
     if let Some(v) = xdg_data_home.map(str::trim).filter(|s| !s.is_empty()) {
-        return PathBuf::from(v).join("pearl");
+        return PathBuf::from(v).join("kordwin");
     }
     if let Some(v) = home.map(str::trim).filter(|s| !s.is_empty()) {
-        return PathBuf::from(v).join(".local").join("share").join("pearl");
+        return PathBuf::from(v)
+            .join(".local")
+            .join("share")
+            .join("kordwin");
     }
-    PathBuf::from("pearl-data")
+    PathBuf::from("kordwin-data")
 }
 
 /// Resolve the data directory for the current process environment.
 pub fn data_dir() -> PathBuf {
-    let env_override = std::env::var("PEARL_DATA_DIR").ok();
+    let env_override = std::env::var("KORDWIN_DATA_DIR").ok();
     let local = std::env::var("LOCALAPPDATA").ok();
     let xdg = std::env::var("XDG_DATA_HOME").ok();
     let home = std::env::var("HOME").ok();
@@ -53,13 +56,13 @@ mod tests {
     #[test]
     fn env_override_wins_everywhere() {
         let p = resolve_data_dir(
-            Some("/tmp/pearl-test"),
+            Some("/tmp/kordwin-test"),
             Some(r"C:\Users\a\AppData\Local"),
             Some("/xdg"),
             Some("/home/a"),
             true,
         );
-        assert_eq!(p, PathBuf::from("/tmp/pearl-test"));
+        assert_eq!(p, PathBuf::from("/tmp/kordwin-test"));
     }
 
     #[test]
@@ -71,7 +74,10 @@ mod tests {
             Some("/home/a"),
             true,
         );
-        assert_eq!(p, PathBuf::from(r"C:\Users\a\AppData\Local").join("Pearl"));
+        assert_eq!(
+            p,
+            PathBuf::from(r"C:\Users\a\AppData\Local").join("Kordwin")
+        );
     }
 
     #[test]
@@ -83,18 +89,18 @@ mod tests {
             Some("/home/a"),
             false,
         );
-        assert_eq!(p, PathBuf::from("/xdg").join("pearl"));
+        assert_eq!(p, PathBuf::from("/xdg").join("kordwin"));
     }
 
     #[test]
     fn linux_falls_back_to_home() {
         let p = resolve_data_dir(None, Some(r"C:\ignored"), None, Some("/home/a"), false);
-        assert_eq!(p, PathBuf::from("/home/a/.local/share/pearl"));
+        assert_eq!(p, PathBuf::from("/home/a/.local/share/kordwin"));
     }
 
     #[test]
     fn blank_override_is_ignored() {
         let p = resolve_data_dir(Some("   "), None, None, Some("/home/a"), false);
-        assert_eq!(p, PathBuf::from("/home/a/.local/share/pearl"));
+        assert_eq!(p, PathBuf::from("/home/a/.local/share/kordwin"));
     }
 }

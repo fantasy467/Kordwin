@@ -29,7 +29,7 @@ pub struct MfSink {
     sample_index: i64,
 }
 
-// SAFETY: the COM pointer is used exclusively from Pearl's dedicated player
+// SAFETY: the COM pointer is used exclusively from Kordwin's dedicated player
 // thread (AudioSink contract); moving the sink by value between threads is
 // acceptable because usage never overlaps.
 unsafe impl Send for MfSink {}

@@ -2,7 +2,7 @@
 //! (ring, already in the dependency tree via rustls — no new crypto crate).
 //!
 //! The signing private key never lives in this crate/repo; only the public
-//! key is embedded in the app (`pearl_app::update::UPDATE_PUBLIC_KEY_HEX`).
+//! key is embedded in the app (`kordwin_app::update::UPDATE_PUBLIC_KEY_HEX`).
 //! Verification is pure & offline-testable: parse JSON → canonical payload →
 //! Ed25519 verify → validate fields. Fetch/下载/SHA-256 checks live in the app.
 
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Version tag mixed into the canonical payload (bump on format change).
-pub const MANIFEST_CANONICAL_TAG: &str = "pearl-update-manifest-v1";
+pub const MANIFEST_CANONICAL_TAG: &str = "kordwin-update-manifest-v1";
 
 /// Signed update manifest (JSON on the feed).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,7 +218,7 @@ mod tests {
         let mut m = UpdateManifest {
             version: version.into(),
             notes: "R2 test notes".into(),
-            url: "https://example.invalid/pearl-setup.exe".into(),
+            url: "https://example.invalid/kordwin-setup.exe".into(),
             sha256: "a".repeat(64),
             published_at: "2026-12-21T00:00:00Z".into(),
             signature: None,

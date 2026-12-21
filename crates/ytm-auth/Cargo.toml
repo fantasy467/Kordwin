@@ -1,5 +1,5 @@
 [package]
-name = "pearl-ytm-auth"
+name = "kordwin-ytm-auth"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

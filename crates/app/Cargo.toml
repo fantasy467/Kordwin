@@ -1,15 +1,15 @@
 [package]
-name = "pearl-app"
+name = "kordwin-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [lib]
-name = "pearl_app"
+name = "kordwin_app"
 path = "src/lib.rs"
 
 [[bin]]
-name = "pearl"
+name = "kordwin"
 path = "src/main.rs"
 
 [dependencies]
@@ -22,15 +22,15 @@ serde.workspace = true
 serde_json.workspace = true
 url.workspace = true
 tokio.workspace = true
-pearl-core = { path = "../core" }
+kordwin-core = { path = "../core" }
 sha2.workspace = true
-pearl-ui-kit = { path = "../ui-kit" }
-pearl-store = { path = "../store" }
-pearl-proxy = { path = "../proxy" }
-pearl-platform-win = { path = "../platform-win" }
+kordwin-ui-kit = { path = "../ui-kit" }
+kordwin-store = { path = "../store" }
+kordwin-proxy = { path = "../proxy" }
+kordwin-platform-win = { path = "../platform-win" }
 ytm-api = { path = "../ytm-api" }
-pearl-ytm-auth = { path = "../ytm-auth", features = ["login-window"] }
-pearl-engine = { path = "../engine", features = ["bridge"] }
+kordwin-ytm-auth = { path = "../ytm-auth", features = ["login-window"] }
+kordwin-engine = { path = "../engine", features = ["bridge"] }
 
 [target.'cfg(windows)'.dependencies]
 # Already in the dependency tree via eframe/winit; used under cfg(windows) to

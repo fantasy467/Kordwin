@@ -1,5 +1,5 @@
-use pearl_proxy::ProxyConfigDoc;
-use pearl_store::Store;
+use kordwin_proxy::ProxyConfigDoc;
+use kordwin_store::Store;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -20,16 +20,16 @@ pub struct Boot {
     pub data_dir: PathBuf,
     pub log_path: Option<PathBuf>,
     /// None when another instance holds the lock; main exits 0 in that case.
-    pub instance_lock: Option<pearl_core::instance::InstanceLock>,
+    pub instance_lock: Option<kordwin_core::instance::InstanceLock>,
     pub store: Option<Arc<Store>>,
     pub store_error: Option<String>,
     pub proxy_doc: ProxyConfigDoc,
     pub proxy_config_error: Option<String>,
     pub welcome_done: bool,
     /// P4-A theme state loaded from `theme.state` (or system default).
-    pub theme_state: pearl_ui_kit::tokens::ThemeState,
+    pub theme_state: kordwin_ui_kit::tokens::ThemeState,
     /// P4-C UI language loaded from `i18n.lang` (default zh; also applied globally).
-    pub lang: pearl_ui_kit::tokens::Lang,
+    pub lang: kordwin_ui_kit::tokens::Lang,
     /// P5-D R2: raw persisted queue payload (`player.queue` kv), restored by UI.
     pub queue_raw: Option<String>,
     /// P5-E: user-configured update feed URL (`update.feed_url` kv); env var overrides.
@@ -55,10 +55,10 @@ pub struct Boot {
 /// SQLite open, stored config load. Failures are captured as user-visible error strings.
 pub fn boot(data_dir: PathBuf) -> Boot {
     let _ = std::fs::create_dir_all(&data_dir);
-    let log_path = pearl_core::logging::init_global(&data_dir).ok();
-    log::info!("pearl starting data_dir={}", data_dir.display());
+    let log_path = kordwin_core::logging::init_global(&data_dir).ok();
+    log::info!("kordwin starting data_dir={}", data_dir.display());
 
-    let instance_lock = match pearl_core::instance::acquire(&data_dir) {
+    let instance_lock = match kordwin_core::instance::acquire(&data_dir) {
         Ok(lock) => lock,
         Err(e) => {
             log::warn!("instance lock error: {e}");
@@ -66,7 +66,7 @@ pub fn boot(data_dir: PathBuf) -> Boot {
         }
     };
     if instance_lock.is_none() {
-        log::info!("another Pearl instance is already running; exiting");
+        log::info!("another Kordwin instance is already running; exiting");
         return Boot {
             data_dir,
             log_path,
@@ -77,7 +77,7 @@ pub fn boot(data_dir: PathBuf) -> Boot {
             proxy_config_error: None,
             welcome_done: true,
             theme_state: default_theme_state(),
-            lang: pearl_ui_kit::tokens::Lang::Zh,
+            lang: kordwin_ui_kit::tokens::Lang::Zh,
             queue_raw: None,
             update_feed_url: None,
             update_auto_check: false,
@@ -92,7 +92,7 @@ pub fn boot(data_dir: PathBuf) -> Boot {
         };
     }
 
-    let db_path = data_dir.join("pearl.db");
+    let db_path = data_dir.join("kordwin.db");
     let t_db = Instant::now();
     let open_res = Store::open(&db_path);
     let t_db_open_ms = t_db.elapsed().as_secs_f64() * 1000.0;
@@ -109,7 +109,7 @@ pub fn boot(data_dir: PathBuf) -> Boot {
     let mut welcome_done = false;
     let mut onboarded = false;
     let mut theme_state = default_theme_state();
-    let mut lang = pearl_ui_kit::tokens::Lang::Zh;
+    let mut lang = kordwin_ui_kit::tokens::Lang::Zh;
     let mut queue_raw: Option<String> = None;
     let mut update_feed_url: Option<String> = None;
     let mut update_auto_check = false;
@@ -131,7 +131,7 @@ pub fn boot(data_dir: PathBuf) -> Boot {
         None => crate::pear_import::PearReadResult::NotFound,
     };
 
-    let cookie_store = pearl_ytm_auth::default_store(&data_dir).ok();
+    let cookie_store = kordwin_ytm_auth::default_store(&data_dir).ok();
     if let Some(cs) = &cookie_store {
         match cs.load() {
             Ok(jar) if !jar.is_empty() => {
@@ -174,12 +174,12 @@ pub fn boot(data_dir: PathBuf) -> Boot {
             .map(|v| v == "1")
             .unwrap_or(false);
         if let Ok(Some(raw)) = s.get(LANG_KEY) {
-            if let Some(l) = pearl_ui_kit::tokens::Lang::parse(&raw) {
+            if let Some(l) = kordwin_ui_kit::tokens::Lang::parse(&raw) {
                 lang = l;
             }
         }
         if let Ok(Some(raw)) = s.get(THEME_STATE_KEY) {
-            match pearl_ui_kit::tokens::ThemeState::from_store_json(&raw) {
+            match kordwin_ui_kit::tokens::ThemeState::from_store_json(&raw) {
                 Some(st) => theme_state = st,
                 None => log::warn!("theme state parse failed; using default"),
             }
@@ -217,7 +217,7 @@ pub fn boot(data_dir: PathBuf) -> Boot {
         welcome_done = true;
     }
     // Apply the loaded language process-wide before any UI text is rendered.
-    pearl_ui_kit::tokens::set_lang(lang);
+    kordwin_ui_kit::tokens::set_lang(lang);
     Boot {
         data_dir,
         log_path,
@@ -244,10 +244,10 @@ pub fn boot(data_dir: PathBuf) -> Boot {
 }
 
 /// Default theme: DarkGlass + system prefers-reduced-motion detection.
-pub fn default_theme_state() -> pearl_ui_kit::tokens::ThemeState {
-    let mut st = pearl_ui_kit::tokens::ThemeState::default();
-    let system = pearl_platform_win::system_prefers_reduced_motion().unwrap_or(false)
-        || pearl_ui_kit::tokens::detect_system_reduced_motion();
+pub fn default_theme_state() -> kordwin_ui_kit::tokens::ThemeState {
+    let mut st = kordwin_ui_kit::tokens::ThemeState::default();
+    let system = kordwin_platform_win::system_prefers_reduced_motion().unwrap_or(false)
+        || kordwin_ui_kit::tokens::detect_system_reduced_motion();
     st.reduced_motion = system;
     st
 }
@@ -255,7 +255,7 @@ pub fn default_theme_state() -> pearl_ui_kit::tokens::ThemeState {
 /// Persist the theme state JSON into the Store kv `theme.state`.
 pub fn save_theme_state(
     store: &Store,
-    state: &pearl_ui_kit::tokens::ThemeState,
+    state: &kordwin_ui_kit::tokens::ThemeState,
 ) -> anyhow::Result<()> {
     store.set(THEME_STATE_KEY, &state.to_store_json())?;
     Ok(())

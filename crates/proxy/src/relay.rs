@@ -9,7 +9,7 @@ use crate::config::{ProxyConfig, ProxyMode, DEFAULT_CRED_TARGET};
 use crate::system_proxy::SystemProxySnapshot;
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
-use pearl_core::cred::CredStore;
+use kordwin_core::cred::CredStore;
 use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};

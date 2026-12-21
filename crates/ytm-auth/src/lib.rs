@@ -1,4 +1,4 @@
-//! `pearl-ytm-auth` — P2-G account layer.
+//! `kordwin-ytm-auth` — P2-G account layer.
 //!
 //! Cookie jar + cross-platform encrypted cookie store + SAPISIDHASH auth
 //! header + session state machine. The heavy `wry` login window is behind the

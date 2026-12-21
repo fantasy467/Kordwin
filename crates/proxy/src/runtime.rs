@@ -14,12 +14,12 @@ impl ProxyRuntime {
         let (handle_tx, handle_rx) = std::sync::mpsc::channel();
         let (shutdown, shutdown_rx) = oneshot::channel::<()>();
         let join = std::thread::Builder::new()
-            .name("pearl-proxy-rt".into())
+            .name("kordwin-proxy-rt".into())
             .spawn(move || {
                 let rt = match tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(worker_threads.max(1))
                     .enable_all()
-                    .thread_name("pearl-proxy-worker")
+                    .thread_name("kordwin-proxy-worker")
                     .build()
                 {
                     Ok(rt) => rt,

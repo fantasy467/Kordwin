@@ -1,11 +1,11 @@
-//! InnerTube WEB_REMIX client. All outbound traffic goes through `pearl_proxy::Egress`.
+//! InnerTube WEB_REMIX client. All outbound traffic goes through `kordwin_proxy::Egress`.
 
 use crate::error::ApiError;
 use crate::models::{
     AlbumDetail, ArtistDetail, HomePage, LibraryPage, PlayerData, PlaylistDetail, SearchResults,
 };
 use crate::parse;
-use pearl_proxy::Egress;
+use kordwin_proxy::Egress;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -158,7 +158,7 @@ impl YtmClient {
         let auth_value;
         let cookie_value;
         if let Some(sess) = &self.session {
-            if let Some(h) = pearl_ytm_auth::sapisidhash(&sess.sapisid) {
+            if let Some(h) = kordwin_ytm_auth::sapisidhash(&sess.sapisid) {
                 auth_value = format!("SAPISIDHASH {}", h);
                 headers.push(("Authorization", &auth_value));
                 headers.push(("X-Goog-AuthUser", "0"));

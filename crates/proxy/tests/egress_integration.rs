@@ -1,6 +1,6 @@
-use pearl_core::cred::{CredStore, LinuxFileStore};
-use pearl_core::state::{NetworkStatus, StatusReason};
-use pearl_proxy::{
+use kordwin_core::cred::{CredStore, LinuxFileStore};
+use kordwin_core::state::{NetworkStatus, StatusReason};
+use kordwin_proxy::{
     manual_config_from_url, Egress, EgressManager, ProxyConfig, ProxyConfigDoc, ProxyMode,
     SystemProxySnapshot, DEFAULT_CRED_TARGET,
 };
@@ -115,7 +115,7 @@ fn find_headers_end(buf: &[u8]) -> Option<usize> {
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
     let p = std::env::temp_dir().join(format!(
-        "pearl-proxy-{tag}-{}-{}",
+        "kordwin-proxy-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -145,7 +145,7 @@ async fn hot_switch_to_new_proxy_takes_effect_under_one_second() {
     let mgr = EgressManager::new(initial, system);
     let body1 = mgr
         .snapshot()
-        .get("http://pearl.test/ip")
+        .get("http://kordwin.test/ip")
         .await
         .unwrap()
         .text()
@@ -158,7 +158,7 @@ async fn hot_switch_to_new_proxy_takes_effect_under_one_second() {
     let gen = mgr.apply(manual_cfg(pb.url()), &store).unwrap();
     let body2 = mgr
         .snapshot()
-        .get("http://pearl.test/ip")
+        .get("http://kordwin.test/ip")
         .await
         .unwrap()
         .text()
@@ -235,7 +235,7 @@ async fn credentials_split_into_credstore_and_sent_to_proxy() {
 
     let egress = Egress::build(cfg, &store, SystemProxySnapshot::default(), 1).unwrap();
     let body = egress
-        .get("http://pearl.test/ip")
+        .get("http://kordwin.test/ip")
         .await
         .unwrap()
         .text()
@@ -289,9 +289,9 @@ async fn direct_rule_bypasses_proxy() {
     let dir = temp_dir("rules");
     let store = LinuxFileStore::new(&dir);
     let mut cfg = manual_cfg(proxy.url());
-    cfg.rules = vec![pearl_proxy::Rule {
+    cfg.rules = vec![kordwin_proxy::Rule {
         pattern: "127.0.0.1".into(),
-        action: pearl_proxy::RuleAction::Direct,
+        action: kordwin_proxy::RuleAction::Direct,
     }];
     let egress = Egress::build(cfg, &store, SystemProxySnapshot::default(), 1).unwrap();
     let body = egress

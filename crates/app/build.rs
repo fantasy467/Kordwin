@@ -97,9 +97,9 @@ fn main() {
         })
         .unwrap_or_else(|| "nogit".to_string());
     // Allow CI/packaging to pin an explicit build id (never persisted).
-    let hash = std::env::var("PEARL_BUILD_ID")
+    let hash = std::env::var("KORDWIN_BUILD_ID")
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or(hash);
-    println!("cargo:rustc-env=PEARL_BUILD_ID={hash}");
+    println!("cargo:rustc-env=KORDWIN_BUILD_ID={hash}");
 }

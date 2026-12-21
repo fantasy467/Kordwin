@@ -152,7 +152,7 @@ pub fn sanitize(text: &str, long_tokens: bool) -> String {
 
 /// `YYYY-MM-DDTHH:MM:SSZ` from unix seconds (no external deps).
 pub fn format_utc(unix_secs: u64) -> String {
-    pearl_core::logging::format_utc(unix_secs)
+    kordwin_core::logging::format_utc(unix_secs)
 }
 
 /// `YYYYMMDD-HHMMSS` (UTC) for file names.
@@ -202,7 +202,7 @@ pub fn format_report(rec: &CrashRecord) -> String {
         .map(|l| sanitize_line(l, true))
         .unwrap_or_else(|| "(unknown location)".to_string());
     format!(
-        "Pearl crash report — local only, redacted, zero telemetry\n\
+        "Kordwin crash report — local only, redacted, zero telemetry\n\
          time_utc: {}\n\
          version: {}\n\
          stage: {}\n\
@@ -316,8 +316,8 @@ mod tests {
         assert!(!r.contains(token), "long token leaked: {r}");
         assert!(r.contains("<redacted-token>"));
         // Normal log/backtrace lines survive.
-        let keep = sanitize_line("INFO  pearl_app::ui  page loaded in 12ms", true);
-        assert_eq!(keep, "INFO  pearl_app::ui  page loaded in 12ms");
+        let keep = sanitize_line("INFO  kordwin_app::ui  page loaded in 12ms", true);
+        assert_eq!(keep, "INFO  kordwin_app::ui  page loaded in 12ms");
         println!("CRASH sanitizer cookie/sapisid/password/url/proxy/token redaction=PASS");
     }
 
@@ -331,9 +331,9 @@ mod tests {
             Some("crates/app/src/main.rs:10:5".into()),
             1_797_868_800,
         );
-        rec.backtrace = "0: pearl_app::ui::render\n1: socks5://u:pw@10.0.0.2:1080\n".into();
+        rec.backtrace = "0: kordwin_app::ui::render\n1: socks5://u:pw@10.0.0.2:1080\n".into();
         let text = format_report(&rec);
-        assert!(text.starts_with("Pearl crash report — local only"));
+        assert!(text.starts_with("Kordwin crash report — local only"));
         assert!(text.contains("stage: "));
         assert!(text.contains(&format!("build_id: {}", crate::build_id())));
         assert!(text.contains("thread: "));
@@ -342,7 +342,7 @@ mod tests {
         assert!(!text.contains("fake_cookie_marker_1"), "cookie leaked");
         assert!(!text.contains("u:pw@10.0.0.2"), "proxy url leaked");
         assert!(text.len() < 16_000, "report bounded");
-        let dir = std::env::temp_dir().join(format!("pearl-crash-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kordwin-crash-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let p = write_crash_file(&dir, &rec).unwrap();
         let name = p.file_name().unwrap().to_string_lossy().to_string();
@@ -359,7 +359,7 @@ mod tests {
 
     #[test]
     fn panic_hook_writes_crash_file_for_real_panic() {
-        let dir = std::env::temp_dir().join(format!("pearl-hook-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kordwin-hook-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         install(&dir);
         let r = std::panic::catch_unwind(|| {
@@ -377,7 +377,7 @@ mod tests {
             .collect();
         assert_eq!(crashes.len(), 1, "one crash file expected");
         let text = std::fs::read_to_string(crashes[0].path()).unwrap();
-        assert!(text.contains("Pearl crash report"));
+        assert!(text.contains("Kordwin crash report"));
         assert!(text.contains("hook smoke plain failure"));
         assert!(text.contains("thread: "));
         assert!(text.contains("stage: "));

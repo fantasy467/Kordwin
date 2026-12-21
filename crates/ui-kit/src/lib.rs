@@ -1,4 +1,4 @@
-//! Pearl UI kit: design tokens (graphite glass palette), zh-CN i18n table,
+//! Kordwin UI kit: design tokens (graphite glass palette), zh-CN i18n table,
 //! CJK font loader and small reusable widgets.
 
 pub mod fonts;

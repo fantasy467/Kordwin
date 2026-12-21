@@ -1,6 +1,6 @@
-use pearl_core::cred::LinuxFileStore;
-use pearl_core::state::{NetworkStatus, StatusReason};
-use pearl_proxy::{
+use kordwin_core::cred::LinuxFileStore;
+use kordwin_core::state::{NetworkStatus, StatusReason};
+use kordwin_proxy::{
     diagnose, manual_config_from_url, Egress, EgressManager, FailureKind, ProbeTarget, ProxyConfig,
     ProxyMode, SystemProxySnapshot,
 };
@@ -9,7 +9,7 @@ use tokio::net::TcpListener;
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
     let p = std::env::temp_dir().join(format!(
-        "pearl-diag-{tag}-{}-{}",
+        "kordwin-diag-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -180,7 +180,7 @@ async fn classifies_timeout_auth_tls_http_and_dns() {
         1500,
         &[ProbeTarget::new(
             "dns",
-            "http://pearl-does-not-exist.invalid/",
+            "http://kordwin-does-not-exist.invalid/",
             false,
         )],
     )

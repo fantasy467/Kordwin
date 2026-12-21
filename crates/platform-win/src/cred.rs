@@ -1,9 +1,9 @@
-use pearl_core::cred::CredStore;
+use kordwin_core::cred::CredStore;
 use std::path::Path;
 
 #[cfg(not(windows))]
 pub fn default_cred_store(data_dir: &Path) -> Box<dyn CredStore> {
-    Box::new(pearl_core::cred::LinuxFileStore::new(data_dir))
+    Box::new(kordwin_core::cred::LinuxFileStore::new(data_dir))
 }
 
 #[cfg(windows)]
@@ -38,7 +38,7 @@ mod win {
     impl CredStore for WindowsCredStore {
         fn set(&self, target: &str, secret: &str) -> Result<()> {
             let mut target_w = wide(target);
-            let mut user_w = wide("pearl");
+            let mut user_w = wide("kordwin");
             let mut blob = secret.as_bytes().to_vec();
             let cred = CREDENTIALW {
                 Flags: 0,

@@ -1,4 +1,4 @@
-// Pearl P4-A immersive backdrop: full-screen GPU-blurred cover + theme dim tint.
+// Kordwin P4-A immersive backdrop: full-screen GPU-blurred cover + theme dim tint.
 struct BackdropU {
     screen: vec2<f32>,
     mixv: vec2<f32>, // dim factor, tint mix

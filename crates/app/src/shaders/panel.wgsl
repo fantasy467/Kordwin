@@ -1,4 +1,4 @@
-// Pearl P4-A glass panel: rounded SDF mask + blurred backdrop + tint/opacity tokens.
+// Kordwin P4-A glass panel: rounded SDF mask + blurred backdrop + tint/opacity tokens.
 struct PanelU {
     screen: vec2<f32>,
     _p0: vec2<f32>,

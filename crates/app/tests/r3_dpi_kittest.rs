@@ -3,11 +3,11 @@
 //! inside the physical viewport (no mis-layout) and controls remain reachable.
 use egui_kittest::kittest::{Node, Queryable};
 use egui_kittest::Harness;
-use pearl_app::boot;
-use pearl_app::shell::{Route, SettingsTab};
-use pearl_app::ui::PearlUi;
-use pearl_engine::queue::{PlayerEvent, QueueOp, TrackRef};
-use pearl_ui_kit::layout::{
+use kordwin_app::boot;
+use kordwin_app::shell::{Route, SettingsTab};
+use kordwin_app::ui::KordwinUi;
+use kordwin_engine::queue::{PlayerEvent, QueueOp, TrackRef};
+use kordwin_ui_kit::layout::{
     covers_work_area, maximized_logical, restore_rect_on_monitor, LogicalRect, Rect2, DPI_SCALES,
 };
 use std::path::{Path, PathBuf};
@@ -15,7 +15,7 @@ use std::time::Instant;
 
 fn temp_dir(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!(
-        "pearl-r3dpi-{tag}-{}-{}",
+        "kordwin-r3dpi-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -26,28 +26,28 @@ fn temp_dir(tag: &str) -> PathBuf {
     p
 }
 
-fn make_ui(dir: &Path) -> PearlUi {
-    std::env::set_var("PEARL_DISABLE_LOGIN_WINDOW", "1");
+fn make_ui(dir: &Path) -> KordwinUi {
+    std::env::set_var("KORDWIN_DISABLE_LOGIN_WINDOW", "1");
     if let Some(s) = &boot::boot(dir.to_path_buf()).store {
         let _ = s.set(boot::WELCOME_DONE_KEY, "1");
     }
     let b = boot::boot(dir.to_path_buf());
-    let mut ui = PearlUi::new_headless(b, Instant::now());
+    let mut ui = KordwinUi::new_headless(b, Instant::now());
     ui.show_welcome = false;
     ui
 }
 
 /// Build a harness whose *physical* viewport is `phys_w × phys_h` at `ppp`
 /// (egui logical size = physical / ppp, pixels_per_point = ppp).
-fn dpi_harness(ui: PearlUi, phys_w: f32, phys_h: f32, ppp: f32) -> Harness<'static, PearlUi> {
+fn dpi_harness(ui: KordwinUi, phys_w: f32, phys_h: f32, ppp: f32) -> Harness<'static, KordwinUi> {
     let mut font_installed = false;
     Harness::builder()
         .with_size(egui::vec2(phys_w / ppp, phys_h / ppp))
         .with_pixels_per_point(ppp)
         .build_state(
-            move |ctx, u: &mut PearlUi| {
+            move |ctx, u: &mut KordwinUi| {
                 if !font_installed {
-                    font_installed = pearl_ui_kit::fonts::install_cjk_font(ctx);
+                    font_installed = kordwin_ui_kit::fonts::install_cjk_font(ctx);
                 }
                 u.ui(ctx)
             },
@@ -64,7 +64,7 @@ fn node_rect(node: &Node<'_>) -> [f32; 4] {
 
 /// Every occurrence of `label` must lie inside the physical viewport.
 fn assert_all_in_viewport(
-    harness: &Harness<'static, PearlUi>,
+    harness: &Harness<'static, KordwinUi>,
     label: &str,
     phys_w: f32,
     phys_h: f32,
@@ -86,7 +86,7 @@ fn assert_all_in_viewport(
     n
 }
 
-fn assert_contains_label(harness: &Harness<'static, PearlUi>, label: &str) -> Vec<[f32; 4]> {
+fn assert_contains_label(harness: &Harness<'static, KordwinUi>, label: &str) -> Vec<[f32; 4]> {
     let v: Vec<[f32; 4]> = harness
         .query_all_by_label(label)
         .map(|n| node_rect(&n))

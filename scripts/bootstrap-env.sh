@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pearl dev sandbox bootstrap (idempotent).
+# Kordwin dev sandbox bootstrap (idempotent).
 # Installs apt packages + rust targets/components + cargo-bloat.
 # Does NOT touch system proxy, does NOT install proxy clients, downloads NO credentials.
 set -euo pipefail

@@ -19,19 +19,19 @@ pub fn install_cjk_font(ctx: &egui::Context) -> bool {
         if let Ok(bytes) = std::fs::read(path) {
             let mut fonts = FontDefinitions::default();
             fonts.font_data.insert(
-                "pearl-cjk".to_owned(),
+                "kordwin-cjk".to_owned(),
                 Arc::new(FontData::from_owned(bytes)),
             );
             fonts
                 .families
                 .entry(FontFamily::Proportional)
                 .or_default()
-                .insert(0, "pearl-cjk".to_owned());
+                .insert(0, "kordwin-cjk".to_owned());
             fonts
                 .families
                 .entry(FontFamily::Monospace)
                 .or_default()
-                .push("pearl-cjk".to_owned());
+                .push("kordwin-cjk".to_owned());
             ctx.set_fonts(fonts);
             return true;
         }

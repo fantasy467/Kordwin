@@ -52,7 +52,7 @@ impl MediaSession for MemoryMediaSession {
 }
 
 /// Buttons delivered by the Windows SMTC (`ButtonPressed` event), reduced to
-/// the logical set Pearl reacts to.
+/// the logical set Kordwin reacts to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SmtcButton {
     Play,
@@ -106,7 +106,7 @@ pub fn command_for_hotkey(action: crate::native_shell::HotkeyAction) -> MediaCom
     }
 }
 
-/// Global hotkey actions (media keys + Pearl shortcuts).
+/// Global hotkey actions (media keys + Kordwin shortcuts).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotkeyAction {
     PlayPause,
@@ -227,7 +227,7 @@ mod tests {
 #[cfg(windows)]
 pub mod windows_impl {
     //! Real SMTC via WinRT interop (GetForWindow needs the main-window HWND;
-    //! Pearl's ShellApp passes it once the frame exists). Cross-compile
+    //! Kordwin's ShellApp passes it once the frame exists). Cross-compile
     //! verified; runtime behaviour is a G2 manual check.
 
     use super::{MediaSession, MediaSessionSnapshot, PlaybackStatus, SmtcButton};

@@ -9,8 +9,8 @@
 //! draw a placeholder instead of spinning. Nothing here runs on the UI thread:
 //! the app calls `load` from a background tokio task and gets RGBA bytes back.
 
-use pearl_proxy::Egress;
-use pearl_store::Store;
+use kordwin_proxy::Egress;
+use kordwin_store::Store;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -282,7 +282,7 @@ mod tests {
     #[test]
     fn memory_lru_evicts_oldest_when_over_budget() {
         let tmp = std::env::temp_dir().join(format!(
-            "pearl-img-mem-{}-{}",
+            "kordwin-img-mem-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -290,7 +290,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&tmp).unwrap();
-        let store = Arc::new(Store::open(&tmp.join("pearl.db")).unwrap());
+        let store = Arc::new(Store::open(&tmp.join("kordwin.db")).unwrap());
         // No network needed: build a cache and insert decoded images directly.
         let dir = tmp.join("imgs");
         let cache = test_cache(store, dir);
@@ -318,7 +318,7 @@ mod tests {
     #[test]
     fn disk_lru_removes_oldest_and_clears_index() {
         let tmp = std::env::temp_dir().join(format!(
-            "pearl-img-disk-{}-{}",
+            "kordwin-img-disk-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -326,7 +326,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&tmp).unwrap();
-        let store = Arc::new(Store::open(&tmp.join("pearl.db")).unwrap());
+        let store = Arc::new(Store::open(&tmp.join("kordwin.db")).unwrap());
         let dir = tmp.join("imgs");
         std::fs::create_dir_all(&dir).unwrap();
         let p1 = dir.join("old.img");
@@ -353,7 +353,7 @@ mod tests {
     fn placeholder_on_missing_and_never_panics() {
         // A direct egress to a dead port must degrade to Placeholder, not error/panic.
         let tmp = std::env::temp_dir().join(format!(
-            "pearl-img-ph-{}-{}",
+            "kordwin-img-ph-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -361,16 +361,16 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&tmp).unwrap();
-        let store = Arc::new(Store::open(&tmp.join("pearl.db")).unwrap());
-        let cfg = pearl_proxy::manual_config_from_url(
+        let store = Arc::new(Store::open(&tmp.join("kordwin.db")).unwrap());
+        let cfg = kordwin_proxy::manual_config_from_url(
             "http://127.0.0.1:1",
-            &pearl_core::cred::LinuxFileStore::new(&tmp),
+            &kordwin_core::cred::LinuxFileStore::new(&tmp),
         )
         .unwrap();
         let egress = Arc::new(
             Egress::build(
                 cfg,
-                &pearl_core::cred::LinuxFileStore::new(&tmp),
+                &kordwin_core::cred::LinuxFileStore::new(&tmp),
                 Default::default(),
                 1,
             )
@@ -391,8 +391,8 @@ mod tests {
         let tmp = dir.parent().unwrap().to_path_buf();
         let egress = Arc::new(
             Egress::build(
-                pearl_proxy::ProxyConfig::default(),
-                &pearl_core::cred::LinuxFileStore::new(&tmp),
+                kordwin_proxy::ProxyConfig::default(),
+                &kordwin_core::cred::LinuxFileStore::new(&tmp),
                 Default::default(),
                 1,
             )

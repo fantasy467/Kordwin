@@ -11,7 +11,7 @@
 //!      converted into the target monitor's local logical space and clamped
 //!      so the window always stays fully visible ("不错位").
 //!
-//! The Windows monitor/DPI APIs live behind a trait in `pearl-platform-win`
+//! The Windows monitor/DPI APIs live behind a trait in `kordwin-platform-win`
 //! (`monitor::MonitorApi`); this module only consumes plain rectangles/numbers.
 
 /// DPI scale steps covered by P4-D acceptance (100% / 125% / 150% / 200%).

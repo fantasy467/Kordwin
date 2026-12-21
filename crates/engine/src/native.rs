@@ -8,10 +8,10 @@
 use crate::backend::{BackendError, BackendKind, PlayerBackend};
 use crate::queue::{PlayerEvent, QueueState, TrackRef};
 use anyhow::Result;
-use pearl_audio::fade::fade_in;
-use pearl_audio::fade::fade_ms_to_frames;
-use pearl_audio::prebuffer::Prebuffer;
-use pearl_audio::sink::{AudioSink, SinkFormat};
+use kordwin_audio::fade::fade_in;
+use kordwin_audio::fade::fade_ms_to_frames;
+use kordwin_audio::prebuffer::Prebuffer;
+use kordwin_audio::sink::{AudioSink, SinkFormat};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -101,7 +101,7 @@ impl NativeBackend {
         }
         Self::new(
             Arc::new(NoSessionResolver),
-            Box::new(pearl_audio::sink::NullSink::default()),
+            Box::new(kordwin_audio::sink::NullSink::default()),
         )
     }
 
@@ -138,7 +138,7 @@ impl PlayerBackend for NativeBackend {
         let prebuffer_secs = self.prebuffer_secs;
         // Dedicated decode/PCM thread (P3 constraint: no decode on UI thread).
         std::thread::Builder::new()
-            .name("pearl-native-decode".into())
+            .name("kordwin-native-decode".into())
             .spawn(move || {
                 let bytes = match resolver.resolve(&video_id) {
                     Ok(b) => b,
@@ -150,7 +150,7 @@ impl PlayerBackend for NativeBackend {
                         return;
                     }
                 };
-                let mut dec = match pearl_audio::decode::Decoder::from_bytes(bytes) {
+                let mut dec = match kordwin_audio::decode::Decoder::from_bytes(bytes) {
                     Ok(d) => d,
                     Err(e) => {
                         let mut st = shared.state.lock().unwrap();
@@ -291,7 +291,7 @@ impl PlayerBackend for NativeBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pearl_audio::sink::NullSink;
+    use kordwin_audio::sink::NullSink;
     use std::sync::atomic::AtomicUsize;
 
     struct FakeResolver {

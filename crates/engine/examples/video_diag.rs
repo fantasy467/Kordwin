@@ -24,7 +24,7 @@ fn main() -> Result<()> {
     }
     let event_loop = EventLoop::new();
     let window = WindowBuilder::new()
-        .with_title("Pearl video diag")
+        .with_title("Kordwin video diag")
         .with_visible(true)
         .with_inner_size(tao::dpi::LogicalSize::new(960.0, 540.0))
         .build(&event_loop)?;
@@ -33,13 +33,13 @@ fn main() -> Result<()> {
         use tao::platform::unix::WindowExtUnix;
         let _ = window.set_skip_taskbar(true);
     }
-    let user_data = std::env::temp_dir().join("pearl-video-diag");
+    let user_data = std::env::temp_dir().join("kordwin-video-diag");
     let _ = std::fs::create_dir_all(&user_data);
     let mut web_context = WebContext::new(Some(user_data));
 
     let diag_js = r#"(function(){
   function dump(tag){
-    var v = window.__pearlVideo ? window.__pearlVideo() : null;
+    var v = window.__kordwinVideo ? window.__kordwinVideo() : null;
     var out = {
       type:'video_diag', tag:tag,
       hasVideo: !!v,
@@ -61,7 +61,7 @@ fn main() -> Result<()> {
   }
   setInterval(function(){ dump('tick'); }, 1000);
   setTimeout(function(){
-    var v = window.__pearlVideo ? window.__pearlVideo() : null;
+    var v = window.__kordwinVideo ? window.__kordwinVideo() : null;
     if (!v) { window.ipc.postMessage(JSON.stringify({type:'play_promise', result:'no video element (deep)'})); return; }
     try {
       var p = v.play();
@@ -83,20 +83,20 @@ fn main() -> Result<()> {
     // Relay must outlive the webview (Drop stops accepting) — keep BOTH the
     // tokio runtime (drives the relay accept tasks) and the relay here.
     let (_rt_keep, _relay_keep) =
-        if std::env::var("PEARL_DIAG_MODE").ok().as_deref() == Some("socks5") {
+        if std::env::var("KORDWIN_DIAG_MODE").ok().as_deref() == Some("socks5") {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .unwrap();
             let handle = rt.handle().clone();
-            let up = pearl_proxy::relay::UpstreamProxy {
+            let up = kordwin_proxy::relay::UpstreamProxy {
                 scheme: "http".into(),
                 host: "127.0.0.1".into(),
                 port: 47375,
                 username: None,
                 password: None,
             };
-            let relay = pearl_proxy::relay::Relay::start(up, &handle).unwrap();
+            let relay = kordwin_proxy::relay::Relay::start(up, &handle).unwrap();
             eprintln!("diag relay at {}", relay.local_addr());
             (Some(rt), Some(relay))
         } else {
@@ -117,10 +117,10 @@ fn main() -> Result<()> {
         })
         // Page must reach YouTube through the local proxy (direct egress is
         // blocked by the sandbox interception layer → blank page).
-        // PEARL_DIAG_MODE=socks5 → real bridge config (Relay → egress-proxy);
+        // KORDWIN_DIAG_MODE=socks5 → real bridge config (Relay → egress-proxy);
         // default → Http straight to egress-proxy.
         .with_proxy_config(
-            if std::env::var("PEARL_DIAG_MODE").ok().as_deref() == Some("socks5") {
+            if std::env::var("KORDWIN_DIAG_MODE").ok().as_deref() == Some("socks5") {
                 let addr = relay_addr.rsplit_once(':').expect("relay addr host:port");
                 wry::ProxyConfig::Socks5(wry::ProxyEndpoint {
                     host: addr.0.to_string(),

@@ -7,7 +7,7 @@
 //! (missing fields default; invalid JSON → None; newer schema versions are
 //! ignored instead of mis-parsed).
 
-use pearl_engine::queue::{QueueCore, QueueState, RepeatMode, TrackRef};
+use kordwin_engine::queue::{QueueCore, QueueState, RepeatMode, TrackRef};
 use serde::{Deserialize, Serialize};
 
 /// Store kv key.
@@ -117,7 +117,7 @@ pub fn apply_to_core(core: &mut QueueCore, pq: &PersistedQueue) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pearl_engine::queue::QueueOp;
+    use kordwin_engine::queue::QueueOp;
 
     fn sample_core() -> QueueCore {
         let mut c = QueueCore::default();

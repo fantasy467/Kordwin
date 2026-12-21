@@ -3,12 +3,12 @@
 //! Usage:
 //!   cargo run -p xtask -- portable-win [--exe <path>] [--webview2-dll <path>] [--out <zip>]
 //!
-//! Produces `out/pearl-p5-portable-win.zip` containing:
-//!   Pearl/pearl.exe
-//!   Pearl/WebView2Loader.dll
-//!   Pearl/README.txt      (<= 8 numbered Chinese lines)
-//!   Pearl/run-pearl.bat   (launcher; logs go to %LOCALAPPDATA%\Pearl\logs)
-//!   Pearl/logs/           (empty dir; runtime logs / crash reports land in the data dir)
+//! Produces `out/kordwin-portable-win.zip` containing:
+//!   Kordwin/kordwin.exe
+//!   Kordwin/WebView2Loader.dll
+//!   Kordwin/README.txt      (<= 8 numbered Chinese lines)
+//!   Kordwin/run-kordwin.bat   (launcher; logs go to %LOCALAPPDATA%\Kordwin\logs)
+//!   Kordwin/logs/           (empty dir; runtime logs / crash reports land in the data dir)
 //!
 //! Packing is whitelist-only: database, cookies/auth, proxy config, test data
 //! and build artifacts can never enter the archive. The exe is verified before
@@ -19,64 +19,64 @@ mod pe;
 
 use ring::signature::KeyPair;
 
-use pearl_core::zip::{read_entries, ZipWriter};
+use kordwin_core::zip::{read_entries, ZipWriter};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Portable-edition README (title kept distinct from the installer edition).
 pub const README_PORTABLE: &str = "\
-Pearl 便携版（Windows x64）
-1. 解压整个文件夹到任意目录（不要只复制 pearl.exe）。
-2. 双击 run-pearl.bat 或 pearl.exe 启动；首次启动会显示引导，可随时跳过。
-3. 数据与日志默认位于 %LOCALAPPDATA%\\Pearl（logs\\ 下为滚动日志与崩溃记录），不写入程序文件夹。
+Kordwin 便携版（Windows x64）
+1. 解压整个文件夹到任意目录（不要只复制 kordwin.exe）。
+2. 双击 run-kordwin.bat 或 kordwin.exe 启动；首次启动会显示引导，可随时跳过。
+3. 数据与日志默认位于 %LOCALAPPDATA%\\Kordwin（logs\\ 下为滚动日志与崩溃记录），不写入程序文件夹。
 4. 网络与代理在「设置 · 网络与代理」配置，诊断结果可一键复制。
 5. 排查问题：在「设置 · 关于 → 导出诊断包」生成 zip（本地生成，不含 Cookie、密码或数据库）。
 6. 系统需已安装 WebView2 运行时（Windows 11 已内置）；未签名程序如出现 SmartScreen 提示请选择「仍要运行」。
-7. 卸载：退出程序后手动删除程序文件夹；用户数据在 %LOCALAPPDATA%\\Pearl，如需清除请手动删除（安装版卸载默认保留数据）。
-8. 本程序无遥测、不自动上传任何数据；更新在「设置 · 关于 → 软件更新」手动检查（自动检查默认关），更新源用环境变量 PEARL_UPDATE_FEED_URL 或配置 update.feed_url。
+7. 卸载：退出程序后手动删除程序文件夹；用户数据在 %LOCALAPPDATA%\\Kordwin，如需清除请手动删除（安装版卸载默认保留数据）。
+8. 本程序无遥测、不自动上传任何数据；更新在「设置 · 关于 → 软件更新」手动检查（自动检查默认关），更新源用环境变量 KORDWIN_UPDATE_FEED_URL 或配置 update.feed_url。
 ";
 
 /// Installer-edition README (per-user install, update, data-preserving uninstall).
 pub const README_INSTALLER: &str = "\
-Pearl 安装版（Windows x64）
-1. 双击安装包（如 pearl-p5-setup-0.1.0.exe），按向导安装到当前用户目录 %LOCALAPPDATA%\\Programs\\Pearl，无需管理员权限；未签名程序如出现 SmartScreen 提示请选择「更多信息 → 仍要运行」。
-2. 安装完成后从开始菜单（或可选桌面快捷方式）启动 Pearl；首次启动会显示引导，可随时跳过。
+Kordwin 安装版（Windows x64）
+1. 双击安装包（如 kordwin-setup-0.1.0.exe），按向导安装到当前用户目录 %LOCALAPPDATA%\\Programs\\Kordwin，无需管理员权限；未签名程序如出现 SmartScreen 提示请选择「更多信息 → 仍要运行」。
+2. 安装完成后从开始菜单（或可选桌面快捷方式）启动 Kordwin；首次启动会显示引导，可随时跳过。
 3. 网络与代理在「设置 · 网络与代理」配置（直连 / 跟随系统 / 手动），保存后可测试；诊断结果可一键复制。
-4. 卸载默认保留用户数据 %LOCALAPPDATA%\\Pearl（数据库、登录态、队列、日志）；可在卸载确认中显式选择一并删除，静默卸载 /S 始终保留。
-5. 覆盖安装即升级：只替换程序文件，不修改或删除 %LOCALAPPDATA%\\Pearl 中的数据库、登录态与播放队列。
-6. 日志、诊断与崩溃记录位于 %LOCALAPPDATA%\\Pearl\\logs；「设置 · 关于 → 导出诊断包」生成本地 zip（不含 Cookie、密码或数据库）。
-7. 更新：在「设置 · 关于 → 软件更新」手动检查更新（自动检查默认关）；更新源通过环境变量 PEARL_UPDATE_FEED_URL 或配置项 update.feed_url 指定。
+4. 卸载默认保留用户数据 %LOCALAPPDATA%\\Kordwin（数据库、登录态、队列、日志）；可在卸载确认中显式选择一并删除，静默卸载 /S 始终保留。
+5. 覆盖安装即升级：只替换程序文件，不修改或删除 %LOCALAPPDATA%\\Kordwin 中的数据库、登录态与播放队列。
+6. 日志、诊断与崩溃记录位于 %LOCALAPPDATA%\\Kordwin\\logs；「设置 · 关于 → 导出诊断包」生成本地 zip（不含 Cookie、密码或数据库）。
+7. 更新：在「设置 · 关于 → 软件更新」手动检查更新（自动检查默认关）；更新源通过环境变量 KORDWIN_UPDATE_FEED_URL 或配置项 update.feed_url 指定。
 8. 本程序无遥测、不自动上传任何数据；性能与稳定性以真机 G3/beta 验收为准。
 ";
 
-/// G3 candidate checklist README bundled in `out/pearl-p5-g3-win.zip` (<=8 lines).
+/// G3 candidate checklist README bundled in `out/kordwin-g3-win.zip` (<=8 lines).
 pub const G3_README: &str = "\
-Pearl P5 G3 候选包（Windows x64）
-1. 安装：运行 pearl-p5-setup-0.1.0.exe（无需管理员）；若出现 SmartScreen 未签名提示属预期，点「更多信息 → 仍要运行」，按向导装到 %LOCALAPPDATA%\\Programs\\Pearl。
-2. 启动：从开始菜单打开 Pearl，确认主窗口出现；首次引导可用键盘操作或跳过，设置·关于显示版本与构建哈希。
+Kordwin P5 G3 候选包（Windows x64）
+1. 安装：运行 kordwin-setup-0.1.0.exe（无需管理员）；若出现 SmartScreen 未签名提示属预期，点「更多信息 → 仍要运行」，按向导装到 %LOCALAPPDATA%\\Programs\\Kordwin。
+2. 启动：从开始菜单打开 Kordwin，确认主窗口出现；首次引导可用键盘操作或跳过，设置·关于显示版本与构建哈希。
 3. 联网：在「设置 · 网络与代理」配置代理（或直连/跟随系统），保存并测试后搜索/播放一首歌（能听声更好）。
-4. 重启保留：关闭并重新启动 Pearl，确认代理、主题、语言设置与播放队列仍在。
-5. 覆盖安装：再运行一次安装包覆盖升级，确认登录态（%LOCALAPPDATA%\\Pearl\\auth）与队列、设置仍在。
-6. 卸载：用系统卸载或运行 run-g3.ps1 -Uninstall（/S 静默卸载），确认默认保留 %LOCALAPPDATA%\\Pearl（数据库、auth、队列、日志）。
-7. 收集证据：运行 powershell -ExecutionPolicy Bypass -File run-g3.ps1（可选 -SilentInstall / -Launch），输出与日志、perf 报告会复制到 .\\pearl-g3-out\\。
-8. 可选更新：设置环境变量 PEARL_UPDATE_FEED_URL 指向有效更新源，在「设置 · 关于 → 软件更新」点检查更新→下载→安装（自动检查默认关），并记录结果。
+4. 重启保留：关闭并重新启动 Kordwin，确认代理、主题、语言设置与播放队列仍在。
+5. 覆盖安装：再运行一次安装包覆盖升级，确认登录态（%LOCALAPPDATA%\\Kordwin\\auth）与队列、设置仍在。
+6. 卸载：用系统卸载或运行 run-g3.ps1 -Uninstall（/S 静默卸载），确认默认保留 %LOCALAPPDATA%\\Kordwin（数据库、auth、队列、日志）。
+7. 收集证据：运行 powershell -ExecutionPolicy Bypass -File run-g3.ps1（可选 -SilentInstall / -Launch），输出与日志、perf 报告会复制到 .\\kordwin-g3-out\\。
+8. 可选更新：设置环境变量 KORDWIN_UPDATE_FEED_URL 指向有效更新源，在「设置 · 关于 → 软件更新」点检查更新→下载→安装（自动检查默认关），并记录结果。
 ";
 
 /// PS 5.1-compatible, non-admin helper for G3 testers (ASCII only so it parses
 /// identically without BOM on Windows PowerShell 5.1). Collects only logs and
-/// perf reports (never auth/, pearl.db or cookies) into a local out dir.
-pub const RUN_G3_PS1: &str = r#"# Pearl P5 G3 helper (Windows PowerShell 5.1 compatible, no admin required).
+/// perf reports (never auth/, kordwin.db or cookies) into a local out dir.
+pub const RUN_G3_PS1: &str = r#"# Kordwin P5 G3 helper (Windows PowerShell 5.1 compatible, no admin required).
 # Usage: powershell -ExecutionPolicy Bypass -File .\run-g3.ps1 [-SilentInstall] [-Launch] [-Uninstall]
 param(
   [switch]$SilentInstall,
   [switch]$Launch,
   [switch]$Uninstall,
-  [string]$Installer = (Join-Path $PSScriptRoot 'pearl-p5-setup-0.1.0.exe'),
-  [string]$OutDir = (Join-Path $PSScriptRoot 'pearl-g3-out')
+  [string]$Installer = (Join-Path $PSScriptRoot 'kordwin-setup-0.1.0.exe'),
+  [string]$OutDir = (Join-Path $PSScriptRoot 'kordwin-g3-out')
 )
 $ErrorActionPreference = 'Continue'
-$dataDir = Join-Path $env:LOCALAPPDATA 'Pearl'
-$installDir = Join-Path $env:LOCALAPPDATA 'Programs\Pearl'
+$dataDir = Join-Path $env:LOCALAPPDATA 'Kordwin'
+$installDir = Join-Path $env:LOCALAPPDATA 'Programs\Kordwin'
 $logDir = Join-Path $dataDir 'logs'
 if (-not (Test-Path $OutDir)) { New-Item -ItemType Directory -Path $OutDir | Out-Null }
 $transcript = Join-Path $OutDir 'run-g3.log'
@@ -90,7 +90,7 @@ function Copy-Logs([string]$tag) {
   $dst = Join-Path $OutDir ('logs-' + $tag)
   if (Test-Path $logDir) {
     if (-not (Test-Path $dst)) { New-Item -ItemType Directory -Path $dst | Out-Null }
-    foreach ($pat in @('pearl.log*', 'perf-report.txt', 'crash-*.txt')) {
+    foreach ($pat in @('kordwin.log*', 'perf-report.txt', 'crash-*.txt')) {
       Get-ChildItem -Path $logDir -Filter $pat -ErrorAction SilentlyContinue | ForEach-Object {
         Copy-Item -Path $_.FullName -Destination (Join-Path $dst $_.Name) -Force -ErrorAction SilentlyContinue
       }
@@ -105,14 +105,14 @@ function Copy-Logs([string]$tag) {
   }
 }
 function Snapshot-Process {
-  $p = Get-Process -Name 'pearl' -ErrorAction SilentlyContinue
+  $p = Get-Process -Name 'kordwin' -ErrorAction SilentlyContinue
   if ($p) {
     foreach ($x in $p) {
-      Write-Step ("pearl process pid={0} working_set_mb={1:N1} private_mb={2:N1} cpu_s={3:N1}" -f $x.Id, ($x.WorkingSet64 / 1MB), ($x.PrivateMemorySize64 / 1MB), $x.CPU)
+      Write-Step ("kordwin process pid={0} working_set_mb={1:N1} private_mb={2:N1} cpu_s={3:N1}" -f $x.Id, ($x.WorkingSet64 / 1MB), ($x.PrivateMemorySize64 / 1MB), $x.CPU)
     }
     $p | Select-Object Id, WorkingSet64, PrivateMemorySize64, CPU | Format-Table -AutoSize | Out-String | Add-Content -Path (Join-Path $OutDir 'process-info.txt') -Encoding UTF8
   } else {
-    Write-Step 'pearl process not running'
+    Write-Step 'kordwin process not running'
   }
 }
 Write-Step ("G3 helper start user={0} os={1} out={2}" -f $env:USERNAME, [System.Environment]::OSVersion.VersionString, $OutDir)
@@ -126,19 +126,19 @@ if ($SilentInstall) {
     Write-Step ("silent install start: {0} /S" -f $Installer)
     $proc = Start-Process -FilePath $Installer -ArgumentList '/S' -PassThru -Wait
     Write-Step ("silent install exit_code={0}" -f $proc.ExitCode)
-    Write-Step ("installed_exe_exists={0}" -f (Test-Path (Join-Path $installDir 'pearl.exe')))
+    Write-Step ("installed_exe_exists={0}" -f (Test-Path (Join-Path $installDir 'kordwin.exe')))
   }
 }
 if ($Launch) {
-  $exe = Join-Path $installDir 'pearl.exe'
-  if (-not (Test-Path $exe)) { $exe = Join-Path $PSScriptRoot 'pearl.exe' }
+  $exe = Join-Path $installDir 'kordwin.exe'
+  if (-not (Test-Path $exe)) { $exe = Join-Path $PSScriptRoot 'kordwin.exe' }
   if (Test-Path $exe) {
     Write-Step ("launching {0}" -f $exe)
     Start-Process -FilePath $exe | Out-Null
     Start-Sleep -Seconds 12
     Snapshot-Process
   } else {
-    Write-Step 'pearl.exe not found for -Launch'
+    Write-Step 'kordwin.exe not found for -Launch'
   }
 }
 if ($Uninstall) {
@@ -159,8 +159,8 @@ try { Stop-Transcript | Out-Null } catch {}
 "#;
 
 pub const RUN_BAT: &str = "@echo off\r\n\
-rem Pearl portable launcher. Logs: %LOCALAPPDATA%\\Pearl\\logs\r\n\
-start \"\" \"%~dp0pearl.exe\" %*\r\n";
+rem Kordwin portable launcher. Logs: %LOCALAPPDATA%\\Kordwin\\logs\r\n\
+start \"\" \"%~dp0kordwin.exe\" %*\r\n";
 
 /// Verified portable zip in memory.
 #[derive(Debug)]
@@ -208,21 +208,24 @@ pub fn build_portable_zip(
         return Err(format!("exe imports MinGW runtime DLLs: {mingw:?}"));
     }
     let mut w = ZipWriter::new(unix_time);
-    w.add_dir("Pearl");
-    w.add_file("Pearl/pearl.exe", exe_bytes);
-    w.add_file("Pearl/WebView2Loader.dll", webview2_bytes);
-    w.add_file("Pearl/README.txt", README_PORTABLE.as_bytes());
-    w.add_file("Pearl/run-pearl.bat", RUN_BAT.as_bytes());
-    w.add_dir("Pearl/logs");
+    w.add_dir("Kordwin");
+    w.add_file("Kordwin/kordwin.exe", exe_bytes);
+    w.add_file("Kordwin/WebView2Loader.dll", webview2_bytes);
+    w.add_file("Kordwin/README.txt", README_PORTABLE.as_bytes());
+    w.add_file("Kordwin/run-kordwin.bat", RUN_BAT.as_bytes());
+    w.add_dir("Kordwin/logs");
     let entries = vec![
-        ("Pearl/pearl.exe".to_string(), exe_bytes.len() as u64),
+        ("Kordwin/kordwin.exe".to_string(), exe_bytes.len() as u64),
         (
-            "Pearl/WebView2Loader.dll".to_string(),
+            "Kordwin/WebView2Loader.dll".to_string(),
             webview2_bytes.len() as u64,
         ),
-        ("Pearl/README.txt".to_string(), README_PORTABLE.len() as u64),
-        ("Pearl/run-pearl.bat".to_string(), RUN_BAT.len() as u64),
-        ("Pearl/logs/".to_string(), 0),
+        (
+            "Kordwin/README.txt".to_string(),
+            README_PORTABLE.len() as u64,
+        ),
+        ("Kordwin/run-kordwin.bat".to_string(), RUN_BAT.len() as u64),
+        ("Kordwin/logs/".to_string(), 0),
     ];
     let bytes = w.finish();
     Ok(PortableBuild {
@@ -251,7 +254,7 @@ pub fn find_webview2_dll(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = explicit {
         return p.is_file().then(|| p.to_path_buf());
     }
-    if let Ok(envp) = std::env::var("PEARL_WEBVIEW2_LOADER_DLL") {
+    if let Ok(envp) = std::env::var("KORDWIN_WEBVIEW2_LOADER_DLL") {
         let p = PathBuf::from(envp);
         if p.is_file() {
             return Some(p);
@@ -333,7 +336,7 @@ fn default_signing_key() -> PathBuf {
     let home = std::env::var("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("."));
-    home.join(".pearl-update-signing.key")
+    home.join(".kordwin-update-signing.key")
 }
 
 fn parse_args() -> Result<Cmd, String> {
@@ -343,7 +346,7 @@ fn parse_args() -> Result<Cmd, String> {
     };
     match cmd.as_str() {
         "portable-win" | "setup-win" => {
-            let mut exe = PathBuf::from("target/x86_64-pc-windows-gnu/release/pearl.exe");
+            let mut exe = PathBuf::from("target/x86_64-pc-windows-gnu/release/kordwin.exe");
             let mut webview2 = None;
             let mut out = None;
             while let Some(flag) = it.next() {
@@ -500,7 +503,7 @@ fn run_portable_win(wa: &WinArgs) -> Result<(), String> {
     let out = wa
         .out
         .clone()
-        .unwrap_or_else(|| PathBuf::from("out/pearl-p5-portable-win.zip"));
+        .unwrap_or_else(|| PathBuf::from("out/kordwin-portable-win.zip"));
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -516,12 +519,12 @@ fn run_portable_win(wa: &WinArgs) -> Result<(), String> {
     let entries = read_entries(&built.bytes)?;
     let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
     let expected = [
-        "Pearl/",
-        "Pearl/pearl.exe",
-        "Pearl/WebView2Loader.dll",
-        "Pearl/README.txt",
-        "Pearl/run-pearl.bat",
-        "Pearl/logs/",
+        "Kordwin/",
+        "Kordwin/kordwin.exe",
+        "Kordwin/WebView2Loader.dll",
+        "Kordwin/README.txt",
+        "Kordwin/run-kordwin.bat",
+        "Kordwin/logs/",
     ];
     if names != expected {
         return Err(format!("archive entries mismatch: {names:?}"));
@@ -558,12 +561,12 @@ fn run_setup_win(wa: &WinArgs) -> Result<(), String> {
     let out = wa
         .out
         .clone()
-        .unwrap_or_else(|| PathBuf::from(format!("out/pearl-p5-setup-{version}.exe")));
+        .unwrap_or_else(|| PathBuf::from(format!("out/kordwin-setup-{version}.exe")));
     // Staging dir: only the three whitelisted files (never scans user dirs).
-    let stage = PathBuf::from("target/p5-setup-stage");
+    let stage = PathBuf::from("target/kordwin-setup-stage");
     let _ = std::fs::remove_dir_all(&stage);
     std::fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
-    std::fs::write(stage.join("pearl.exe"), &exe_bytes).map_err(|e| e.to_string())?;
+    std::fs::write(stage.join("kordwin.exe"), &exe_bytes).map_err(|e| e.to_string())?;
     std::fs::write(stage.join("WebView2Loader.dll"), &dll_bytes).map_err(|e| e.to_string())?;
     std::fs::write(stage.join("README.txt"), README_INSTALLER.as_bytes())
         .map_err(|e| e.to_string())?;
@@ -578,7 +581,7 @@ fn run_setup_win(wa: &WinArgs) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let _ = std::fs::remove_file(&out_abs);
-    let script = cwd.join("packaging/nsis/pearl.nsi");
+    let script = cwd.join("packaging/nsis/kordwin.nsi");
     if !script.is_file() {
         return Err(format!("NSIS script missing: {}", script.display()));
     }
@@ -606,7 +609,7 @@ fn run_setup_win(wa: &WinArgs) -> Result<(), String> {
         ));
     }
     println!(
-        "SETUP_WIN out={} bytes={} version={} exe_bytes={} dll_bytes={} dll={} PE: machine={:#x}({}) subsystem={}({}) webview2_import={} crypt32_import={} mingw_runtime={} stage_files=pearl.exe,WebView2Loader.dll,README.txt",
+        "SETUP_WIN out={} bytes={} version={} exe_bytes={} dll_bytes={} dll={} PE: machine={:#x}({}) subsystem={}({}) webview2_import={} crypt32_import={} mingw_runtime={} stage_files=kordwin.exe,WebView2Loader.dll,README.txt",
         out.display(),
         bytes,
         version,
@@ -625,14 +628,14 @@ fn run_setup_win(wa: &WinArgs) -> Result<(), String> {
 }
 
 fn pubkey_fingerprint(pk_hex: &str) -> String {
-    let pk = pearl_core::update::decode_hex(pk_hex).unwrap_or_default();
-    pearl_core::update::sha256_hex(&pk)
+    let pk = kordwin_core::update::decode_hex(pk_hex).unwrap_or_default();
+    kordwin_core::update::sha256_hex(&pk)
 }
 
 fn load_signing_key(path: &Path) -> Result<ring::signature::Ed25519KeyPair, String> {
     let hex = std::fs::read_to_string(path)
         .map_err(|e| format!("read signing key {}: {e}", path.display()))?;
-    let pkcs8 = pearl_core::update::decode_hex(&hex)
+    let pkcs8 = kordwin_core::update::decode_hex(&hex)
         .ok_or_else(|| "signing key file is not valid hex".to_string())?;
     ring::signature::Ed25519KeyPair::from_pkcs8(&pkcs8)
         .map_err(|_| "signing key is not a valid Ed25519 PKCS#8 document".to_string())
@@ -653,7 +656,7 @@ fn run_update_keygen(key: &Path, force: bool) -> Result<(), String> {
     if let Some(parent) = key.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    std::fs::write(key, pearl_core::update::encode_hex(pkcs8.as_ref()))
+    std::fs::write(key, kordwin_core::update::encode_hex(pkcs8.as_ref()))
         .map_err(|e| format!("write key: {e}"))?;
     #[cfg(unix)]
     {
@@ -661,7 +664,7 @@ fn run_update_keygen(key: &Path, force: bool) -> Result<(), String> {
         std::fs::set_permissions(key, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| format!("chmod 600 failed: {e}"))?;
     }
-    let pk_hex = pearl_core::update::encode_hex(kp.public_key().as_ref());
+    let pk_hex = kordwin_core::update::encode_hex(kp.public_key().as_ref());
     println!(
         "UPDATE_KEYGEN key={} pubkey={} fingerprint={}",
         key.display(),
@@ -672,12 +675,12 @@ fn run_update_keygen(key: &Path, force: bool) -> Result<(), String> {
 }
 
 fn sign_manifest_json(unsigned_json: &[u8], key_path: &Path) -> Result<(String, String), String> {
-    let mut m: pearl_core::update::UpdateManifest =
+    let mut m: kordwin_core::update::UpdateManifest =
         serde_json::from_slice(unsigned_json).map_err(|e| format!("parse manifest: {e}"))?;
     let kp = load_signing_key(key_path)?;
-    let sig = kp.sign(&pearl_core::update::canonical_payload(&m));
-    m.signature = Some(pearl_core::update::encode_hex(sig.as_ref()));
-    let pk_hex = pearl_core::update::encode_hex(kp.public_key().as_ref());
+    let sig = kp.sign(&kordwin_core::update::canonical_payload(&m));
+    m.signature = Some(kordwin_core::update::encode_hex(sig.as_ref()));
+    let pk_hex = kordwin_core::update::encode_hex(kp.public_key().as_ref());
     let out = serde_json::to_string_pretty(&m).map_err(|e| e.to_string())?;
     Ok((out, pk_hex))
 }
@@ -691,7 +694,7 @@ fn run_update_sign(file: &Path, key: &Path, out: &Path) -> Result<(), String> {
         }
     }
     std::fs::write(out, &signed).map_err(|e| format!("write {}: {e}", out.display()))?;
-    let m: pearl_core::update::UpdateManifest =
+    let m: kordwin_core::update::UpdateManifest =
         serde_json::from_str(&signed).map_err(|e| e.to_string())?;
     println!(
         "UPDATE_SIGN version={} out={} pubkey={} fingerprint={}",
@@ -705,7 +708,7 @@ fn run_update_sign(file: &Path, key: &Path, out: &Path) -> Result<(), String> {
 
 fn run_update_verify(file: &Path, pubkey_hex: &str) -> Result<(), String> {
     let raw = std::fs::read(file).map_err(|e| format!("read {}: {e}", file.display()))?;
-    let m = pearl_core::update::verify_manifest_with_key(pubkey_hex, &raw)
+    let m = kordwin_core::update::verify_manifest_with_key(pubkey_hex, &raw)
         .map_err(|e| format!("manifest rejected: {e}"))?;
     println!(
         "UPDATE_VERIFY ok version={} sha256={} url={}",
@@ -732,8 +735,8 @@ pub fn build_g3_bundle(
         return Err("portable archive is not a zip (missing PK)".into());
     }
     let mut w = ZipWriter::new(unix_time);
-    w.add_file("pearl-p5-setup-0.1.0.exe", setup_bytes);
-    w.add_file("pearl-p5-portable-win.zip", portable_bytes);
+    w.add_file("kordwin-setup-0.1.0.exe", setup_bytes);
+    w.add_file("kordwin-portable-win.zip", portable_bytes);
     w.add_file("README.txt", G3_README.as_bytes());
     w.add_file("run-g3.ps1", RUN_G3_PS1.as_bytes());
     Ok(w.finish())
@@ -745,9 +748,9 @@ fn run_g3_win(
     out: Option<PathBuf>,
 ) -> Result<(), String> {
     let version = env!("CARGO_PKG_VERSION");
-    let setup = setup.unwrap_or_else(|| PathBuf::from(format!("out/pearl-p5-setup-{version}.exe")));
-    let portable = portable.unwrap_or_else(|| PathBuf::from("out/pearl-p5-portable-win.zip"));
-    let out = out.unwrap_or_else(|| PathBuf::from("out/pearl-p5-g3-win.zip"));
+    let setup = setup.unwrap_or_else(|| PathBuf::from(format!("out/kordwin-setup-{version}.exe")));
+    let portable = portable.unwrap_or_else(|| PathBuf::from("out/kordwin-portable-win.zip"));
+    let out = out.unwrap_or_else(|| PathBuf::from("out/kordwin-g3-win.zip"));
     let setup_bytes =
         std::fs::read(&setup).map_err(|e| format!("read {}: {e}", setup.display()))?;
     let portable_bytes =
@@ -766,8 +769,8 @@ fn run_g3_win(
     let entries = read_entries(&bytes)?;
     let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
     let expected = [
-        "pearl-p5-setup-0.1.0.exe",
-        "pearl-p5-portable-win.zip",
+        "kordwin-setup-0.1.0.exe",
+        "kordwin-portable-win.zip",
         "README.txt",
         "run-g3.ps1",
     ];
@@ -828,8 +831,8 @@ mod tests {
     fn readme_has_at_most_8_numbered_chinese_lines() {
         let n = readme_numbered_lines(README_PORTABLE);
         assert!((6..=8).contains(&n), "portable README numbered lines = {n}");
-        assert!(README_PORTABLE.starts_with("Pearl 便携版（Windows x64）"));
-        assert!(README_PORTABLE.contains("run-pearl.bat"));
+        assert!(README_PORTABLE.starts_with("Kordwin 便携版（Windows x64）"));
+        assert!(README_PORTABLE.contains("run-kordwin.bat"));
         assert!(README_PORTABLE.contains("诊断包"));
         assert!(README_PORTABLE.contains("WebView2"));
         assert!(README_PORTABLE.lines().count() <= 9, "title + <=8 items");
@@ -838,11 +841,11 @@ mod tests {
             (6..=8).contains(&m),
             "installer README numbered lines = {m}"
         );
-        assert!(README_INSTALLER.starts_with("Pearl 安装版（Windows x64）"));
+        assert!(README_INSTALLER.starts_with("Kordwin 安装版（Windows x64）"));
         assert_ne!(README_INSTALLER, README_PORTABLE);
         assert!(README_INSTALLER.contains("SmartScreen"));
         assert!(README_INSTALLER.contains("卸载默认保留用户数据"));
-        assert!(README_INSTALLER.contains("PEARL_UPDATE_FEED_URL"));
+        assert!(README_INSTALLER.contains("KORDWIN_UPDATE_FEED_URL"));
         assert!(README_INSTALLER.lines().count() <= 9, "title + <=8 items");
         let g = readme_numbered_lines(G3_README);
         assert!((6..=8).contains(&g), "G3 README numbered lines = {g}");
@@ -864,26 +867,26 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "Pearl/",
-                "Pearl/pearl.exe",
-                "Pearl/WebView2Loader.dll",
-                "Pearl/README.txt",
-                "Pearl/run-pearl.bat",
-                "Pearl/logs/"
+                "Kordwin/",
+                "Kordwin/kordwin.exe",
+                "Kordwin/WebView2Loader.dll",
+                "Kordwin/README.txt",
+                "Kordwin/run-kordwin.bat",
+                "Kordwin/logs/"
             ]
         );
         let readme = entries
             .iter()
-            .find(|e| e.name == "Pearl/README.txt")
+            .find(|e| e.name == "Kordwin/README.txt")
             .unwrap();
         assert_eq!(readme.data, README_PORTABLE.as_bytes());
         assert!(String::from_utf8_lossy(&readme.data).contains("8. 本程序无遥测"));
-        assert!(String::from_utf8_lossy(&readme.data).starts_with("Pearl 便携版（Windows x64）"));
+        assert!(String::from_utf8_lossy(&readme.data).starts_with("Kordwin 便携版（Windows x64）"));
         let bat = entries
             .iter()
-            .find(|e| e.name == "Pearl/run-pearl.bat")
+            .find(|e| e.name == "Kordwin/run-kordwin.bat")
             .unwrap();
-        assert!(String::from_utf8_lossy(&bat.data).contains("pearl.exe"));
+        assert!(String::from_utf8_lossy(&bat.data).contains("kordwin.exe"));
         println!(
             "XTASK portable_zip entries=6 bytes={} whitelist_only=PASS",
             built.bytes.len()
@@ -944,7 +947,7 @@ mod tests {
         assert!(README_INSTALLER.contains("卸载默认保留用户数据"));
         assert!(README_INSTALLER.contains("显式选择一并删除"));
         assert!(README_PORTABLE.contains("安装版卸载默认保留数据"));
-        assert!(!README_PORTABLE.contains("Pearl 安装版（Windows x64）"));
+        assert!(!README_PORTABLE.contains("Kordwin 安装版（Windows x64）"));
         println!("XTASK readme uninstall_keeps_data=installer_documented portable_ref=PASS");
     }
 
@@ -958,8 +961,8 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "pearl-p5-setup-0.1.0.exe",
-                "pearl-p5-portable-win.zip",
+                "kordwin-setup-0.1.0.exe",
+                "kordwin-portable-win.zip",
                 "README.txt",
                 "run-g3.ps1"
             ]
@@ -981,7 +984,7 @@ mod tests {
             "[switch]$Uninstall",
             "'/S'",
             "LOCALAPPDATA",
-            "pearl.log",
+            "kordwin.log",
             "perf-report",
             "Get-Process",
             "Start-Transcript",
@@ -1023,12 +1026,12 @@ mod tests {
         let rng = ring::rand::SystemRandom::new();
         let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
         let kp = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-        let pk_hex = pearl_core::update::encode_hex(kp.public_key().as_ref());
-        std::fs::write(&key_path, pearl_core::update::encode_hex(pkcs8.as_ref())).unwrap();
-        let unsigned = pearl_core::update::UpdateManifest {
+        let pk_hex = kordwin_core::update::encode_hex(kp.public_key().as_ref());
+        std::fs::write(&key_path, kordwin_core::update::encode_hex(pkcs8.as_ref())).unwrap();
+        let unsigned = kordwin_core::update::UpdateManifest {
             version: "0.2.0".into(),
             notes: "notes".into(),
-            url: "https://example.invalid/pearl-setup-0.2.0.exe".into(),
+            url: "https://example.invalid/kordwin-setup-0.2.0.exe".into(),
             sha256: "b".repeat(64),
             published_at: "2026-12-21T00:00:00Z".into(),
             signature: None,
@@ -1036,17 +1039,17 @@ mod tests {
         let raw = serde_json::to_vec(&unsigned).unwrap();
         let (signed, pk2) = sign_manifest_json(&raw, &key_path).unwrap();
         assert_eq!(pk2, pk_hex);
-        let m = pearl_core::update::verify_manifest_with_key(&pk_hex, signed.as_bytes()).unwrap();
+        let m = kordwin_core::update::verify_manifest_with_key(&pk_hex, signed.as_bytes()).unwrap();
         assert_eq!(m.version, "0.2.0");
         assert_eq!(m.signature.as_deref().map(|s| s.len()), Some(128));
         // Tamper → rejected.
         let tampered = signed.replace("\"notes\": \"notes\"", "\"notes\": \"evil\"");
         assert!(
-            pearl_core::update::verify_manifest_with_key(&pk_hex, tampered.as_bytes()).is_err()
+            kordwin_core::update::verify_manifest_with_key(&pk_hex, tampered.as_bytes()).is_err()
         );
         // Wrong pubkey → rejected.
         assert!(
-            pearl_core::update::verify_manifest_with_key(&"0".repeat(64), signed.as_bytes())
+            kordwin_core::update::verify_manifest_with_key(&"0".repeat(64), signed.as_bytes())
                 .is_err()
         );
         println!("XTASK update_sign_verify roundtrip=PASS tamper_rejected=PASS");
@@ -1055,12 +1058,12 @@ mod tests {
 
     #[test]
     fn nsis_script_contract_keeps_user_data_and_registers_uninstall() {
-        let nsi = include_str!("../../packaging/nsis/pearl.nsi");
+        let nsi = include_str!("../../packaging/nsis/kordwin.nsi");
         // Per-user install, no admin elevation.
         assert!(nsi.contains("RequestExecutionLevel user"));
-        assert!(nsi.contains("InstallDir \"$LOCALAPPDATA\\Programs\\Pearl\""));
+        assert!(nsi.contains("InstallDir \"$LOCALAPPDATA\\Programs\\Kordwin\""));
         // Start-menu shortcut always, desktop shortcut optional section.
-        assert!(nsi.contains("CreateShortcut \"$SMPROGRAMS\\Pearl\\Pearl.lnk\""));
+        assert!(nsi.contains("CreateShortcut \"$SMPROGRAMS\\Kordwin\\Kordwin.lnk\""));
         assert!(nsi.contains("Section \"桌面快捷方式（可选）\""));
         // HKCU uninstall registration fields + silent uninstall switch.
         for key in [
@@ -1069,16 +1072,16 @@ mod tests {
             "InstallLocation",
             "UninstallString",
             "QuietUninstallString",
-            "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Pearl",
+            "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Kordwin",
             "WriteUninstaller",
         ] {
             assert!(nsi.contains(key), "NSIS script missing {key}");
         }
         assert!(nsi.contains("uninstall.exe\" /S"));
-        assert!(nsi.contains("IfSilent pearl_keep_data"));
+        assert!(nsi.contains("IfSilent kordwin_keep_data"));
         // User data dir is only ever deleted in uninstall, behind an explicit
         // interactive opt-in (default No); install/upgrade never touch it.
-        let delete_data = "RMDir /r \"$LOCALAPPDATA\\Pearl\"";
+        let delete_data = "RMDir /r \"$LOCALAPPDATA\\Kordwin\"";
         assert_eq!(
             nsi.matches(delete_data).count(),
             1,
@@ -1086,21 +1089,21 @@ mod tests {
         );
         let pos_del = nsi.find(delete_data).unwrap();
         let uninstall_pos = nsi.find("Section \"Uninstall\"").unwrap();
-        let silent_guard = nsi.find("IfSilent pearl_keep_data").unwrap();
+        let silent_guard = nsi.find("IfSilent kordwin_keep_data").unwrap();
         let default_no = nsi.find("MB_DEFBUTTON2").unwrap();
-        let idno = nsi.find("IDNO pearl_keep_data").unwrap();
+        let idno = nsi.find("IDNO kordwin_keep_data").unwrap();
         assert!(
             uninstall_pos < silent_guard
                 && silent_guard < default_no
                 && default_no < idno
                 && idno < pos_del
         );
-        // Upgrade step replaces binaries only (Delete pearl.exe, no data dir).
+        // Upgrade step replaces binaries only (Delete kordwin.exe, no data dir).
         let sec_main = &nsi[nsi
-            .find("Section \"Pearl 主程序（必需）\" SecMain")
+            .find("Section \"Kordwin 主程序（必需）\" SecMain")
             .unwrap()..uninstall_pos];
-        assert!(sec_main.contains("Delete \"$INSTDIR\\pearl.exe\""));
-        assert!(!sec_main.contains("$LOCALAPPDATA\\Pearl\""));
+        assert!(sec_main.contains("Delete \"$INSTDIR\\kordwin.exe\""));
+        assert!(!sec_main.contains("$LOCALAPPDATA\\Kordwin\""));
         // Installer binary is not signed (no certificate; G3 records SmartScreen).
         assert!(!nsi.contains("!finalize") && !nsi.contains("SignTool"));
         println!("XTASK nsis_contract per_user=1 registry_fields=6 shortcuts=2 silent=/S keep_data_default=1 data_delete_only_uninstall_optin=1 PASS");

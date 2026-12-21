@@ -1,11 +1,11 @@
 //! One-shot online library recheck (D20-4-②) using the REAL app code path:
 //! Egress(egress-proxy) + YtmClient + Session(cookie+sapisid). Temporary tool.
-use pearl_proxy::{Egress, ProxyConfig};
+use kordwin_proxy::{Egress, ProxyConfig};
 use std::sync::Arc;
 
 #[tokio::main]
 async fn main() {
-    let proxy = std::fs::read_to_string("/root/.test-fixture-proxy")
+    let proxy = std::fs::read_to_string("/root/.kordwin-test-proxy")
         .unwrap_or_default()
         .trim()
         .to_string();
@@ -14,17 +14,17 @@ async fn main() {
         return;
     }
     let cfg = ProxyConfig {
-        mode: pearl_proxy::config::ProxyMode::Manual,
+        mode: kordwin_proxy::config::ProxyMode::Manual,
         url: Some(proxy),
         ..Default::default()
     };
     let creds =
-        pearl_core::cred::LinuxFileStore::new(std::path::Path::new("/tmp/pearl-lib-recheck"));
+        kordwin_core::cred::LinuxFileStore::new(std::path::Path::new("/tmp/kordwin-lib-recheck"));
     let egress = Arc::new(Egress::build(cfg, &creds, Default::default(), 1).expect("egress"));
 
     // Cookie jar from the test cookie file (values never printed).
-    let cookie_raw = std::fs::read_to_string("/root/.test-fixture-cookie").unwrap_or_default();
-    let mut jar = pearl_ytm_auth::CookieJar::new();
+    let cookie_raw = std::fs::read_to_string("/root/.kordwin-test-cookie").unwrap_or_default();
+    let mut jar = kordwin_ytm_auth::CookieJar::new();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)

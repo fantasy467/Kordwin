@@ -1,4 +1,4 @@
-//! YouTube Music InnerTube client for Pearl (P2-A): anonymous WEB_REMIX context,
+//! YouTube Music InnerTube client for Kordwin (P2-A): anonymous WEB_REMIX context,
 //! browse/search/album/playlist/artist parsing into stable models, and fixture sanitizer.
 
 pub mod client;

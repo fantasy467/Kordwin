@@ -1,15 +1,15 @@
 //! P5-C local diagnostics bundle export.
 //!
-//! Builds a local zip (`<data_dir>/diag-exports/pearl-diag-<ts>.zip` or an
+//! Builds a local zip (`<data_dir>/diag-exports/kordwin-diag-<ts>.zip` or an
 //! explicit path) containing:
-//!   - `logs/pearl.log*` (rotated logs, tail-capped, **sanitized**)
+//!   - `logs/kordwin.log*` (rotated logs, tail-capped, **sanitized**)
 //!   - `logs/crash-*.txt` (latest crash reports, **sanitized**)
 //!   - `logs/perf-report.txt` (latest perf smoke report, if present)
 //!   - `system.txt` (OS / CPU / memory / GPU adapter / build version)
 //!   - `MANIFEST.txt` (included + excluded list, zero-telemetry note)
 //!
 //! **Never included** (whitelist design — the exporter only reads the names
-//! above; nothing else from the data dir is ever opened): `pearl.db` (+wal/shm),
+//! above; nothing else from the data dir is ever opened): `kordwin.db` (+wal/shm),
 //! `auth/` (cookies.bin / cookies.json), proxy config / credentials / proxy
 //! addresses, covers/image cache, instance.lock. All text passes through
 //! [`crate::crash::sanitize`] so cookie / SAPISID / password / URL / proxy
@@ -17,13 +17,13 @@
 //! bundle is only written to disk and never transmitted.
 
 use crate::crash;
-use pearl_core::zip::ZipWriter;
+use kordwin_core::zip::ZipWriter;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Categories that are explicitly excluded from every diagnostics bundle.
 pub const EXCLUDED: &[&str] = &[
-    "pearl.db / pearl.db-wal / pearl.db-shm (database, never copied)",
+    "kordwin.db / kordwin.db-wal / kordwin.db-shm (database, never copied)",
     "auth/ (cookies.bin, cookies.json, any cookie jar)",
     "proxy config / credentials / passwords / proxy addresses (not copied; logs sanitized)",
     "covers/ & image cache, instance.lock, demo/test data, unrelated files",
@@ -55,11 +55,12 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// Default output path: `<data_dir>/diag-exports/pearl-diag-<UTC>.zip`.
+/// Default output path: `<data_dir>/diag-exports/kordwin-diag-<UTC>.zip`.
 pub fn default_export_path(data_dir: &Path) -> PathBuf {
-    data_dir
-        .join("diag-exports")
-        .join(format!("pearl-diag-{}.zip", crash::compact_utc(unix_now())))
+    data_dir.join("diag-exports").join(format!(
+        "kordwin-diag-{}.zip",
+        crash::compact_utc(unix_now())
+    ))
 }
 
 /// Last `max` bytes of `text` on a UTF-8 char boundary.
@@ -122,7 +123,7 @@ fn cpu_description() -> String {
 }
 
 fn memory_total_mb() -> Option<u64> {
-    if let Some(mb) = pearl_platform_win::memory_total_mb() {
+    if let Some(mb) = kordwin_platform_win::memory_total_mb() {
         return Some(mb);
     }
     let info = std::fs::read_to_string("/proc/meminfo").ok()?;
@@ -150,7 +151,7 @@ pub fn system_info_text(gpu_adapter: Option<&str>) -> String {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "unknown (no wgpu adapter recorded)".to_string());
     format!(
-        "Pearl system info (local export, zero telemetry)\n\
+        "Kordwin system info (local export, zero telemetry)\n\
          time_utc: {}\n\
          version: {}\n\
          stage: {}\n\
@@ -192,15 +193,15 @@ pub fn export_diagnostics(
     w.add_dir("logs");
     let mut files: Vec<(String, u64)> = Vec::new();
 
-    // --- logs: rotated pearl.log* (tail-capped, sanitized) ---
+    // --- logs: rotated kordwin.log* (tail-capped, sanitized) ---
     let log_dir = data_dir.join("logs");
     let mut log_names: Vec<String> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&log_dir) {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
-            let is_log = name == "pearl.log"
+            let is_log = name == "kordwin.log"
                 || name
-                    .strip_prefix("pearl.log.")
+                    .strip_prefix("kordwin.log.")
                     .map(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
                     .unwrap_or(false);
             if is_log && e.path().is_file() {
@@ -210,7 +211,7 @@ pub fn export_diagnostics(
     }
     // Current log first, then .1, .2 …; keep at most MAX_LOG_FILES.
     log_names.sort_by_key(|n| {
-        if n == "pearl.log" {
+        if n == "kordwin.log" {
             0
         } else {
             n.rsplit('.')
@@ -276,7 +277,7 @@ pub fn export_diagnostics(
     // --- manifest ---
     let mut manifest = String::new();
     manifest.push_str(
-        "Pearl diagnostics bundle — LOCAL export only, zero telemetry (never uploaded)\n",
+        "Kordwin diagnostics bundle — LOCAL export only, zero telemetry (never uploaded)\n",
     );
     manifest.push_str(&format!("exported_utc: {}\n", crash::format_utc(now)));
     let b = crash::build_info();
@@ -314,11 +315,11 @@ pub fn export_diagnostics(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pearl_core::zip::read_entries;
+    use kordwin_core::zip::read_entries;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
-            "pearl-diag-{tag}-{}-{}",
+            "kordwin-diag-{tag}-{}-{}",
             std::process::id(),
             unix_now()
         ));
@@ -345,11 +346,11 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
-            dir.join("pearl.db"),
-            b"SQLite format 3\0 fake_cookie_marker_1 pearl-db-secret",
+            dir.join("kordwin.db"),
+            b"SQLite format 3\0 fake_cookie_marker_1 kordwin-db-secret",
         )
         .unwrap();
-        std::fs::write(dir.join("pearl.db-wal"), b"wal fake_cookie_marker_1").unwrap();
+        std::fs::write(dir.join("kordwin.db-wal"), b"wal fake_cookie_marker_1").unwrap();
         std::fs::write(
             dir.join("proxy.json"),
             b"{\"host\":\"127.0.0.1\",\"port\":7890,\"password\":\"fake_password_marker\"}",
@@ -358,18 +359,18 @@ mod tests {
         std::fs::write(dir.join("instance.lock"), b"").unwrap();
         // Logs: one normal line + leaky lines that MUST be sanitized.
         std::fs::write(
-            logs.join("pearl.log"),
-            "2026-12-21 INFO pearl_app start ok\n\
+            logs.join("kordwin.log"),
+            "2026-12-21 INFO kordwin_app start ok\n\
              Cookie: SID=fake_cookie_marker_1; SAPISID_FIXTURE=fake_sapisid_marker\n\
              dialing http://alice:fake_password_marker@127.0.0.1:7890\n\
              proxy host=127.0.0.1 port=7890 user=alice pass=fake_password_marker\n\
              token value AbCdEf0123456789GhIjKlMnOpQrStUvWxZ\n",
         )
         .unwrap();
-        std::fs::write(logs.join("pearl.log.1"), "old rotated log line\n").unwrap();
+        std::fs::write(logs.join("kordwin.log.1"), "old rotated log line\n").unwrap();
         std::fs::write(
             logs.join("crash-20261221-220000.txt"),
-            "Pearl crash report\npanic: SAPISID_FIXTURE=fake_sapisid_marker\n",
+            "Kordwin crash report\npanic: SAPISID_FIXTURE=fake_sapisid_marker\n",
         )
         .unwrap();
         std::fs::write(logs.join("perf-report.txt"), "t_first_frame_ms=400.00\n").unwrap();
@@ -383,8 +384,8 @@ mod tests {
         let sum = export_diagnostics(&dir, &out, Some("llvmpipe | Gl | Cpu")).unwrap();
         let names = sum.file_names();
         for want in [
-            "logs/pearl.log",
-            "logs/pearl.log.1",
+            "logs/kordwin.log",
+            "logs/kordwin.log.1",
             "logs/crash-20261221-220000.txt",
             "logs/perf-report.txt",
             "system.txt",
@@ -396,7 +397,7 @@ mod tests {
             !names.iter().any(|n| n.contains("secret-note")),
             "unrelated file included"
         );
-        assert!(!names.iter().any(|n| n.contains("pearl.db")
+        assert!(!names.iter().any(|n| n.contains("kordwin.db")
             || n.contains("auth")
             || n.contains("cookies")
             || n.contains("proxy.json")));
@@ -430,7 +431,7 @@ mod tests {
         assert!(all_text.contains("<redacted: sensitive line>"));
         assert!(all_text.contains("gpu_adapter: llvmpipe | Gl | Cpu"));
         assert!(all_text.contains("zero telemetry"));
-        assert!(all_text.contains("pearl.db"));
+        assert!(all_text.contains("kordwin.db"));
         println!(
             "DIAG_BUNDLE files={} bytes={} sentinel_hits=0 excluded_ok=PASS",
             sum.files.len(),

@@ -46,7 +46,7 @@ pub fn explain_error(err: &ApiError) -> (String, String) {
         ),
         ApiError::Parse(msg) => (
             format!("响应内容无法解析：{msg}"),
-            "可能是服务端结构更新；请稍后重试或更新 Pearl。".to_string(),
+            "可能是服务端结构更新；请稍后重试或更新 Kordwin。".to_string(),
         ),
         ApiError::SessionExpired => (
             "登录已过期。".to_string(),

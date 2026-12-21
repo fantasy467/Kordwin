@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 /// Minimal credential store abstraction (P0 spike continued; P1-D).
 ///
 /// Implementations must never log secret values. Windows uses Credential Manager
-/// (`Pearl/proxy` target), Linux dev uses `<data_dir>/credentials.json` with 0600.
+/// (`Kordwin/proxy` target), Linux dev uses `<data_dir>/credentials.json` with 0600.
 pub trait CredStore: Send + Sync {
     fn set(&self, target: &str, secret: &str) -> Result<()>;
     fn get(&self, target: &str) -> Result<Option<String>>;
@@ -94,7 +94,7 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
-            "pearl-core-{tag}-{}-{}",
+            "kordwin-core-{tag}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -109,14 +109,14 @@ mod tests {
     fn roundtrip_set_get_delete() {
         let dir = temp_dir("cred");
         let store = LinuxFileStore::new(&dir);
-        assert_eq!(store.get("Pearl/proxy").unwrap(), None);
-        store.set("Pearl/proxy", "user:secret-value").unwrap();
+        assert_eq!(store.get("Kordwin/proxy").unwrap(), None);
+        store.set("Kordwin/proxy", "user:secret-value").unwrap();
         assert_eq!(
-            store.get("Pearl/proxy").unwrap().as_deref(),
+            store.get("Kordwin/proxy").unwrap().as_deref(),
             Some("user:secret-value")
         );
-        store.delete("Pearl/proxy").unwrap();
-        assert_eq!(store.get("Pearl/proxy").unwrap(), None);
+        store.delete("Kordwin/proxy").unwrap();
+        assert_eq!(store.get("Kordwin/proxy").unwrap(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -126,7 +126,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = temp_dir("credmode");
         let store = LinuxFileStore::new(&dir);
-        store.set("Pearl/proxy", "x").unwrap();
+        store.set("Kordwin/proxy", "x").unwrap();
         let mode = std::fs::metadata(store.path())
             .unwrap()
             .permissions()

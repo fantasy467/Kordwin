@@ -1,4 +1,4 @@
-use pearl_core::state::{NetworkState, NetworkStatus, StatusReason};
+use kordwin_core::state::{NetworkState, NetworkStatus, StatusReason};
 use serde::{Deserialize, Serialize};
 
 /// All user-visible static strings (zh-CN table; P1-B/G).
@@ -315,7 +315,7 @@ pub enum Key {
 
 fn zh(key: Key) -> &'static str {
     match key {
-        Key::AppTitle => "Pearl",
+        Key::AppTitle => "Kordwin",
         Key::NavHome => "首页",
         Key::NavExplore => "探索",
         Key::NavLibrary => "曲库",
@@ -342,7 +342,7 @@ fn zh(key: Key) -> &'static str {
         Key::HomeShelfFallback => "推荐",
         Key::PageDetailTitle => "详情",
         Key::PageDetailBody => "详情页将在下一轮（R2）接入。",
-        Key::WelcomeTitle => "欢迎使用 Pearl",
+        Key::WelcomeTitle => "欢迎使用 Kordwin",
         Key::WelcomeBody => {
             "当前处于离线或首次启动状态，尚无缓存内容。你可以重试连接、先设置代理，或先看看缓存。"
         }
@@ -410,7 +410,7 @@ fn zh(key: Key) -> &'static str {
         Key::TipProbeSkipped => "已跳过探测。",
         Key::TipEgressChanged => "出口 IP 已变化，正在重新探测并清理缓存。",
         Key::StoreErrorBanner => "配置目录不可写：本次修改不会保存。请检查数据目录权限。",
-        Key::SecondInstanceExit => "Pearl 已在运行，本次启动自动退出。",
+        Key::SecondInstanceExit => "Kordwin 已在运行，本次启动自动退出。",
         Key::ExploreMoods => "心情与流派",
         Key::ExploreNewReleases => "新发行",
         Key::ExploreCharts => "排行榜",
@@ -524,7 +524,7 @@ fn zh(key: Key) -> &'static str {
         Key::StageLabelFmt => "阶段：{}",
         Key::DataDirLabelFmt => "数据目录：{}",
         Key::GlassParamsFmt => "{} · 模糊 {}px · 不透明度 {}%",
-        Key::PreviewHeadline => "Pearl 预览 · 正文",
+        Key::PreviewHeadline => "Kordwin 预览 · 正文",
         Key::PreviewSecondary => "次要文字 Secondary",
         Key::TrackCountFmt => "{} 首",
         Key::PlaybackStatePaused => "已暂停",
@@ -556,8 +556,8 @@ fn zh(key: Key) -> &'static str {
         Key::CrashHint => "崩溃记录写入数据目录 logs/crash-*.txt（已脱敏）。",
         Key::AboutUpdateTitle => "软件更新",
         Key::UpdateHint => "仅在你点击「检查更新」或开启自动检查时读取更新清单（经 Egress 出站，不带用户标识）；下载后校验 Ed25519 签名与 SHA-256。",
-        Key::UpdateFeedConfigured => "更新源：已配置（环境变量 PEARL_UPDATE_FEED_URL 优先于 update.feed_url）。",
-        Key::UpdateFeedNotConfigured => "未配置更新源（设置环境变量 PEARL_UPDATE_FEED_URL 或配置 update.feed_url）。",
+        Key::UpdateFeedConfigured => "更新源：已配置（环境变量 KORDWIN_UPDATE_FEED_URL 优先于 update.feed_url）。",
+        Key::UpdateFeedNotConfigured => "未配置更新源（设置环境变量 KORDWIN_UPDATE_FEED_URL 或配置 update.feed_url）。",
         Key::BtnCheckUpdate => "检查更新",
         Key::UpdateAutoCheck => "自动检查更新（启动时）",
         Key::UpdateChecking => "正在检查更新…",
@@ -568,7 +568,7 @@ fn zh(key: Key) -> &'static str {
         Key::UpdateDownloadedFmt => "下载完成并通过 SHA-256 校验：{}",
         Key::BtnInstallUpdate => "安装更新",
         Key::UpdateInstallingFmt => "已启动安装程序（{}），请按提示完成安装。",
-        Key::UpdateErrFeedUrl => "更新检查被拒绝：更新源地址无效（发生了什么：只允许 https:// 或本机 http://127.0.0.1 / localhost）。下一步：修正 PEARL_UPDATE_FEED_URL 或 update.feed_url 后重试。",
+        Key::UpdateErrFeedUrl => "更新检查被拒绝：更新源地址无效（发生了什么：只允许 https:// 或本机 http://127.0.0.1 / localhost）。下一步：修正 KORDWIN_UPDATE_FEED_URL 或 update.feed_url 后重试。",
         Key::UpdateErrNetwork => "更新检查失败：网络请求失败（发生了什么：无法连接更新源）。下一步：检查网络或代理设置后重试。",
         Key::UpdateErrHttp => "更新检查失败：更新源返回 HTTP 错误（发生了什么：清单地址不可用）。下一步：确认更新源地址正确后重试。",
         Key::UpdateErrManifest => "更新检查被拒绝：清单格式无效（发生了什么：内容不是合法的更新清单）。下一步：联系发布者或稍后重试。",
@@ -586,7 +586,7 @@ fn zh(key: Key) -> &'static str {
         Key::OnboardSkip => "跳过引导，直接进入",
         Key::OnboardFinish => "完成并进入首页",
         Key::OnboardProxyTitle => "代理优先",
-        Key::OnboardProxyBody => "选择 Pearl 的网络连接方式；可在此测试连接（离线会自动降级，不阻塞使用）。",
+        Key::OnboardProxyBody => "选择 Kordwin 的网络连接方式；可在此测试连接（离线会自动降级，不阻塞使用）。",
         Key::BtnOnboardTest => "测试连接",
         Key::OnboardTestHint => "测试会保存当前代理设置并运行一次连通性诊断（离线时显示降级状态，可稍后在设置中重试）。",
         Key::OnboardImportTitle => "从 pear 导入（可选）",
@@ -594,7 +594,7 @@ fn zh(key: Key) -> &'static str {
         Key::OnboardImportNone => "未检测到 pear 桌面版配置（已检查常见位置），本步可直接跳过。",
         Key::OnboardPearEnabledCheck => "从 pear 导入代理与外观配置",
         Key::AboutPearTitle => "从 pear 桌面版导入",
-        Key::PearImportHint => "只读取 pear 桌面版 config.json 中的代理与外观设置（只读，不修改原文件）；不导入 Cookie、登录态、账号、插件或播放记录。不会覆盖 Pearl 中已保存的设置。",
+        Key::PearImportHint => "只读取 pear 桌面版 config.json 中的代理与外观设置（只读，不修改原文件）；不导入 Cookie、登录态、账号、插件或播放记录。不会覆盖 Kordwin 中已保存的设置。",
         Key::BtnPearImport => "从 pear 导入",
         Key::PearImportNotFound => "未检测到 pear 桌面版配置（已检查常见位置）。",
         Key::PearImportInvalidFmt => "发现 pear 配置但无法读取，已跳过：{}",
@@ -603,15 +603,15 @@ fn zh(key: Key) -> &'static str {
         Key::PearImportRulesFmt => "分流规则 {} 条",
         Key::PearImportDoneProxy => "已导入代理配置。",
         Key::PearImportDoneAppearance => "已导入外观配置。",
-        Key::PearImportSkippedSaved => "已保留 Pearl 中已保存的设置（不覆盖）。",
+        Key::PearImportSkippedSaved => "已保留 Kordwin 中已保存的设置（不覆盖）。",
         Key::PearImportNothing => "pear 配置中没有可导入的代理或外观字段。",
         Key::PearImportSavedFmt => "已从 pear 导入：{}",
         Key::PearNoteProxyCredsSkipped => "pear 代理地址包含用户名/密码：凭据未导入（如需认证请在「设置·网络与代理」重新填写，密码只存系统凭据库）。",
-        Key::PearNoteAccentNotMappable => "自定义强调色未导入（Pearl 使用经对比度校验的主题色 token）。",
+        Key::PearNoteAccentNotMappable => "自定义强调色未导入（Kordwin 使用经对比度校验的主题色 token）。",
         Key::PearNoteInvalidTheme => "pear 的主题值无法识别，已跳过外观主题。",
         Key::PearNoteInvalidProxy => "pear 的代理地址无效，已跳过代理。",
         Key::PearNoteUnsupportedProxy => "pear 的代理协议不受支持，已跳过代理。",
-        Key::PearNoteBypassSkipped => "部分 pear 绕过规则（如 <local>）在 Pearl 中无对应项，已跳过。",
+        Key::PearNoteBypassSkipped => "部分 pear 绕过规则（如 <local>）在 Kordwin 中无对应项，已跳过。",
         Key::PearNoteSensitiveIgnored => "pear 配置中的 Cookie/账号/插件/播放记录等字段已忽略。",
         Key::PearNoteFileTooLarge => "pear 配置文件过大，已跳过。",
         Key::PearNoteInvalidJson => "pear 配置文件格式不符（不是合法 JSON），已跳过。",

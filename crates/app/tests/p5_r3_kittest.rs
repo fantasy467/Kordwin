@@ -2,12 +2,12 @@
 //! pear import → finish) + read-only pear-desktop config import + keyboard reach.
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
-use pearl_app::boot::{self, ONBOARDED_KEY, PROXY_CONFIG_KEY, THEME_STATE_KEY};
-use pearl_app::pear_import::{read_config_file, PearReadResult};
-use pearl_app::shell::{Route, SettingsTab};
-use pearl_app::ui::{OnboardStep, PearlUi};
-use pearl_proxy::ProxyMode;
-use pearl_ui_kit::tokens::{lang, set_lang, Lang, ThemeId};
+use kordwin_app::boot::{self, ONBOARDED_KEY, PROXY_CONFIG_KEY, THEME_STATE_KEY};
+use kordwin_app::pear_import::{read_config_file, PearReadResult};
+use kordwin_app::shell::{Route, SettingsTab};
+use kordwin_app::ui::{KordwinUi, OnboardStep};
+use kordwin_proxy::ProxyMode;
+use kordwin_ui_kit::tokens::{lang, set_lang, Lang, ThemeId};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -16,7 +16,7 @@ static LOCK: Mutex<()> = Mutex::new(());
 
 fn temp_dir(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!(
-        "pearl-p5r3-{tag}-{}-{}",
+        "kordwin-p5r3-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -27,12 +27,12 @@ fn temp_dir(tag: &str) -> PathBuf {
     p
 }
 
-fn harness_for(ui: PearlUi) -> Harness<'static, PearlUi> {
+fn harness_for(ui: KordwinUi) -> Harness<'static, KordwinUi> {
     let mut font_installed = false;
     Harness::new_state(
-        move |ctx, u: &mut PearlUi| {
+        move |ctx, u: &mut KordwinUi| {
             if !font_installed {
-                font_installed = pearl_ui_kit::fonts::install_cjk_font(ctx);
+                font_installed = kordwin_ui_kit::fonts::install_cjk_font(ctx);
             }
             u.ui(ctx)
         },
@@ -41,22 +41,22 @@ fn harness_for(ui: PearlUi) -> Harness<'static, PearlUi> {
 }
 
 /// Fresh profile: no `welcome.done` / `onboarded` → onboarding is shown.
-fn make_fresh_ui(dir: &Path) -> PearlUi {
-    std::env::set_var("PEARL_DISABLE_LOGIN_WINDOW", "1");
+fn make_fresh_ui(dir: &Path) -> KordwinUi {
+    std::env::set_var("KORDWIN_DISABLE_LOGIN_WINDOW", "1");
     let b = boot::boot(dir.to_path_buf());
-    let mut ui = PearlUi::new_headless(b, Instant::now());
+    let mut ui = KordwinUi::new_headless(b, Instant::now());
     ui.show_welcome = true;
     ui
 }
 
 /// Existing profile: `welcome.done=1` seeded, restart → onboarding skipped.
-fn make_ready_ui(dir: &Path) -> PearlUi {
-    std::env::set_var("PEARL_DISABLE_LOGIN_WINDOW", "1");
+fn make_ready_ui(dir: &Path) -> KordwinUi {
+    std::env::set_var("KORDWIN_DISABLE_LOGIN_WINDOW", "1");
     if let Some(s) = &boot::boot(dir.to_path_buf()).store {
         let _ = s.set(boot::WELCOME_DONE_KEY, "1");
     }
     let b = boot::boot(dir.to_path_buf());
-    let mut ui = PearlUi::new_headless(b, Instant::now());
+    let mut ui = KordwinUi::new_headless(b, Instant::now());
     ui.show_welcome = false;
     ui
 }
@@ -67,12 +67,12 @@ fn write_pear_fixture(dir: &Path, json: &str) -> PathBuf {
     p
 }
 
-fn inject_pear(ui: &mut PearlUi, path: &Path) {
+fn inject_pear(ui: &mut KordwinUi, path: &Path) {
     ui.pear_config_path = Some(path.to_path_buf());
     ui.pear_read = read_config_file(path);
 }
 
-fn wait_kv(harness: &mut Harness<'static, PearlUi>, key: &str, what: &str) -> String {
+fn wait_kv(harness: &mut Harness<'static, KordwinUi>, key: &str, what: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
         harness.step();
@@ -90,7 +90,7 @@ fn wait_kv(harness: &mut Harness<'static, PearlUi>, key: &str, what: &str) -> St
     }
 }
 
-fn wait_probe_done(harness: &mut Harness<'static, PearlUi>) {
+fn wait_probe_done(harness: &mut Harness<'static, KordwinUi>) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         harness.step();
@@ -128,20 +128,20 @@ fn onboarding_full_flow_language_proxy_test_import_finish() {
     inject_pear(&mut ui, &pear);
     let mut h = harness_for(ui);
     h.run();
-    assert!(h.query_by_label("欢迎使用 Pearl").is_some());
+    assert!(h.query_by_label("欢迎使用 Kordwin").is_some());
     assert!(h.query_by_label_contains("第 1 / 3 步").is_some());
     // ---- language toggle zh ↔ en (no restart, state kept) ----
     assert_eq!(lang(), Lang::Zh);
     h.get_by_label("English").click();
     h.run();
     assert_eq!(lang(), Lang::En);
-    assert!(h.query_by_label("Welcome to Pearl").is_some());
+    assert!(h.query_by_label("Welcome to Kordwin").is_some());
     assert!(h.query_by_label("Skip setup and continue").is_some());
     assert!(h.query_by_label("Language").is_some());
     h.get_by_label("中文").click();
     h.run();
     assert_eq!(lang(), Lang::Zh);
-    assert!(h.query_by_label("欢迎使用 Pearl").is_some());
+    assert!(h.query_by_label("欢迎使用 Kordwin").is_some());
     // ---- Welcome → Proxy step ----
     h.get_by_label("下一步").click();
     h.run();
@@ -178,7 +178,7 @@ fn onboarding_full_flow_language_proxy_test_import_finish() {
     );
     assert_eq!(
         s.network.status,
-        pearl_core::state::NetworkStatus::Degraded,
+        kordwin_core::state::NetworkStatus::Degraded,
         "dead proxy → Degraded (offline not blocking)"
     );
     assert_eq!(
@@ -228,7 +228,7 @@ fn onboarding_full_flow_language_proxy_test_import_finish() {
     // Restart: onboarded=1 → onboarding not shown again; imported theme persisted.
     let b2 = boot::boot(dir.to_path_buf());
     assert!(b2.welcome_done, "onboarded=1 => boot.welcome_done=true");
-    let ui2 = PearlUi::new_headless(b2, Instant::now());
+    let ui2 = KordwinUi::new_headless(b2, Instant::now());
     assert!(!ui2.show_welcome, "onboarded=1 → restart skips onboarding");
     assert_eq!(ui2.theme.id, ThemeId::Light);
     assert_eq!(ui2.current_config.mode, ProxyMode::Manual);
@@ -319,13 +319,13 @@ fn about_pear_import_readonly_default_and_idempotent() {
     assert!(plan.proxy.as_ref().unwrap().credentials_skipped);
     assert!(plan
         .notes
-        .contains(&pearl_app::pear_import::ImportNote::ProxyCredentialsSkipped));
+        .contains(&kordwin_app::pear_import::ImportNote::ProxyCredentialsSkipped));
     assert!(plan
         .notes
-        .contains(&pearl_app::pear_import::ImportNote::AccentNotMappable));
+        .contains(&kordwin_app::pear_import::ImportNote::AccentNotMappable));
     assert!(plan
         .notes
-        .contains(&pearl_app::pear_import::ImportNote::SensitiveFieldsIgnored));
+        .contains(&kordwin_app::pear_import::ImportNote::SensitiveFieldsIgnored));
     ui.state.navigate(Route::Settings(SettingsTab::About));
     let mut h = harness_for(ui);
     h.run();
@@ -344,7 +344,7 @@ fn about_pear_import_readonly_default_and_idempotent() {
         .query_by_label_contains("Cookie/账号/插件/播放记录等字段已忽略")
         .is_some());
     assert!(h.query_by_label("从 pear 导入").is_some());
-    // First click → proxy + appearance imported (non-destructive; nothing saved in Pearl yet).
+    // First click → proxy + appearance imported (non-destructive; nothing saved in Kordwin yet).
     h.get_by_label("从 pear 导入").click();
     h.step();
     let s = h.state();
@@ -397,7 +397,7 @@ fn about_pear_import_readonly_default_and_idempotent() {
         Some("http://127.0.0.1:7890")
     );
     assert_eq!(h.state().theme.id, ThemeId::Light);
-    let proxy_kv2 = pearl_store::Store::open(&dir.join("pearl.db"))
+    let proxy_kv2 = kordwin_store::Store::open(&dir.join("kordwin.db"))
         .unwrap()
         .get(PROXY_CONFIG_KEY)
         .unwrap()

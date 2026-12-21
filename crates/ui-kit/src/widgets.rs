@@ -1,7 +1,7 @@
 use crate::i18n::{state_tip, status_label, t, Key};
 use crate::tokens::{palette, palette_ctx};
 use egui::{FontId, Pos2, Sense, Stroke, StrokeKind, Vec2};
-use pearl_core::state::{NetworkState, NetworkStatus};
+use kordwin_core::state::{NetworkState, NetworkStatus};
 
 /// Status capsule (本地 / 探测中 / 在线 / 离线) with tooltip reason. Clickable:
 /// the caller navigates to 设置·网络与代理 when the response is clicked.
@@ -156,7 +156,7 @@ impl<'a> StateBlock<'a> {
                 }
                 if let Some(d) = self.detail.filter(|d| !d.trim().is_empty()) {
                     egui::CollapsingHeader::new(t(Key::StateDetailsToggle))
-                        .id_salt(("pearl_state_detail", self.title))
+                        .id_salt(("kordwin_state_detail", self.title))
                         .show(ui, |ui| {
                             ui.add(
                                 egui::Label::new(

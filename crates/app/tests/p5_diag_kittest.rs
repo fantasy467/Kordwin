@@ -3,16 +3,16 @@
 //! whitelisted diagnostics while excluding cookies/db/secrets.
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
-use pearl_app::boot;
-use pearl_app::shell::{Route, SettingsTab};
-use pearl_app::ui::PearlUi;
-use pearl_core::zip::read_entries;
+use kordwin_app::boot;
+use kordwin_app::shell::{Route, SettingsTab};
+use kordwin_app::ui::KordwinUi;
+use kordwin_core::zip::read_entries;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!(
-        "pearl-p5-{tag}-{}-{}",
+        "kordwin-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -23,23 +23,23 @@ fn temp_dir(tag: &str) -> PathBuf {
     p
 }
 
-fn make_ui(dir: &Path) -> PearlUi {
-    std::env::set_var("PEARL_DISABLE_LOGIN_WINDOW", "1");
+fn make_ui(dir: &Path) -> KordwinUi {
+    std::env::set_var("KORDWIN_DISABLE_LOGIN_WINDOW", "1");
     if let Some(s) = &boot::boot(dir.to_path_buf()).store {
         let _ = s.set(boot::WELCOME_DONE_KEY, "1");
     }
     let b = boot::boot(dir.to_path_buf());
-    let mut ui = PearlUi::new_headless(b, Instant::now());
+    let mut ui = KordwinUi::new_headless(b, Instant::now());
     ui.show_welcome = false;
     ui
 }
 
-fn harness_for(ui: PearlUi) -> Harness<'static, PearlUi> {
+fn harness_for(ui: KordwinUi) -> Harness<'static, KordwinUi> {
     let mut font_installed = false;
     Harness::new_state(
-        move |ctx, u: &mut PearlUi| {
+        move |ctx, u: &mut KordwinUi| {
             if !font_installed {
-                font_installed = pearl_ui_kit::fonts::install_cjk_font(ctx);
+                font_installed = kordwin_ui_kit::fonts::install_cjk_font(ctx);
             }
             u.ui(ctx)
         },
@@ -57,17 +57,17 @@ fn about_page_exports_local_redacted_diag_bundle() {
         b"fake_cookie_marker_1 raw cookie jar",
     )
     .unwrap();
-    std::fs::write(dir.join("pearl.db"), b"db fake_cookie_marker_1").unwrap();
+    std::fs::write(dir.join("kordwin.db"), b"db fake_cookie_marker_1").unwrap();
     let logs = dir.join("logs");
     std::fs::create_dir_all(&logs).unwrap();
     std::fs::write(
-        logs.join("pearl.log"),
-        "INFO pearl_app start ok\nCookie: SID=fake_cookie_marker_1; SAPISID_FIXTURE=fake_sapisid_marker\n",
+        logs.join("kordwin.log"),
+        "INFO kordwin_app start ok\nCookie: SID=fake_cookie_marker_1; SAPISID_FIXTURE=fake_sapisid_marker\n",
     )
     .unwrap();
     std::fs::write(
         logs.join("crash-20261221-221500.txt"),
-        "Pearl crash report\npanic: plain crash line\n",
+        "Kordwin crash report\npanic: plain crash line\n",
     )
     .unwrap();
 
@@ -112,14 +112,14 @@ fn about_page_exports_local_redacted_diag_bundle() {
     let entries = read_entries(&bytes).unwrap();
     let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
     for want in [
-        "logs/pearl.log",
+        "logs/kordwin.log",
         "logs/crash-20261221-221500.txt",
         "system.txt",
         "MANIFEST.txt",
     ] {
         assert!(names.contains(&want), "missing {want} in {names:?}");
     }
-    for bad in ["pearl.db", "auth/", "cookies.bin", "cookies.json"] {
+    for bad in ["kordwin.db", "auth/", "cookies.bin", "cookies.json"] {
         assert!(
             !names.iter().any(|n| n.contains(bad)),
             "excluded item leaked: {bad}"
@@ -136,7 +136,7 @@ fn about_page_exports_local_redacted_diag_bundle() {
     assert!(text.contains("plain crash line"));
     assert!(text.contains("gpu_adapter: llvmpipe test adapter"));
     assert!(text.contains("zero telemetry"));
-    assert!(text.contains("pearl.db"));
+    assert!(text.contains("kordwin.db"));
     // UI shows the done status line too.
     harness.run();
     assert!(harness.query_by_label_contains("已导出：").is_some());

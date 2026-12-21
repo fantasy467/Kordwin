@@ -1,4 +1,4 @@
-//! Pearl desktop entry point (P1 Round 2: shell + network settings + welcome + perf hooks).
+//! Kordwin desktop entry point (P1 Round 2: shell + network settings + welcome + perf hooks).
 //!
 //! P5-B: release builds on Windows use the GUI subsystem (no console window);
 //! debug/test builds stay console for diagnostics. File logging, `--shot`,
@@ -6,11 +6,11 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use eframe::egui;
-use pearl_app::boot;
-use pearl_app::shell::{Route, SettingsTab};
-use pearl_app::ui::PearlUi;
-use pearl_ui_kit::i18n::{t, Key};
-use pearl_ui_kit::tokens::Tokens;
+use kordwin_app::boot;
+use kordwin_app::shell::{Route, SettingsTab};
+use kordwin_app::ui::KordwinUi;
+use kordwin_ui_kit::i18n::{t, Key};
+use kordwin_ui_kit::tokens::Tokens;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -86,7 +86,7 @@ fn parse_args() -> Args {
 }
 
 struct ShellApp {
-    ui: PearlUi,
+    ui: KordwinUi,
     started: Instant,
     shot_path: Option<PathBuf>,
     shot_delay: Duration,
@@ -102,25 +102,25 @@ struct ShellApp {
     ui_frame_ms: Vec<f64>,
     /// Native tray/hotkey pump events (Windows only).
     #[cfg(windows)]
-    native_rx: Option<std::sync::mpsc::Receiver<pearl_platform_win::native_shell::PumpEvent>>,
+    native_rx: Option<std::sync::mpsc::Receiver<kordwin_platform_win::native_shell::PumpEvent>>,
     /// SMTC controller kept alive for the app lifetime (Windows only).
     #[cfg(windows)]
-    smtc: Option<pearl_platform_win::media_session::windows_impl::SmtcController>,
+    smtc: Option<kordwin_platform_win::media_session::windows_impl::SmtcController>,
     #[cfg(windows)]
-    smtc_rx: Option<std::sync::mpsc::Receiver<pearl_platform_win::media_session::SmtcButton>>,
+    smtc_rx: Option<std::sync::mpsc::Receiver<kordwin_platform_win::media_session::SmtcButton>>,
 }
 
 impl ShellApp {
     fn new(
         cc: &eframe::CreationContext<'_>,
-        mut ui: PearlUi,
+        mut ui: KordwinUi,
         args: &Args,
         started: Instant,
     ) -> Self {
-        pearl_ui_kit::fonts::install_cjk_font(&cc.egui_ctx);
+        kordwin_ui_kit::fonts::install_cjk_font(&cc.egui_ctx);
         // P4-A CLI overrides for screenshots/smoke (not persisted to Store).
         if let Some(th) = args.theme.as_deref() {
-            use pearl_ui_kit::tokens::{ThemeId, ThemeState};
+            use kordwin_ui_kit::tokens::{ThemeId, ThemeState};
             let mut st: ThemeState = ui.theme.clone();
             match th {
                 "dark" => st.id = ThemeId::DarkGlass,
@@ -132,17 +132,17 @@ impl ShellApp {
             ui.theme = st;
         }
         if let Some(gm) = args.glass.as_deref() {
-            if let Some(m) = pearl_ui_kit::tokens::GlassMode::parse(gm) {
+            if let Some(m) = kordwin_ui_kit::tokens::GlassMode::parse(gm) {
                 ui.glass_mode = m;
             }
         }
-        pearl_ui_kit::tokens::set_theme(&cc.egui_ctx, ui.theme.clone());
+        kordwin_ui_kit::tokens::set_theme(&cc.egui_ctx, ui.theme.clone());
         if let Some(dpi) = args.dpi {
-            let z = pearl_ui_kit::layout::clamp_dpi_scale(dpi);
+            let z = kordwin_ui_kit::layout::clamp_dpi_scale(dpi);
             cc.egui_ctx.set_zoom_factor(z);
             log::info!("dpi override: zoom_factor={z}");
         }
-        let glass_rt = pearl_app::glass::GlassRuntime::init(cc, &ui.theme, ui.glass_mode);
+        let glass_rt = kordwin_app::glass::GlassRuntime::init(cc, &ui.theme, ui.glass_mode);
         ui.glass_adapter_software = glass_rt.adapter_software;
         ui.glass_ready = glass_rt.ready();
         ui.glass_adapter_desc = Some(glass_rt.adapter_desc.clone());
@@ -159,9 +159,9 @@ impl ShellApp {
         if let Some(l) = args
             .lang
             .as_deref()
-            .and_then(pearl_ui_kit::tokens::Lang::parse)
+            .and_then(kordwin_ui_kit::tokens::Lang::parse)
         {
-            pearl_ui_kit::tokens::set_lang(l);
+            kordwin_ui_kit::tokens::set_lang(l);
         }
         if let Some(demo) = args.demo.as_deref() {
             ui.seed_demo(demo);
@@ -177,11 +177,11 @@ impl ShellApp {
             Some("network") => {
                 ui.show_welcome = false;
                 ui.state.navigate(Route::Settings(SettingsTab::Network));
-                ui.form.mode = pearl_proxy::ProxyMode::Manual;
+                ui.form.mode = kordwin_proxy::ProxyMode::Manual;
                 ui.form.host = "127.0.0.1".into();
                 ui.form.port = "1080".into();
                 ui.form.auth_on = true;
-                ui.form.username = "pearl".into();
+                ui.form.username = "kordwin".into();
             }
             Some("explore") => {
                 ui.show_welcome = false;
@@ -212,18 +212,18 @@ impl ShellApp {
                 ui.state.navigate(Route::Settings(SettingsTab::About));
             }
             Some("onboard-proxy") => {
-                ui.goto_onboard_step(pearl_app::ui::OnboardStep::Proxy);
+                ui.goto_onboard_step(kordwin_app::ui::OnboardStep::Proxy);
             }
             Some("onboard-import") => {
-                ui.goto_onboard_step(pearl_app::ui::OnboardStep::PearImport);
+                ui.goto_onboard_step(kordwin_app::ui::OnboardStep::PearImport);
             }
             Some("detail") => {
                 ui.show_welcome = false;
                 let kind = match args.detail_kind.as_deref() {
-                    Some("album") => pearl_app::shell::DetailKind::Album,
-                    Some("artist") => pearl_app::shell::DetailKind::Artist,
-                    Some("track") => pearl_app::shell::DetailKind::Track,
-                    _ => pearl_app::shell::DetailKind::Playlist,
+                    Some("album") => kordwin_app::shell::DetailKind::Album,
+                    Some("artist") => kordwin_app::shell::DetailKind::Artist,
+                    Some("track") => kordwin_app::shell::DetailKind::Track,
+                    _ => kordwin_app::shell::DetailKind::Playlist,
                 };
                 if let Some(id) = &args.route_value {
                     ui.state.navigate(Route::Detail(kind, id.clone()));
@@ -248,7 +248,7 @@ impl ShellApp {
             #[cfg(windows)]
             native_rx: {
                 let (tx, rx) = std::sync::mpsc::channel();
-                match pearl_platform_win::native_shell::spawn_pump(tx) {
+                match kordwin_platform_win::native_shell::spawn_pump(tx) {
                     Ok(_handle) => Some(rx),
                     Err(e) => {
                         log::warn!("native tray/hotkey pump unavailable: {e}");
@@ -287,7 +287,7 @@ impl ShellApp {
             if let Ok(h) = frame.window_handle() {
                 if let RawWindowHandle::Win32(w) = h.as_raw() {
                     let (tx, rx) = std::sync::mpsc::channel();
-                    match pearl_platform_win::media_session::windows_impl::SmtcController::attach_with_events(
+                    match kordwin_platform_win::media_session::windows_impl::SmtcController::attach_with_events(
                         w.hwnd.get(),
                         tx,
                     ) {
@@ -325,7 +325,7 @@ impl ShellApp {
         };
         let f = |v: Option<f64>| v.unwrap_or(0.0);
         let (ui_mean, ui_p95, ui_n) = self.ui_frame_stats();
-        let gp = pearl_app::glass::perf_snapshot();
+        let gp = kordwin_app::glass::perf_snapshot();
         let text = format!(
             "t_first_frame_ms={:.2}\nt_interactive_ms={:.2}\nt_db_open_ms={:.2}\nt_proxy_init_ms={:.2}\n\
              t_home_content_ms={:.2}\nt_page_cached_ms={:.2}\nt_page_network_ms={:.2}\nt_list_frame_ms={:.2}\n\
@@ -354,7 +354,7 @@ impl ShellApp {
             }
             let _ = std::fs::write(path, &text);
             self.perf_written = true;
-        } else if std::env::var("PEARL_PERF").ok().as_deref() == Some("1") && !self.perf_written {
+        } else if std::env::var("KORDWIN_PERF").ok().as_deref() == Some("1") && !self.perf_written {
             eprint!("{text}");
             self.perf_written = true;
         }
@@ -412,7 +412,7 @@ impl eframe::App for ShellApp {
         } else {
             ctx.input(|i| i.viewport().close_requested())
         };
-        let perf_wait = (self.perf_path.is_some() || std::env::var("PEARL_PERF").is_ok())
+        let perf_wait = (self.perf_path.is_some() || std::env::var("KORDWIN_PERF").is_ok())
             && !self.perf_written
             && elapsed <= Duration::from_secs(20);
         if should_close && !perf_wait {
@@ -451,9 +451,9 @@ fn save_color_image_png(path: &std::path::Path, img: &egui::ColorImage) -> anyho
 /// cookie values. Real Google login stays a G2 manual check.
 fn run_login_flow(data_dir: &std::path::Path) -> anyhow::Result<()> {
     use std::sync::Arc;
-    let store = Arc::new(pearl_ytm_auth::LinuxCookieStore::new(data_dir));
-    let opts = pearl_ytm_auth::login_window::LoginOptions::default();
-    match pearl_ytm_auth::login_window::run_login_window(store, opts) {
+    let store = Arc::new(kordwin_ytm_auth::LinuxCookieStore::new(data_dir));
+    let opts = kordwin_ytm_auth::login_window::LoginOptions::default();
+    match kordwin_ytm_auth::login_window::run_login_window(store, opts) {
         Ok(outcome) => {
             println!("LOGIN_WINDOW_OUTCOME={outcome:?}");
             Ok(())
@@ -469,12 +469,12 @@ fn main() -> anyhow::Result<()> {
     let process_start = Instant::now();
     let args = parse_args();
     if let Some(dir) = &args.data_dir {
-        std::env::set_var("PEARL_DATA_DIR", dir);
+        std::env::set_var("KORDWIN_DATA_DIR", dir);
     }
-    let data_dir = pearl_core::paths::data_dir();
+    let data_dir = kordwin_core::paths::data_dir();
     // P5-C: install the panic hook first so every later panic is recorded to
     // <data_dir>/logs/crash-<ts>.txt (redacted, local only).
-    pearl_app::crash::install(&data_dir);
+    kordwin_app::crash::install(&data_dir);
     if args.crash_smoke {
         panic!("deliberate crash smoke test (--crash-smoke)");
     }
@@ -483,8 +483,8 @@ fn main() -> anyhow::Result<()> {
         let out = args
             .diag_out
             .clone()
-            .unwrap_or_else(|| pearl_app::diag::default_export_path(&data_dir));
-        match pearl_app::diag::export_diagnostics(&data_dir, &out, None) {
+            .unwrap_or_else(|| kordwin_app::diag::default_export_path(&data_dir));
+        match kordwin_app::diag::export_diagnostics(&data_dir, &out, None) {
             Ok(sum) => {
                 log::info!(
                     "diagnostics bundle exported path={} bytes={} files={}",
@@ -517,7 +517,7 @@ fn main() -> anyhow::Result<()> {
         let relay = args
             .bridge_relay
             .ok_or_else(|| anyhow::anyhow!("--bridge-window needs --bridge-relay host:port"))?;
-        let args_p = pearl_engine::bridge_process::BridgeArgs {
+        let args_p = kordwin_engine::bridge_process::BridgeArgs {
             url: args.bridge_url.clone(),
             fixture: args.bridge_fixture,
             relay_addr: relay
@@ -525,7 +525,7 @@ fn main() -> anyhow::Result<()> {
                 .map_err(|_| anyhow::anyhow!("bad --bridge-relay address"))?,
             visible: args.bridge_visible,
         };
-        return pearl_engine::bridge_process::run_bridge_process(&args_p);
+        return kordwin_engine::bridge_process::run_bridge_process(&args_p);
     }
     let boot = boot::boot(data_dir);
     if boot.instance_lock.is_none() {
@@ -535,13 +535,13 @@ fn main() -> anyhow::Result<()> {
     if let Some(err) = &boot.proxy_config_error {
         log::warn!("proxy config warning: {err}");
     }
-    let ui = PearlUi::new(boot, process_start);
+    let ui = KordwinUi::new(boot, process_start);
     let started = Instant::now();
     // P4-D: size the window from the primary monitor's work area + DPI so
     // 125–200% displays never get an oversized window/minimum.
-    let (win_size, win_min) = match pearl_platform_win::monitor::primary_monitor() {
+    let (win_size, win_min) = match kordwin_platform_win::monitor::primary_monitor() {
         Some(m) => {
-            use pearl_ui_kit::layout::{initial_window_logical, Size2, DEFAULT_LOGICAL};
+            use kordwin_ui_kit::layout::{initial_window_logical, Size2, DEFAULT_LOGICAL};
             let work = Size2::new(m.work.w as f32, m.work.h as f32);
             let (inner, min) = initial_window_logical(DEFAULT_LOGICAL, work, m.scale());
             log::info!(
@@ -599,7 +599,7 @@ fn main() -> anyhow::Result<()> {
     );
     if let Err(e) = res {
         log::error!("eframe run failed: {e}");
-        eprintln!("Pearl failed to start UI: {e}");
+        eprintln!("Kordwin failed to start UI: {e}");
         std::process::exit(1);
     }
     Ok(())

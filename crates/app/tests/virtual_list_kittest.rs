@@ -1,15 +1,15 @@
 //! P2-E: virtualized list frame cost with 10k synthetic rows and a real 100-track album.
 use egui_kittest::Harness;
-use pearl_app::boot;
-use pearl_app::shell::{DetailKind, Route};
-use pearl_app::ui::{DetailData, PearlUi};
+use kordwin_app::boot;
+use kordwin_app::shell::{DetailKind, Route};
+use kordwin_app::ui::{DetailData, KordwinUi};
 use std::path::PathBuf;
 use std::time::Instant;
 use ytm_api::{AlbumDetail, Thumbnail, TrackItem};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!(
-        "pearl-vlist-{tag}-{}-{}",
+        "kordwin-vlist-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -48,7 +48,7 @@ fn make_album(n: usize) -> AlbumDetail {
 fn sample_frames(album: AlbumDetail, label: &str) -> Vec<f64> {
     let dir = temp_dir(label);
     let b = boot::boot(dir.clone());
-    let mut ui = PearlUi::new_headless(b, Instant::now());
+    let mut ui = KordwinUi::new_headless(b, Instant::now());
     ui.show_welcome = false;
     ui.state
         .navigate(Route::Detail(DetailKind::Album, "synthetic".into()));
@@ -56,7 +56,7 @@ fn sample_frames(album: AlbumDetail, label: &str) -> Vec<f64> {
     ui.detail.id = "synthetic".into();
     ui.detail.data = Some(DetailData::Album(album));
     ui.detail.loading = false;
-    let mut harness = Harness::new_state(|ctx, u: &mut PearlUi| u.ui(ctx), ui);
+    let mut harness = Harness::new_state(|ctx, u: &mut KordwinUi| u.ui(ctx), ui);
     let mut samples = Vec::new();
     for _ in 0..40 {
         harness.step();

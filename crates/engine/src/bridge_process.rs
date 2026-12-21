@@ -1,4 +1,4 @@
-//! P3-B bridge **child-process** mode: `pearl --bridge-window` runs the wry
+//! P3-B bridge **child-process** mode: `kordwin --bridge-window` runs the wry
 //! window on the process main thread (the only mode WebKitGTK builds reliably
 //! in this sandbox — same pattern as the P2 login window), talking to the
 //! parent over stdio:
@@ -88,9 +88,9 @@ pub struct BridgeHandles {
 /// Non-blocking: returns handles immediately; the child runs until killed or
 /// its stdin closes.
 pub fn spawn_bridge_process(cfg: &BridgeConfig) -> Result<BridgeHandles> {
-    // Tests/CI point PEARL_BRIDGE_EXE at the real `pearl` binary (the test
+    // Tests/CI point KORDWIN_BRIDGE_EXE at the real `kordwin` binary (the test
     // harness binary itself does not understand --bridge-window).
-    let exe = match std::env::var_os("PEARL_BRIDGE_EXE") {
+    let exe = match std::env::var_os("KORDWIN_BRIDGE_EXE") {
         Some(p) if !p.is_empty() => std::path::PathBuf::from(p),
         _ => std::env::current_exe().context("resolve current exe for bridge child")?,
     };
@@ -119,7 +119,7 @@ pub fn spawn_bridge_process(cfg: &BridgeConfig) -> Result<BridgeHandles> {
     let fixture_port_r = fixture_port.clone();
     let cmd_stream_r = cmd_stream.clone();
     std::thread::Builder::new()
-        .name("pearl-bridge-reader".into())
+        .name("kordwin-bridge-reader".into())
         .spawn(move || {
             let reader = BufReader::new(stdout);
             for line in reader.lines() {
@@ -165,7 +165,7 @@ pub fn spawn_bridge_process(cfg: &BridgeConfig) -> Result<BridgeHandles> {
     let (cmd_tx, cmd_rx) = mpsc::channel::<BridgeCmd>();
     // Forwarder thread: parent command channel → child TCP command port.
     std::thread::Builder::new()
-        .name("pearl-bridge-writer".into())
+        .name("kordwin-bridge-writer".into())
         .spawn(move || {
             for cmd in cmd_rx {
                 let line = match &cmd {
@@ -249,7 +249,7 @@ pub fn run_bridge_process(args: &BridgeArgs) -> Result<()> {
     // handle for wry (P0 spike pattern) — build visible, then hide. A hidden
     // window never steals focus.
     let window = WindowBuilder::new()
-        .with_title("Pearl Bridge")
+        .with_title("Kordwin Bridge")
         .with_visible(true)
         .with_inner_size(tao::dpi::LogicalSize::new(960.0, 540.0))
         .build(&event_loop)
@@ -280,7 +280,7 @@ pub fn run_bridge_process(args: &BridgeArgs) -> Result<()> {
         let page_ready = page_ready.clone();
         let backlog = backlog.clone();
         std::thread::Builder::new()
-            .name("pearl-bridge-child-cmdport".into())
+            .name("kordwin-bridge-child-cmdport".into())
             .spawn(move || {
                 for stream in cmd_listener.incoming() {
                     let Ok(stream) = stream else { continue };
@@ -333,7 +333,7 @@ pub fn run_bridge_process(args: &BridgeArgs) -> Result<()> {
             })?;
     }
 
-    let user_data = std::env::temp_dir().join("pearl-bridge-wv");
+    let user_data = std::env::temp_dir().join("kordwin-bridge-wv");
     let _ = std::fs::create_dir_all(&user_data);
     let mut web_context = WebContext::new(Some(user_data));
 
@@ -414,18 +414,20 @@ fn cmd_label(cmd: &BridgeCmd) -> &'static str {
     }
 }
 
-/// Map a command to the injected `__pearl` JS call. `Stop` = pause + seek 0
+/// Map a command to the injected `__kordwin` JS call. `Stop` = pause + seek 0
 /// (the wire protocol has no explicit stop method, per task spec).
 fn cmd_to_js(cmd: &BridgeCmd) -> String {
     match cmd {
-        BridgeCmd::Load { video_id } => format!("window.__pearl.load('{}');", escape_js(video_id)),
-        BridgeCmd::Play => "window.__pearl.play();".into(),
-        BridgeCmd::Pause => "window.__pearl.pause();".into(),
-        BridgeCmd::Seek { secs } => format!("window.__pearl.seek({});", secs.max(0.0)),
-        BridgeCmd::SetVolume { volume } => {
-            format!("window.__pearl.setVolume({});", volume.clamp(0.0, 1.0))
+        BridgeCmd::Load { video_id } => {
+            format!("window.__kordwin.load('{}');", escape_js(video_id))
         }
-        BridgeCmd::Stop => "window.__pearl.pause(); window.__pearl.seek(0);".into(),
+        BridgeCmd::Play => "window.__kordwin.play();".into(),
+        BridgeCmd::Pause => "window.__kordwin.pause();".into(),
+        BridgeCmd::Seek { secs } => format!("window.__kordwin.seek({});", secs.max(0.0)),
+        BridgeCmd::SetVolume { volume } => {
+            format!("window.__kordwin.setVolume({});", volume.clamp(0.0, 1.0))
+        }
+        BridgeCmd::Stop => "window.__kordwin.pause(); window.__kordwin.seek(0);".into(),
     }
 }
 
@@ -482,21 +484,21 @@ mod tests {
             cmd_to_js(&BridgeCmd::Load {
                 video_id: "abc".into()
             }),
-            "window.__pearl.load('abc');"
+            "window.__kordwin.load('abc');"
         );
-        assert_eq!(cmd_to_js(&BridgeCmd::Play), "window.__pearl.play();");
-        assert_eq!(cmd_to_js(&BridgeCmd::Pause), "window.__pearl.pause();");
+        assert_eq!(cmd_to_js(&BridgeCmd::Play), "window.__kordwin.play();");
+        assert_eq!(cmd_to_js(&BridgeCmd::Pause), "window.__kordwin.pause();");
         assert_eq!(
             cmd_to_js(&BridgeCmd::Seek { secs: -5.0 }),
-            "window.__pearl.seek(0);"
+            "window.__kordwin.seek(0);"
         );
         assert_eq!(
             cmd_to_js(&BridgeCmd::SetVolume { volume: 1.5 }),
-            "window.__pearl.setVolume(1);"
+            "window.__kordwin.setVolume(1);"
         );
         assert_eq!(
             cmd_to_js(&BridgeCmd::Stop),
-            "window.__pearl.pause(); window.__pearl.seek(0);"
+            "window.__kordwin.pause(); window.__kordwin.seek(0);"
         );
     }
 

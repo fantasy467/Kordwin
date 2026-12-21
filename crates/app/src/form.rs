@@ -1,5 +1,5 @@
-use pearl_core::cred::CredStore;
-use pearl_proxy::{manual_config_from_parts, AuthRef, ProxyConfig, ProxyMode, Rule, RuleAction};
+use kordwin_core::cred::CredStore;
+use kordwin_proxy::{manual_config_from_parts, AuthRef, ProxyConfig, ProxyMode, Rule, RuleAction};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ManualKind {
@@ -123,7 +123,7 @@ impl NetworkForm {
             if self.host.trim().is_empty() {
                 errs.push(FieldError::new(
                     FormField::Address,
-                    pearl_ui_kit::t(pearl_ui_kit::Key::ErrAddressRequired),
+                    kordwin_ui_kit::t(kordwin_ui_kit::Key::ErrAddressRequired),
                 ));
             }
             let port_ok = self
@@ -135,13 +135,13 @@ impl NetworkForm {
             if !port_ok {
                 errs.push(FieldError::new(
                     FormField::Port,
-                    pearl_ui_kit::t(pearl_ui_kit::Key::ErrPortInvalid),
+                    kordwin_ui_kit::t(kordwin_ui_kit::Key::ErrPortInvalid),
                 ));
             }
             if self.auth_on && self.username.trim().is_empty() {
                 errs.push(FieldError::new(
                     FormField::Username,
-                    pearl_ui_kit::t(pearl_ui_kit::Key::ErrUsernameRequired),
+                    kordwin_ui_kit::t(kordwin_ui_kit::Key::ErrUsernameRequired),
                 ));
             }
         }
@@ -181,14 +181,14 @@ impl NetworkForm {
                 url: None,
                 auth: None,
                 rules: self.rules.clone(),
-                timeout_ms: pearl_proxy::DEFAULT_TIMEOUT_MS,
+                timeout_ms: kordwin_proxy::DEFAULT_TIMEOUT_MS,
                 allow_direct_fallback: false,
             }),
             ProxyMode::Manual => {
                 let port: u16 = self.port.trim().parse().map_err(|_| {
                     FieldError::new(
                         FormField::Port,
-                        pearl_ui_kit::t(pearl_ui_kit::Key::ErrPortInvalid),
+                        kordwin_ui_kit::t(kordwin_ui_kit::Key::ErrPortInvalid),
                     )
                 })?;
                 let host = self.host.trim();
@@ -236,12 +236,12 @@ impl NetworkForm {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pearl_core::cred::LinuxFileStore;
-    use pearl_proxy::ProxyConfigDoc;
+    use kordwin_core::cred::LinuxFileStore;
+    use kordwin_proxy::ProxyConfigDoc;
 
     fn temp_store(tag: &str) -> (std::path::PathBuf, LinuxFileStore) {
         let dir = std::env::temp_dir().join(format!(
-            "pearl-form-{tag}-{}-{}",
+            "kordwin-form-{tag}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

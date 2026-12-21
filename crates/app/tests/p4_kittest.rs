@@ -5,11 +5,11 @@
 //! - D23-3: G2 screenshot defect regressions (①–⑦).
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
-use pearl_app::boot;
-use pearl_app::shell::{Route, SettingsTab};
-use pearl_app::ui::PearlUi;
-use pearl_engine::queue::{PlayerEvent, QueueOp, TrackRef};
-use pearl_ui_kit::tokens::{FlatReason, GlassMode, ThemeId, ThemeState};
+use kordwin_app::boot;
+use kordwin_app::shell::{Route, SettingsTab};
+use kordwin_app::ui::KordwinUi;
+use kordwin_engine::queue::{PlayerEvent, QueueOp, TrackRef};
+use kordwin_ui_kit::tokens::{FlatReason, GlassMode, ThemeId, ThemeState};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -17,7 +17,7 @@ const SEARCH_FIXTURE: &str = include_str!("../../ytm-api/tests/fixtures/search.j
 
 fn temp_dir(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!(
-        "pearl-p4-{tag}-{}-{}",
+        "kordwin-p4-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -28,23 +28,23 @@ fn temp_dir(tag: &str) -> PathBuf {
     p
 }
 
-fn make_ui(dir: &Path) -> PearlUi {
-    std::env::set_var("PEARL_DISABLE_LOGIN_WINDOW", "1");
+fn make_ui(dir: &Path) -> KordwinUi {
+    std::env::set_var("KORDWIN_DISABLE_LOGIN_WINDOW", "1");
     if let Some(s) = &boot::boot(dir.to_path_buf()).store {
         let _ = s.set(boot::WELCOME_DONE_KEY, "1");
     }
     let b = boot::boot(dir.to_path_buf());
-    let mut ui = PearlUi::new_headless(b, Instant::now());
+    let mut ui = KordwinUi::new_headless(b, Instant::now());
     ui.show_welcome = false;
     ui
 }
 
-fn harness_for(ui: PearlUi) -> Harness<'static, PearlUi> {
+fn harness_for(ui: KordwinUi) -> Harness<'static, KordwinUi> {
     let mut font_installed = false;
     Harness::new_state(
-        move |ctx, u: &mut PearlUi| {
+        move |ctx, u: &mut KordwinUi| {
             if !font_installed {
-                font_installed = pearl_ui_kit::fonts::install_cjk_font(ctx);
+                font_installed = kordwin_ui_kit::fonts::install_cjk_font(ctx);
             }
             u.ui(ctx)
         },
@@ -57,9 +57,9 @@ fn tr(id: &str) -> TrackRef {
 }
 
 fn wait_for(
-    harness: &mut Harness<'static, PearlUi>,
+    harness: &mut Harness<'static, KordwinUi>,
     max_steps: usize,
-    cond: impl Fn(&PearlUi) -> bool,
+    cond: impl Fn(&KordwinUi) -> bool,
 ) -> usize {
     let mut steps = 0;
     loop {
@@ -101,7 +101,7 @@ fn theme_four_tiers_switch_apply_and_persist() {
     assert_eq!(harness.state().theme.id, ThemeId::Light);
     assert_eq!(
         harness.state().theme.palette(),
-        pearl_ui_kit::tokens::Palette::light()
+        kordwin_ui_kit::tokens::Palette::light()
     );
     // 高对比.
     harness.get_by_label("高对比").click();
@@ -109,7 +109,7 @@ fn theme_four_tiers_switch_apply_and_persist() {
     assert_eq!(harness.state().theme.id, ThemeId::HighContrast);
     assert_eq!(
         harness.state().theme.palette(),
-        pearl_ui_kit::tokens::Palette::high_contrast()
+        kordwin_ui_kit::tokens::Palette::high_contrast()
     );
     // ReducedMotion overlay stacks on top of the tier.
     harness.get_by_label("减少动态").click();
@@ -119,15 +119,15 @@ fn theme_four_tiers_switch_apply_and_persist() {
     // Back to Light and persist check via Store (no second instance lock).
     harness.get_by_label("亮色").click();
     harness.run();
-    let db = dir.join("pearl.db");
+    let db = dir.join("kordwin.db");
     let steps = wait_for(&mut harness, 200, |_| {
-        pearl_store::Store::open(&db)
+        kordwin_store::Store::open(&db)
             .ok()
             .and_then(|s| s.get(boot::THEME_STATE_KEY).ok().flatten())
             .map(|raw| raw.contains("Light") && raw.contains("\"reduced_motion\":true"))
             .unwrap_or(false)
     });
-    let raw = pearl_store::Store::open(&db)
+    let raw = kordwin_store::Store::open(&db)
         .unwrap()
         .get(boot::THEME_STATE_KEY)
         .unwrap()
@@ -143,7 +143,7 @@ fn theme_four_tiers_switch_apply_and_persist() {
     // Fresh boot from the same data dir restores the persisted theme.
     let dir = temp_dir("theme-reboot");
     {
-        let s = pearl_store::Store::open(&dir.join("pearl.db")).unwrap();
+        let s = kordwin_store::Store::open(&dir.join("kordwin.db")).unwrap();
         boot::boot(dir.clone()); // ensures migrations exist
         s.set(
             boot::THEME_STATE_KEY,
@@ -237,9 +237,9 @@ fn now_playing_three_states_lyrics_and_queue() {
     let dir = temp_dir("np");
     let mut ui = make_ui(&dir);
     // Plain MockBackend (no auto-handoff) so the loading state is deterministic.
-    ui.player = pearl_engine::PlayerController::new(
-        Box::new(pearl_engine::backend::MockBackend::new()),
-        pearl_core::events::EventBus::new(),
+    ui.player = kordwin_engine::PlayerController::new(
+        Box::new(kordwin_engine::backend::MockBackend::new()),
+        kordwin_core::events::EventBus::new(),
     );
     ui.player
         .handle_op(QueueOp::Enqueue(vec![tr("v1"), tr("v2")]))
@@ -313,12 +313,12 @@ fn keyboard_full_chain_search_play_next_settings() {
     harness
         .input_mut()
         .events
-        .push(egui::Event::Text("pearl".into()));
+        .push(egui::Event::Text("kordwin".into()));
     harness.step();
-    assert_eq!(harness.state().search_text, "pearl");
+    assert_eq!(harness.state().search_text, "kordwin");
     harness.press_key(egui::Key::Enter);
     harness.step();
-    assert_eq!(harness.state().search.input, "pearl");
+    assert_eq!(harness.state().search.input, "kordwin");
     // Inject offline fixture results for the query (sandbox has no network).
     let raw: serde_json::Value = serde_json::from_str(SEARCH_FIXTURE).unwrap();
     let res = ytm_api::parse::parse_search(&raw);
@@ -328,7 +328,7 @@ fn keyboard_full_chain_search_play_next_settings() {
         s.search.debounce_at = None;
         s.search.loading = false;
         s.search.error = None;
-        s.search.active_query = "pearl".into();
+        s.search.active_query = "kordwin".into();
         s.search.results = Some(res);
     }
     harness.run();
@@ -398,13 +398,13 @@ fn space_toggles_play_pause_when_not_in_text_input() {
     harness.run_steps(5);
     assert_eq!(
         harness.state().player.state(),
-        pearl_engine::queue::QueueState::Playing
+        kordwin_engine::queue::QueueState::Playing
     );
     harness.press_key(egui::Key::Space);
     harness.run_steps(5);
     assert_eq!(
         harness.state().player.state(),
-        pearl_engine::queue::QueueState::Paused,
+        kordwin_engine::queue::QueueState::Paused,
         "Space toggles play/pause when no text input/widget has focus"
     );
     println!("P4B_SPACE play_pause=PASS");
@@ -449,7 +449,7 @@ fn focus_ring_is_visible_on_focused_widget() {
     // Pure style assertion: focused widgets resolve to `active` visuals whose
     // bg_stroke is a ≥2px focus_ring stroke (P4-B accessibility).
     let ctx = egui::Context::default();
-    pearl_ui_kit::tokens::set_theme(
+    kordwin_ui_kit::tokens::set_theme(
         &ctx,
         ThemeState {
             id: ThemeId::Light,
@@ -460,7 +460,7 @@ fn focus_ring_is_visible_on_focused_widget() {
     assert!(v.widgets.active.bg_stroke.width >= 2.0);
     assert_eq!(
         v.widgets.active.bg_stroke.color,
-        pearl_ui_kit::tokens::Palette::light().focus_ring
+        kordwin_ui_kit::tokens::Palette::light().focus_ring
     );
     assert!(v.selection.stroke.width >= 2.0);
 
@@ -488,9 +488,9 @@ fn d23_3_defects_regressions_home() {
     let mut harness = harness_for(ui);
     harness.run();
     // ① 左下角版本/阶段标签：当前阶段 + 构建标识，不再是 P1。
-    let ver = pearl_app::version_label();
-    assert_eq!(pearl_app::APP_STAGE, "P5-R3");
-    assert!(ver.starts_with("v0.1.0 · P5-R3 · "), "ver={ver}");
+    let ver = kordwin_app::version_label();
+    assert_eq!(kordwin_app::APP_STAGE, "P5-R4");
+    assert!(ver.starts_with("Kordwin v0.1.0 · P5-R4 · "), "ver={ver}");
     let hash = ver.rsplit(" · ").next().unwrap_or("");
     assert!(
         hash.len() >= 7 && hash.chars().all(|c| c.is_ascii_hexdigit()),
@@ -532,8 +532,9 @@ fn d23_3_defects_regressions_home() {
         );
     }
     // ④ 状态胶囊：本地 → 全失败时显示 离线/Degraded。
-    harness.state_mut().network =
-        pearl_core::state::NetworkState::degraded(pearl_core::state::StatusReason::AllProbesFailed);
+    harness.state_mut().network = kordwin_core::state::NetworkState::degraded(
+        kordwin_core::state::StatusReason::AllProbesFailed,
+    );
     harness.run();
     assert!(harness.query_by_label("离线").is_some());
     assert!(harness.query_by_label("本地").is_none());
@@ -546,7 +547,7 @@ fn d23_3_defects_regressions_home() {
 fn d23_3_defects_regressions_network_page() {
     let dir = temp_dir("d233net");
     let mut ui = make_ui(&dir);
-    let mk = |name: &'static str| pearl_proxy::TargetResult {
+    let mk = |name: &'static str| kordwin_proxy::TargetResult {
         name,
         host: "music.youtube.com".into(),
         via_proxy: true,
@@ -556,13 +557,13 @@ fn d23_3_defects_regressions_network_page() {
         http_status: None,
         total_ms: 3000,
         ok: false,
-        failure: Some(pearl_proxy::FailureKind::Timeout),
+        failure: Some(kordwin_proxy::FailureKind::Timeout),
         detail: String::new(),
         reason_zh: "连接超时或连接失败：目标或代理在限定时间内没有响应。".into(),
         suggestion_zh:
             "检查代理是否在运行、地址与端口是否一致；也可以先切换到「跟随系统」或直连再试。".into(),
     };
-    ui.diagnostics = Some(pearl_proxy::DiagnosisReport {
+    ui.diagnostics = Some(kordwin_proxy::DiagnosisReport {
         targets: vec![mk("main"), mk("backup"), mk("probe-3")],
         timeout_ms: 3000,
     });
@@ -597,12 +598,12 @@ fn d23_3_defects_regressions_network_page() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Visual evidence (run with `UPDATE_SNAPSHOTS=1 cargo test -p pearl-app --test p4_kittest -- --ignored`).
+/// Visual evidence (run with `UPDATE_SNAPSHOTS=1 cargo test -p kordwin-app --test p4_kittest -- --ignored`).
 #[test]
 #[ignore]
 fn snapshot_p4_states() {
     // Pin the build id so committed snapshots do not churn on every commit.
-    std::env::set_var("PEARL_SNAPSHOT_BUILD_ID", "0000000");
+    std::env::set_var("KORDWIN_SNAPSHOT_BUILD_ID", "0000000");
     // Focus ring on a focused sidebar button.
     let dir = temp_dir("snap-focus");
     let ui = make_ui(&dir);

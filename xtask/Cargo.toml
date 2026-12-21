@@ -6,6 +6,6 @@ license.workspace = true
 publish = false
 
 [dependencies]
-pearl-core = { path = "../crates/core" }
+kordwin-core = { path = "../crates/core" }
 ring.workspace = true
 serde_json.workspace = true

@@ -206,11 +206,11 @@ mod win {
         sender: std::sync::mpsc::Sender<PumpEvent>,
     ) -> Result<std::thread::JoinHandle<()>> {
         std::thread::Builder::new()
-            .name("pearl-tray-hotkey".into())
+            .name("kordwin-tray-hotkey".into())
             .spawn(move || {
                 unsafe {
                     let hinstance = GetModuleHandleW(core::ptr::null());
-                    let class_name: Vec<u16> = "PearlTrayHotkey\0".encode_utf16().collect();
+                    let class_name: Vec<u16> = "KordwinTrayHotkey\0".encode_utf16().collect();
                     let wc = WNDCLASSW {
                         style: 0,
                         lpfnWndProc: Some(wnd_proc),
@@ -241,7 +241,7 @@ mod win {
                         let _ = sender.send(PumpEvent::Closed);
                         return;
                     }
-                    let _ = add_tray_icon(hwnd, "Pearl");
+                    let _ = add_tray_icon(hwnd, "Kordwin");
                     // Store the sender in the window user data for wnd_proc.
                     let raw = Box::into_raw(Box::new(sender));
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);

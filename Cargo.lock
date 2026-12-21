@@ -2594,6 +2594,138 @@ dependencies = [
 ]
 
 [[package]]
+name = "kordwin-app"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "eframe",
+ "egui",
+ "egui_kittest",
+ "image",
+ "kordwin-core",
+ "kordwin-engine",
+ "kordwin-platform-win",
+ "kordwin-proxy",
+ "kordwin-store",
+ "kordwin-ui-kit",
+ "kordwin-ytm-auth",
+ "log",
+ "raw-window-handle",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "url",
+ "ytm-api",
+]
+
+[[package]]
+name = "kordwin-audio"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "log",
+ "symphonia",
+ "windows 0.58.0",
+]
+
+[[package]]
+name = "kordwin-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "fs2",
+ "log",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
+name = "kordwin-engine"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "gtk",
+ "kordwin-audio",
+ "kordwin-core",
+ "kordwin-proxy",
+ "log",
+ "serde",
+ "serde_json",
+ "tao",
+ "tokio",
+ "url",
+ "wry",
+]
+
+[[package]]
+name = "kordwin-platform-win"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "kordwin-core",
+ "kordwin-proxy",
+ "serde",
+ "windows 0.58.0",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "kordwin-proxy"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "kordwin-core",
+ "log",
+ "reqwest",
+ "rustls",
+ "rustls-native-certs",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "url",
+]
+
+[[package]]
+name = "kordwin-store"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rusqlite",
+]
+
+[[package]]
+name = "kordwin-ui-kit"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "kordwin-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "kordwin-ytm-auth"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "gtk",
+ "log",
+ "serde",
+ "serde_json",
+ "sha1",
+ "tao",
+ "windows-sys 0.59.0",
+ "wry",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3435,138 +3567,6 @@ name = "paste"
 version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
-
-[[package]]
-name = "pearl-app"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "eframe",
- "egui",
- "egui_kittest",
- "image",
- "log",
- "pearl-core",
- "pearl-engine",
- "pearl-platform-win",
- "pearl-proxy",
- "pearl-store",
- "pearl-ui-kit",
- "pearl-ytm-auth",
- "raw-window-handle",
- "ring",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
- "url",
- "ytm-api",
-]
-
-[[package]]
-name = "pearl-audio"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "log",
- "symphonia",
- "windows 0.58.0",
-]
-
-[[package]]
-name = "pearl-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "flate2",
- "fs2",
- "log",
- "ring",
- "serde",
- "serde_json",
- "sha2 0.10.9",
-]
-
-[[package]]
-name = "pearl-engine"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "gtk",
- "log",
- "pearl-audio",
- "pearl-core",
- "pearl-proxy",
- "serde",
- "serde_json",
- "tao",
- "tokio",
- "url",
- "wry",
-]
-
-[[package]]
-name = "pearl-platform-win"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "pearl-core",
- "pearl-proxy",
- "serde",
- "windows 0.58.0",
- "windows-sys 0.59.0",
-]
-
-[[package]]
-name = "pearl-proxy"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "log",
- "pearl-core",
- "reqwest",
- "rustls",
- "rustls-native-certs",
- "serde",
- "serde_json",
- "tokio",
- "tokio-rustls",
- "url",
-]
-
-[[package]]
-name = "pearl-store"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "rusqlite",
-]
-
-[[package]]
-name = "pearl-ui-kit"
-version = "0.1.0"
-dependencies = [
- "egui",
- "pearl-core",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "pearl-ytm-auth"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "gtk",
- "log",
- "serde",
- "serde_json",
- "sha1",
- "tao",
- "windows-sys 0.59.0",
- "wry",
-]
 
 [[package]]
 name = "percent-encoding"
@@ -6270,7 +6270,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 name = "xtask"
 version = "0.1.0"
 dependencies = [
- "pearl-core",
+ "kordwin-core",
  "ring",
  "serde_json",
 ]
@@ -6303,11 +6303,11 @@ name = "ytm-api"
 version = "0.1.0"
 dependencies = [
  "image",
+ "kordwin-core",
+ "kordwin-proxy",
+ "kordwin-store",
+ "kordwin-ytm-auth",
  "log",
- "pearl-core",
- "pearl-proxy",
- "pearl-store",
- "pearl-ytm-auth",
  "serde",
  "serde_json",
  "sha2 0.10.9",

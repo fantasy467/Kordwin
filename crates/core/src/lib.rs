@@ -1,4 +1,4 @@
-//! Pearl core: platform-agnostic paths, state machine, credential store and local logging.
+//! Kordwin core: platform-agnostic paths, state machine, credential store and local logging.
 
 pub mod cred;
 pub mod events;

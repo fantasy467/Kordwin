@@ -3,17 +3,17 @@
 //! threads / fds / breaker counters every 30s. Panic-free + rotating logs are
 //! asserted from the report JSON. Real-device 2h run stays in G2 (D21-4).
 //!
-//! Run: cargo run --example p3h_soak -p pearl-engine
-//! (duration in seconds via PEARL_SOAK_SECS, default 7200).
+//! Run: cargo run --example p3h_soak -p kordwin-engine
+//! (duration in seconds via KORDWIN_SOAK_SECS, default 7200).
 
 use std::time::{Duration, Instant};
 
-use pearl_core::events::EventBus;
-use pearl_core::logging::RollingLogger;
-use pearl_engine::backend::MockBackend;
-use pearl_engine::dual::DualChannel;
-use pearl_engine::native::NativeBackend;
-use pearl_engine::queue::{QueueOp, TrackRef};
+use kordwin_core::events::EventBus;
+use kordwin_core::logging::RollingLogger;
+use kordwin_engine::backend::MockBackend;
+use kordwin_engine::dual::DualChannel;
+use kordwin_engine::native::NativeBackend;
+use kordwin_engine::queue::{QueueOp, TrackRef};
 
 fn read_status_u64(key: &str) -> u64 {
     let data = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
@@ -37,15 +37,16 @@ fn fd_count() -> usize {
 }
 
 fn main() -> std::io::Result<()> {
-    let secs: u64 = std::env::var("PEARL_SOAK_SECS")
+    let secs: u64 = std::env::var("KORDWIN_SOAK_SECS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(7200);
-    let log_dir = std::env::var("PEARL_SOAK_LOGDIR").unwrap_or_else(|_| "/tmp/pearl-soak".into());
+    let log_dir =
+        std::env::var("KORDWIN_SOAK_LOGDIR").unwrap_or_else(|_| "/tmp/kordwin-soak".into());
     std::fs::create_dir_all(&log_dir).unwrap();
     let logger = RollingLogger::new(
         std::path::Path::new(&log_dir),
-        "pearl.log",
+        "kordwin.log",
         1_000_000,
         3,
         log::LevelFilter::Info,
@@ -58,7 +59,7 @@ fn main() -> std::io::Result<()> {
         Box::new(NativeBackend::new_unconfigured()),
         Box::new(MockBackend::demo()),
     );
-    let mut ctrl = pearl_engine::PlayerController::new(Box::new(dual), EventBus::new());
+    let mut ctrl = kordwin_engine::PlayerController::new(Box::new(dual), EventBus::new());
 
     // 400-track queue (large enough that sequential switching never ends).
     let tracks: Vec<TrackRef> = (0..400)

@@ -7,7 +7,7 @@ use std::sync::Mutex;
 const DEFAULT_MAX_BYTES: u64 = 1_000_000;
 const DEFAULT_KEEP: usize = 3;
 
-/// Small rolling file logger: `<log_dir>/pearl.log`, rotated by size, keep N backups.
+/// Small rolling file logger: `<log_dir>/kordwin.log`, rotated by size, keep N backups.
 pub struct RollingLogger {
     log_dir: PathBuf,
     file_name: String,
@@ -49,7 +49,7 @@ impl RollingLogger {
     pub fn default_in(log_dir: &Path, filter: LevelFilter) -> std::io::Result<Self> {
         Self::new(
             log_dir,
-            "pearl.log",
+            "kordwin.log",
             DEFAULT_MAX_BYTES,
             DEFAULT_KEEP,
             filter,
@@ -61,7 +61,7 @@ impl RollingLogger {
     }
 
     fn rotate_locked(&self, st: &mut FileState) {
-        // pearl.log -> .1 -> .2 ... keep N backups
+        // kordwin.log -> .1 -> .2 ... keep N backups
         let base = self.log_dir.join(&self.file_name);
         let backup = |i: usize| self.log_dir.join(format!("{}.{}", self.file_name, i));
         let _ = std::fs::remove_file(backup(self.keep));
@@ -110,7 +110,7 @@ impl RollingLogger {
     }
 
     fn target_enabled(&self, level: Level, target: &str) -> bool {
-        if self.quiet_third_party && !target.starts_with("pearl") {
+        if self.quiet_third_party && !target.starts_with("kordwin") {
             level <= Level::Error
         } else {
             level <= self.filter
@@ -136,7 +136,7 @@ impl Log for RollingLogger {
     }
 }
 
-/// Parse a simple RUST_LOG-ish spec (`info`, `debug`, `pearl_proxy=debug`, default `info`).
+/// Parse a simple RUST_LOG-ish spec (`info`, `debug`, `kordwin_proxy=debug`, default `info`).
 pub fn parse_level_filter(spec: Option<&str>) -> LevelFilter {
     let Some(spec) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
         return LevelFilter::Info;
@@ -216,7 +216,7 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
-            "pearl-log-{tag}-{}-{}",
+            "kordwin-log-{tag}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -230,20 +230,20 @@ mod tests {
     #[test]
     fn writes_and_rotates_keeping_three() {
         let dir = temp_dir("rot");
-        let logger = RollingLogger::new(&dir, "pearl.log", 200, 3, LevelFilter::Trace).unwrap();
+        let logger = RollingLogger::new(&dir, "kordwin.log", 200, 3, LevelFilter::Trace).unwrap();
         for i in 0..60 {
             logger.write_line(
                 Level::Info,
-                "pearl_test",
+                "kordwin_test",
                 &format!("line-{i:03} padding-padding-padding"),
             );
         }
-        assert!(dir.join("pearl.log").exists());
-        assert!(dir.join("pearl.log.1").exists());
-        assert!(dir.join("pearl.log.2").exists());
-        assert!(dir.join("pearl.log.3").exists());
-        assert!(!dir.join("pearl.log.4").exists());
-        let current = std::fs::read_to_string(dir.join("pearl.log")).unwrap();
+        assert!(dir.join("kordwin.log").exists());
+        assert!(dir.join("kordwin.log.1").exists());
+        assert!(dir.join("kordwin.log.2").exists());
+        assert!(dir.join("kordwin.log.3").exists());
+        assert!(!dir.join("kordwin.log.4").exists());
+        let current = std::fs::read_to_string(dir.join("kordwin.log")).unwrap();
         assert!(current.len() <= 200 + 80);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -253,11 +253,11 @@ mod tests {
         assert_eq!(parse_level_filter(None), LevelFilter::Info);
         assert_eq!(parse_level_filter(Some("debug")), LevelFilter::Debug);
         assert_eq!(
-            parse_level_filter(Some("pearl_proxy=warn")),
+            parse_level_filter(Some("kordwin_proxy=warn")),
             LevelFilter::Warn
         );
         assert_eq!(
-            parse_level_filter(Some("pearl_proxy=trace,info")),
+            parse_level_filter(Some("kordwin_proxy=trace,info")),
             LevelFilter::Trace
         );
         assert_eq!(parse_level_filter(Some("off")), LevelFilter::Off);

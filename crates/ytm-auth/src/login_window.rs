@@ -34,7 +34,7 @@ pub struct LoginOptions {
 impl Default for LoginOptions {
     fn default() -> Self {
         Self {
-            title: "Pearl 登录".to_string(),
+            title: "Kordwin 登录".to_string(),
             auto_close_secs: 20,
             show_window: true,
         }
@@ -47,11 +47,11 @@ impl Default for LoginOptions {
 /// it is never written to logs/reports (the report greps for the sentinel and
 /// must see 0 hits — so this page uses a neutral value, not the sentinel).
 pub fn fixture_login_html() -> String {
-    r#"<!doctype html><html><head><meta charset="utf-8"><title>Pearl Fixture Login</title>
+    r#"<!doctype html><html><head><meta charset="utf-8"><title>Kordwin Fixture Login</title>
 <style>body{font-family:sans-serif;background:#121212;color:#eee;padding:32px}
 button{background:#f03;color:#fff;border:0;padding:12px 24px;font-size:16px;border-radius:6px;cursor:pointer}</style>
-</head><body><h2>Pearl 本地登录 fixture</h2>
-<p>这是沙箱测试页：点击按钮模拟登录完成，导出 Cookie 到 Pearl。</p>
+</head><body><h2>Kordwin 本地登录 fixture</h2>
+<p>这是沙箱测试页：点击按钮模拟登录完成，导出 Cookie 到 Kordwin。</p>
 <button id="login">模拟登录完成</button>
 <script>
 function done(){
@@ -162,7 +162,7 @@ pub fn run_login_window<S: CookieStore + 'static>(
         .build(&event_loop)
         .map_err(|e| anyhow!("window build failed: {e}"))?;
 
-    let user_data = std::env::temp_dir().join("pearl-login-wv");
+    let user_data = std::env::temp_dir().join("kordwin-login-wv");
     let _ = std::fs::create_dir_all(&user_data);
     let mut web_context = WebContext::new(Some(user_data));
 

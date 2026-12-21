@@ -3,7 +3,7 @@
 //! (ProxyEnable / ProxyServer / ProxyOverride / AutoConfigURL) and evaluates PAC via
 //! `WinHttpGetProxyForUrl`. Windows code is cross-compiled in the sandbox, not run here.
 
-use pearl_proxy::SystemProxySnapshot;
+use kordwin_proxy::SystemProxySnapshot;
 
 #[cfg(not(windows))]
 pub fn platform_snapshot() -> SystemProxySnapshot {
@@ -131,7 +131,7 @@ mod imp {
 
     /// Evaluate a PAC file URL for a target URL via WinHTTP.
     pub fn winhttp_get_proxy_for_url(pac_url: &str, target_url: &str) -> Option<String> {
-        let agent = wide("Pearl");
+        let agent = wide("Kordwin");
         let session = unsafe {
             WinHttpOpen(
                 agent.as_ptr(),

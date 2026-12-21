@@ -1,10 +1,10 @@
 //! P2-G: library page three states + relogin flow (kittest).
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
-use pearl_app::boot;
-use pearl_app::shell::Route;
-use pearl_app::ui::PearlUi;
-use pearl_ytm_auth::{CookieStore, SessionState};
+use kordwin_app::boot;
+use kordwin_app::shell::Route;
+use kordwin_app::ui::KordwinUi;
+use kordwin_ytm_auth::{CookieStore, SessionState};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use ytm_api::parse::parse_library;
@@ -13,7 +13,7 @@ const LIBRARY_FIXTURE: &str = include_str!("../../ytm-api/tests/fixtures/library
 
 fn temp_dir(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!(
-        "pearl-lib-{tag}-{}-{}",
+        "kordwin-lib-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -24,15 +24,15 @@ fn temp_dir(tag: &str) -> PathBuf {
     p
 }
 
-fn make_ui(dir: &Path) -> PearlUi {
+fn make_ui(dir: &Path) -> KordwinUi {
     // Disable the child-process login window (current_exe is the test runner).
-    std::env::set_var("PEARL_DISABLE_LOGIN_WINDOW", "1");
+    std::env::set_var("KORDWIN_DISABLE_LOGIN_WINDOW", "1");
     // welcome.done so the app shows pages directly (no welcome overlay).
     if let Some(s) = &boot::boot(dir.to_path_buf()).store {
         let _ = s.set(boot::WELCOME_DONE_KEY, "1");
     }
     let b = boot::boot(dir.to_path_buf());
-    let mut ui = PearlUi::new_headless(b, Instant::now());
+    let mut ui = KordwinUi::new_headless(b, Instant::now());
     ui.show_welcome = false;
     ui
 }
@@ -42,14 +42,14 @@ fn sample_library() -> ytm_api::LibraryPage {
     parse_library(&v)
 }
 
-fn harness_for(ui: PearlUi) -> Harness<'static, PearlUi> {
+fn harness_for(ui: KordwinUi) -> Harness<'static, KordwinUi> {
     // Install the CJK font on the first frame so snapshot PNGs render
     // Chinese text (the standalone TestRenderer has no CJK default font).
     let mut font_installed = false;
     Harness::new_state(
-        move |ctx, u: &mut PearlUi| {
+        move |ctx, u: &mut KordwinUi| {
             if !font_installed {
-                font_installed = pearl_ui_kit::fonts::install_cjk_font(ctx);
+                font_installed = kordwin_ui_kit::fonts::install_cjk_font(ctx);
             }
             u.ui(ctx)
         },
@@ -118,8 +118,8 @@ fn relogin_click_restores_authenticated_session() {
     let dir = temp_dir("relogin");
     // Write a usable session into the cookie store first (simulates a
     // completed login window run; value is a neutral fixture string).
-    let store = pearl_ytm_auth::LinuxCookieStore::new(&dir);
-    let mut jar = pearl_ytm_auth::CookieJar::new();
+    let store = kordwin_ytm_auth::LinuxCookieStore::new(&dir);
+    let mut jar = kordwin_ytm_auth::CookieJar::new();
     let now = 1_700_000_000i64;
     jar.merge_set_cookie(
         "SAPISID_FIXTURE=fixture_relogin_value; Domain=music.youtube.com; Path=/",
@@ -158,7 +158,7 @@ fn relogin_click_restores_authenticated_session() {
 #[ignore]
 fn snapshot_library_states() {
     // Pin the build id so committed snapshots do not churn on every commit.
-    std::env::set_var("PEARL_SNAPSHOT_BUILD_ID", "0000000");
+    std::env::set_var("KORDWIN_SNAPSHOT_BUILD_ID", "0000000");
     // Anonymous: login card.
     let dir = temp_dir("snap-anon");
     let mut ui = make_ui(&dir);

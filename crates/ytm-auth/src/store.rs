@@ -1,6 +1,6 @@
 //! `CookieStore` trait with platform implementations.
 //! Linux/dev: `<data_dir>/auth/cookies.json`, mode 0600.
-//! Windows: `%LOCALAPPDATA%\Pearl\auth\cookies.bin`, DPAPI-encrypted
+//! Windows: `%LOCALAPPDATA%\Kordwin\auth\cookies.bin`, DPAPI-encrypted
 //! (`CryptProtectData`/`CryptUnprotectData`) — not Credential Manager (its
 //! 2560-byte single-entry limit cannot hold a full jar).
 
@@ -92,13 +92,13 @@ pub struct WindowsDpapiStore {
 
 #[cfg(windows)]
 impl WindowsDpapiStore {
-    /// `%LOCALAPPDATA%\Pearl\auth\cookies.bin`
+    /// `%LOCALAPPDATA%\Kordwin\auth\cookies.bin`
     pub fn new() -> Result<Self> {
         let base = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .ok_or_else(|| anyhow!("LOCALAPPDATA not set"))?;
         Ok(Self {
-            path: base.join("Pearl").join("auth").join("cookies.bin"),
+            path: base.join("Kordwin").join("auth").join("cookies.bin"),
         })
     }
 
@@ -214,7 +214,7 @@ fn dpapi_unprotect(blob: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Construct the default store for the current platform at a given data dir.
-/// On Windows the data dir is ignored in favor of `%LOCALAPPDATA%\Pearl` per
+/// On Windows the data dir is ignored in favor of `%LOCALAPPDATA%\Kordwin` per
 /// task spec (portable data dirs still get a Linux-style JSON store only on
 /// non-Windows).
 pub fn default_store(data_dir: &Path) -> Result<Box<dyn CookieStore>> {
@@ -235,7 +235,7 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
-            "pearl-authstore-{tag}-{}-{}",
+            "kordwin-authstore-{tag}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

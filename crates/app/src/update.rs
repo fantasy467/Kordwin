@@ -6,12 +6,12 @@
 //! Trust anchor: [`UPDATE_PUBLIC_KEY_HEX`] is embedded in the binary; the
 //! signing private key never lives in the repository (sandbox-only, chmod 600).
 
-use pearl_core::update::{
+use kordwin_core::update::{
     decide_version, sha256_hex, verify_manifest_with_key, UpdateError, UpdateManifest,
     VersionDecision,
 };
-use pearl_proxy::Egress;
-use pearl_ui_kit::i18n::Key;
+use kordwin_proxy::Egress;
+use kordwin_ui_kit::i18n::Key;
 use std::path::{Path, PathBuf};
 
 /// Ed25519 public key (32 bytes hex) embedded as the update trust anchor.
@@ -22,7 +22,7 @@ pub const UPDATE_PUBLIC_KEY_FINGERPRINT: &str =
     "85abfc05a7d83b905bc2ba42d6676ef5bbad3697c80c4f3f0bf734620e129418";
 
 /// Environment variable overriding the feed URL (highest precedence).
-pub const FEED_URL_ENV: &str = "PEARL_UPDATE_FEED_URL";
+pub const FEED_URL_ENV: &str = "KORDWIN_UPDATE_FEED_URL";
 /// Store kv key holding a user-configured feed URL.
 pub const KV_FEED_URL: &str = "update.feed_url";
 /// Store kv key for the "auto check on startup" switch ("1" = on; default off).
@@ -173,7 +173,7 @@ pub fn resolve_feed_url_with(kv: Option<&str>, env: Option<&str>) -> Option<Stri
     env.and_then(pick).or_else(|| kv.and_then(pick))
 }
 
-/// Resolve the effective feed URL (`PEARL_UPDATE_FEED_URL` > `update.feed_url`).
+/// Resolve the effective feed URL (`KORDWIN_UPDATE_FEED_URL` > `update.feed_url`).
 pub fn resolve_feed_url(kv: Option<&str>) -> Option<String> {
     let env = std::env::var(FEED_URL_ENV).ok();
     resolve_feed_url_with(kv, env.as_deref())
@@ -294,7 +294,7 @@ pub fn installer_file_name(version: &str) -> String {
     } else {
         safe
     };
-    format!("pearl-setup-{safe}.exe")
+    format!("kordwin-setup-{safe}.exe")
 }
 
 /// Download the installer referenced by a verified manifest into `out_dir`
@@ -354,7 +354,7 @@ pub async fn download_update_to(
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    let actual = pearl_core::update::encode_hex(&hasher.finalize());
+    let actual = kordwin_core::update::encode_hex(&hasher.finalize());
     if actual != expected {
         let _ = std::fs::remove_file(&tmp);
         return Err(UpdateFailure::HashMismatch { expected, actual });
@@ -419,7 +419,7 @@ mod tests {
 
     #[test]
     fn embedded_public_key_is_32_bytes_and_fingerprint_matches() {
-        let pk = pearl_core::update::decode_hex(UPDATE_PUBLIC_KEY_HEX).unwrap();
+        let pk = kordwin_core::update::decode_hex(UPDATE_PUBLIC_KEY_HEX).unwrap();
         assert_eq!(pk.len(), 32);
         assert_eq!(sha256_hex(&pk), UPDATE_PUBLIC_KEY_FINGERPRINT);
         println!(
@@ -485,7 +485,7 @@ mod tests {
             UpdateErrorKind::Io,
         ];
         for k in kinds {
-            let zh = pearl_ui_kit::i18n::t(k.i18n_key());
+            let zh = kordwin_ui_kit::i18n::t(k.i18n_key());
             assert!(!zh.is_empty(), "empty zh for {k:?}");
             assert!(
                 zh.contains("下一步") || k == UpdateErrorKind::NotConfigured,
@@ -518,15 +518,15 @@ mod tests {
 
     #[test]
     fn installer_file_name_is_sanitized_and_launch_args_are_silent() {
-        assert_eq!(installer_file_name("0.2.0"), "pearl-setup-0.2.0.exe");
+        assert_eq!(installer_file_name("0.2.0"), "kordwin-setup-0.2.0.exe");
         let traversal = installer_file_name("../../evil/0.2.0");
-        assert_eq!(traversal, "pearl-setup-evil0.2.0.exe");
+        assert_eq!(traversal, "kordwin-setup-evil0.2.0.exe");
         assert!(!traversal.contains('/') && !traversal.contains(".."));
-        assert_eq!(installer_file_name(".."), "pearl-setup-unknown.exe");
+        assert_eq!(installer_file_name(".."), "kordwin-setup-unknown.exe");
         assert!(!installer_file_name("../../../x").contains('/'));
         assert!(!installer_file_name("a\\b").contains('\\'));
         assert_eq!(INSTALLER_SILENT_ARGS, ["/S"]);
-        let tmp = std::env::temp_dir().join(format!("pearl-upd-launch-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("kordwin-upd-launch-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
         let fake = tmp.join("setup.exe");
         std::fs::write(&fake, b"MZ").unwrap();

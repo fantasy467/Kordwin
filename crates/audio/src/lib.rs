@@ -1,4 +1,4 @@
-//! `pearl-audio` — P3-D audio pipeline: decode (symphonia) → PCM → sink.
+//! `kordwin-audio` — P3-D audio pipeline: decode (symphonia) → PCM → sink.
 //!
 //! - `sink`: `AudioSink` trait + `NullSink` (dev) + `WavSink` (pipeline
 //!   verification) + Windows Media Foundation sink (`#[cfg(windows)]`)

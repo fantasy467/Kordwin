@@ -1,16 +1,16 @@
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
-use pearl_app::boot;
-use pearl_app::form::FormField;
-use pearl_app::shell::{Route, SettingsTab};
-use pearl_app::ui::PearlUi;
-use pearl_proxy::{ProxyConfigDoc, ProxyMode};
+use kordwin_app::boot;
+use kordwin_app::form::FormField;
+use kordwin_app::shell::{Route, SettingsTab};
+use kordwin_app::ui::KordwinUi;
+use kordwin_proxy::{ProxyConfigDoc, ProxyMode};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!(
-        "pearl-ui-{tag}-{}-{}",
+        "kordwin-ui-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -21,17 +21,17 @@ fn temp_dir(tag: &str) -> PathBuf {
     p
 }
 
-fn make_ui(dir: &std::path::Path) -> PearlUi {
+fn make_ui(dir: &std::path::Path) -> KordwinUi {
     let b = boot::boot(dir.to_path_buf());
     assert!(b.instance_lock.is_some());
-    PearlUi::new_headless(b, Instant::now())
+    KordwinUi::new_headless(b, Instant::now())
 }
 
-fn harness_for(ui: PearlUi) -> Harness<'static, PearlUi> {
-    Harness::new_state(|ctx, ui: &mut PearlUi| ui.ui(ctx), ui)
+fn harness_for(ui: KordwinUi) -> Harness<'static, KordwinUi> {
+    Harness::new_state(|ctx, ui: &mut KordwinUi| ui.ui(ctx), ui)
 }
 
-fn set_field(harness: &mut Harness<'static, PearlUi>, label: &str, text: &str) {
+fn set_field(harness: &mut Harness<'static, KordwinUi>, label: &str, text: &str) {
     harness.get_by_label(label).focus();
     harness.press_key_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
     harness.run();
@@ -39,7 +39,7 @@ fn set_field(harness: &mut Harness<'static, PearlUi>, label: &str, text: &str) {
     harness.run();
 }
 
-fn wait_idle(harness: &mut Harness<'static, PearlUi>, max_steps: usize) -> usize {
+fn wait_idle(harness: &mut Harness<'static, KordwinUi>, max_steps: usize) -> usize {
     let mut steps = 0;
     loop {
         harness.step();
@@ -63,7 +63,7 @@ fn offline_first_launch_onboarding_and_skip_to_home() {
     let mut harness = harness_for(ui);
     harness.run();
     assert!(
-        harness.query_by_label("欢迎使用 Pearl").is_some(),
+        harness.query_by_label("欢迎使用 Kordwin").is_some(),
         "onboarding welcome title missing"
     );
     assert!(harness.query_by_label("中文").is_some());
@@ -71,7 +71,7 @@ fn offline_first_launch_onboarding_and_skip_to_home() {
     assert!(harness.query_by_label("下一步").is_some());
     assert!(harness.query_by_label("跳过引导，直接进入").is_some());
     println!(
-        "SNAPSHOT offline_first_launch labels=[欢迎使用 Pearl, 中文, English, 下一步, 跳过引导，直接进入] route={:?} show_welcome={}",
+        "SNAPSHOT offline_first_launch labels=[欢迎使用 Kordwin, 中文, English, 下一步, 跳过引导，直接进入] route={:?} show_welcome={}",
         harness.state().state.route(),
         harness.state().show_welcome
     );
@@ -87,7 +87,7 @@ fn offline_first_launch_onboarding_and_skip_to_home() {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         harness.step();
-        if let Ok(Some(v)) = pearl_store::Store::open(&dir.join("pearl.db"))
+        if let Ok(Some(v)) = kordwin_store::Store::open(&dir.join("kordwin.db"))
             .unwrap()
             .get("onboarded")
         {
@@ -169,7 +169,7 @@ fn fill_proxy_save_persist_and_reopen_consistent() {
     );
     drop(harness);
 
-    let store = pearl_store::Store::open(&dir.join("pearl.db")).unwrap();
+    let store = kordwin_store::Store::open(&dir.join("kordwin.db")).unwrap();
     let raw = store
         .get(boot::PROXY_CONFIG_KEY)
         .unwrap()
@@ -186,7 +186,7 @@ fn fill_proxy_save_persist_and_reopen_consistent() {
         .as_deref()
         .unwrap()
         .contains("127.0.0.1:18080"));
-    assert_eq!(doc.proxy.auth.as_ref().unwrap().target, "Pearl/proxy");
+    assert_eq!(doc.proxy.auth.as_ref().unwrap().target, "Kordwin/proxy");
     println!(
         "reopen: config matches, json_has_password=false, auth={:?}",
         doc.proxy.auth
@@ -218,7 +218,7 @@ fn validation_errors_are_inline_and_do_not_save() {
     assert!(harness.query_by_label("请填写代理地址").is_some());
     assert!(harness.query_by_label("端口必须在 1–65535 之间").is_some());
     assert!(harness.query_by_label("开启认证时必须填写用户名").is_some());
-    let store = pearl_store::Store::open(&dir.join("pearl.db")).unwrap();
+    let store = kordwin_store::Store::open(&dir.join("kordwin.db")).unwrap();
     assert!(
         store.get(boot::PROXY_CONFIG_KEY).unwrap().is_none(),
         "invalid form must not save"
@@ -276,7 +276,7 @@ fn offline_dead_port_flow_keeps_form_and_ui_responsive() {
         harness.step();
         steps += 1;
         let s = harness.state();
-        if s.network.status == pearl_core::state::NetworkStatus::Probing || s.pending_probe {
+        if s.network.status == kordwin_core::state::NetworkStatus::Probing || s.pending_probe {
             saw_probing = true;
         }
         if !s.pending_save && !s.pending_probe && s.diagnostics.is_some() {
@@ -296,12 +296,12 @@ fn offline_dead_port_flow_keeps_form_and_ui_responsive() {
     // D23-3④: 全部探测失败 = Degraded（离线），不再显示语义冲突的「本地」。
     assert_eq!(
         s.network.status,
-        pearl_core::state::NetworkStatus::Degraded,
+        kordwin_core::state::NetworkStatus::Degraded,
         "dead proxy => Degraded (offline)"
     );
     assert_eq!(
         s.network.reason,
-        pearl_core::state::StatusReason::AllProbesFailed
+        kordwin_core::state::StatusReason::AllProbesFailed
     );
     assert!(
         elapsed <= 8000,

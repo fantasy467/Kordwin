@@ -3,17 +3,17 @@
 //! Own integration-test binary: the UI language is process-global.
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
-use pearl_app::boot;
-use pearl_app::shell::{Route, SettingsTab};
-use pearl_app::ui::PearlUi;
-use pearl_engine::queue::{QueueOp, TrackRef};
-use pearl_ui_kit::tokens::{lang, set_lang, Lang};
+use kordwin_app::boot;
+use kordwin_app::shell::{Route, SettingsTab};
+use kordwin_app::ui::KordwinUi;
+use kordwin_engine::queue::{QueueOp, TrackRef};
+use kordwin_ui_kit::tokens::{lang, set_lang, Lang};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!(
-        "pearl-r2-i18n-{tag}-{}-{}",
+        "kordwin-r2-i18n-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -24,23 +24,23 @@ fn temp_dir(tag: &str) -> PathBuf {
     p
 }
 
-fn make_ui(dir: &Path) -> PearlUi {
-    std::env::set_var("PEARL_DISABLE_LOGIN_WINDOW", "1");
+fn make_ui(dir: &Path) -> KordwinUi {
+    std::env::set_var("KORDWIN_DISABLE_LOGIN_WINDOW", "1");
     if let Some(s) = &boot::boot(dir.to_path_buf()).store {
         let _ = s.set(boot::WELCOME_DONE_KEY, "1");
     }
     let b = boot::boot(dir.to_path_buf());
-    let mut ui = PearlUi::new_headless(b, Instant::now());
+    let mut ui = KordwinUi::new_headless(b, Instant::now());
     ui.show_welcome = false;
     ui
 }
 
-fn harness_for(ui: PearlUi) -> Harness<'static, PearlUi> {
+fn harness_for(ui: KordwinUi) -> Harness<'static, KordwinUi> {
     let mut font_installed = false;
     Harness::new_state(
-        move |ctx, u: &mut PearlUi| {
+        move |ctx, u: &mut KordwinUi| {
             if !font_installed {
-                font_installed = pearl_ui_kit::fonts::install_cjk_font(ctx);
+                font_installed = kordwin_ui_kit::fonts::install_cjk_font(ctx);
             }
             u.ui(ctx)
         },
@@ -96,11 +96,11 @@ fn language_switch_is_instant_persisted_and_keeps_state() {
     );
 
     // Persisted in Store `i18n.lang` = en.
-    let db = dir.join("pearl.db");
+    let db = dir.join("kordwin.db");
     let mut raw = None;
     for _ in 0..100 {
         harness.step();
-        raw = pearl_store::Store::open(&db)
+        raw = kordwin_store::Store::open(&db)
             .ok()
             .and_then(|s| s.get(boot::LANG_KEY).ok().flatten());
         if raw.as_deref() == Some("en") {
@@ -122,7 +122,7 @@ fn language_switch_is_instant_persisted_and_keeps_state() {
     // Reboot reads the persisted language (seed Store directly, then boot).
     let dir2 = temp_dir("reboot");
     {
-        let s = pearl_store::Store::open(&dir2.join("pearl.db")).unwrap();
+        let s = kordwin_store::Store::open(&dir2.join("kordwin.db")).unwrap();
         boot::boot(dir2.clone()); // run migrations
         s.set(boot::LANG_KEY, "en").unwrap();
     }

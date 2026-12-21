@@ -47,7 +47,7 @@ mod tests {
 
     #[test]
     fn second_acquire_fails_until_first_drops() {
-        let dir = std::env::temp_dir().join(format!("pearl-lock-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kordwin-lock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let first = acquire(&dir).unwrap();

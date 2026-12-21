@@ -4,11 +4,11 @@
 //!
 //! This is a TEMPORARY tool; run via `cargo run --example p3h_perf_run`.
 
-use pearl_core::events::EventBus;
-use pearl_engine::backend::MockBackend;
-use pearl_engine::dual::DualChannel;
-use pearl_engine::native::NativeBackend;
-use pearl_engine::queue::{QueueOp, TrackRef};
+use kordwin_core::events::EventBus;
+use kordwin_engine::backend::MockBackend;
+use kordwin_engine::dual::DualChannel;
+use kordwin_engine::native::NativeBackend;
+use kordwin_engine::queue::{QueueOp, TrackRef};
 
 fn main() {
     // Native: every load fails asynchronously (stand-in for "no signed-in
@@ -18,7 +18,7 @@ fn main() {
         Box::new(MockBackend::demo()),
     );
     let bus = EventBus::new();
-    let mut ctrl = pearl_engine::PlayerController::new(Box::new(dual), bus);
+    let mut ctrl = kordwin_engine::PlayerController::new(Box::new(dual), bus);
 
     // Warm-up: enqueue 12 tracks (10 measured switches + 2 boundary).
     let tracks: Vec<TrackRef> = (0..12)
@@ -35,7 +35,7 @@ fn main() {
 
     // Round loop A (10x): Stop → Play → Playing gives t_first_audio + t_buffer.
     for i in 0..10 {
-        if ctrl.core().state != pearl_engine::queue::QueueState::Idle {
+        if ctrl.core().state != kordwin_engine::queue::QueueState::Idle {
             ctrl.handle_op(QueueOp::Stop).ok();
             ctrl.poll_backend();
         }
@@ -46,7 +46,7 @@ fn main() {
         for _ in 0..30 {
             ctrl.poll_backend();
             std::thread::sleep(std::time::Duration::from_millis(20));
-            if ctrl.core().state == pearl_engine::queue::QueueState::Playing {
+            if ctrl.core().state == kordwin_engine::queue::QueueState::Playing {
                 break;
             }
         }
@@ -62,7 +62,7 @@ fn main() {
         for _ in 0..30 {
             ctrl.poll_backend();
             std::thread::sleep(std::time::Duration::from_millis(20));
-            if ctrl.core().state == pearl_engine::queue::QueueState::Playing {
+            if ctrl.core().state == kordwin_engine::queue::QueueState::Playing {
                 break;
             }
         }

@@ -1,12 +1,12 @@
 //! P5-E integration: verified update feed over a real loopback HTTP fixture
 //! server through `Egress` (direct mode for 127.0.0.1), using ephemeral
 //! Ed25519 keys (the real signing key never appears in tests/repo).
-use pearl_app::update::{
+use kordwin_app::update::{
     check_update_feed, check_update_feed_with_key, download_update_to, UpdateCheckOutcome,
     UpdateErrorKind, UpdateFailure,
 };
-use pearl_core::update::{canonical_payload, encode_hex, sha256_hex, UpdateManifest};
-use pearl_proxy::{Egress, ProxyConfig, SystemProxySnapshot};
+use kordwin_core::update::{canonical_payload, encode_hex, sha256_hex, UpdateManifest};
+use kordwin_proxy::{Egress, ProxyConfig, SystemProxySnapshot};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!(
-        "pearl-p5r2-{tag}-{}-{}",
+        "kordwin-p5r2-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -104,7 +104,7 @@ fn serve(routes: HashMap<String, (u16, Vec<u8>)>) -> Fixture {
 }
 
 fn egress(tmp: &Path) -> Egress {
-    let creds = pearl_platform_win::default_cred_store(tmp);
+    let creds = kordwin_platform_win::default_cred_store(tmp);
     Egress::build(
         ProxyConfig::default(),
         creds.as_ref(),
@@ -200,7 +200,7 @@ async fn tampered_missing_signature_wrong_key_and_bad_json_are_rejected() {
     let (_, other_pk) = keypair();
     let m = manifest_obj(
         "0.2.0",
-        "https://updates.example/pearl.exe",
+        "https://updates.example/kordwin.exe",
         &sha256_hex(b"x"),
         "notes",
     );
@@ -211,7 +211,7 @@ async fn tampered_missing_signature_wrong_key_and_bad_json_are_rejected() {
     // ② Missing signature (null / absent).
     let unsigned = serde_json::to_string(&manifest_obj(
         "0.2.0",
-        "https://updates.example/pearl.exe",
+        "https://updates.example/kordwin.exe",
         &sha256_hex(b"x"),
         "notes",
     ))
@@ -320,10 +320,10 @@ async fn download_verifies_sha256_rejects_mismatch_and_sends_no_identifiers() {
     let path = download_update_to(&eg, &m_ok, &out_dir).await.unwrap();
     assert_eq!(
         path.file_name().unwrap().to_string_lossy(),
-        "pearl-setup-0.2.0.exe"
+        "kordwin-setup-0.2.0.exe"
     );
     assert_eq!(std::fs::read(&path).unwrap(), installer);
-    assert!(!out_dir.join("pearl-setup-0.2.0.exe.part").exists());
+    assert!(!out_dir.join("kordwin-setup-0.2.0.exe.part").exists());
 
     // ② Hash mismatch → rejected AND bad file deleted (neither .part nor final left).
     let out_bad = tmp.join("updates-bad");
@@ -363,7 +363,7 @@ async fn download_verifies_sha256_rejects_mismatch_and_sends_no_identifiers() {
             "x-device",
             "x-user",
             "sapisid",
-            "pearl-id",
+            "kordwin-id",
         ] {
             assert!(
                 !lower.contains(banned),

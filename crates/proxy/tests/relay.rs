@@ -1,6 +1,6 @@
 use base64::Engine;
-use pearl_core::cred::LinuxFileStore;
-use pearl_proxy::{
+use kordwin_core::cred::LinuxFileStore;
+use kordwin_proxy::{
     manual_config_from_url, Egress, EgressManager, ProxyConfig, ProxyMode, SystemProxySnapshot,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10,7 +10,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
     let p = std::env::temp_dir().join(format!(
-        "pearl-relay-{tag}-{}-{}",
+        "kordwin-relay-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

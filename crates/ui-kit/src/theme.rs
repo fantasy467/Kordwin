@@ -291,10 +291,10 @@ pub fn resolve_glass(theme: &ThemeState, adapter_software: bool, mode: GlassMode
 }
 
 /// Desktop equivalent of `prefers-reduced-motion`: explicit env override
-/// (`PEARL_REDUCED_MOTION=1`) or the platform hook (Windows client-area
+/// (`KORDWIN_REDUCED_MOTION=1`) or the platform hook (Windows client-area
 /// animations disabled). Returns true when reduced motion is requested.
 pub fn detect_system_reduced_motion() -> bool {
-    if let Ok(v) = std::env::var("PEARL_REDUCED_MOTION") {
+    if let Ok(v) = std::env::var("KORDWIN_REDUCED_MOTION") {
         let v = v.trim().to_ascii_lowercase();
         if matches!(v.as_str(), "1" | "true" | "yes" | "on") {
             return true;
@@ -470,14 +470,14 @@ pub fn palette(ui: &egui::Ui) -> Palette {
 }
 
 pub fn palette_ctx(ctx: &egui::Context) -> Palette {
-    ctx.data(|m| m.get_temp::<ThemeState>(egui::Id::new("pearl_theme")))
+    ctx.data(|m| m.get_temp::<ThemeState>(egui::Id::new("kordwin_theme")))
         .map(|t| t.palette())
         .unwrap_or_else(Palette::dark_glass)
 }
 
 /// Install / update the theme in egui memory + visuals.
 pub fn set_theme(ctx: &egui::Context, state: ThemeState) {
-    ctx.data_mut(|m| m.insert_temp(egui::Id::new("pearl_theme"), state.clone()));
+    ctx.data_mut(|m| m.insert_temp(egui::Id::new("kordwin_theme"), state.clone()));
     apply_theme(ctx, &state);
 }
 

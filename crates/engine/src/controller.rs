@@ -5,7 +5,7 @@
 
 use crate::backend::PlayerBackend;
 use crate::queue::{PlayerEvent, QueueCore, QueueOp, QueueState};
-use pearl_core::events::EventBus;
+use kordwin_core::events::EventBus;
 
 pub struct PlayerController {
     /// P3-H playback perf instrumentation.

@@ -1,19 +1,19 @@
 //! P4-D (R3) kittest: native shell wiring (tray menu actions, SMTC button
 //! events, media hotkeys) → playback commands → engine queue ops.
 use egui_kittest::Harness;
-use pearl_app::boot;
-use pearl_app::ui::PearlUi;
-use pearl_engine::queue::{PlayerEvent, QueueOp, TrackRef};
-use pearl_platform_win::media_session::{
+use kordwin_app::boot;
+use kordwin_app::ui::KordwinUi;
+use kordwin_engine::queue::{PlayerEvent, QueueOp, TrackRef};
+use kordwin_platform_win::media_session::{
     command_for_hotkey, command_for_smtc_button, command_for_tray_action, MediaCommand, SmtcButton,
 };
-use pearl_platform_win::native_shell::{HotkeyAction, PumpEvent, TrayAction};
+use kordwin_platform_win::native_shell::{HotkeyAction, PumpEvent, TrayAction};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 fn temp_dir(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!(
-        "pearl-r3-{tag}-{}-{}",
+        "kordwin-r3-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -24,23 +24,23 @@ fn temp_dir(tag: &str) -> PathBuf {
     p
 }
 
-fn make_ui(dir: &Path) -> PearlUi {
-    std::env::set_var("PEARL_DISABLE_LOGIN_WINDOW", "1");
+fn make_ui(dir: &Path) -> KordwinUi {
+    std::env::set_var("KORDWIN_DISABLE_LOGIN_WINDOW", "1");
     if let Some(s) = &boot::boot(dir.to_path_buf()).store {
         let _ = s.set(boot::WELCOME_DONE_KEY, "1");
     }
     let b = boot::boot(dir.to_path_buf());
-    let mut ui = PearlUi::new_headless(b, Instant::now());
+    let mut ui = KordwinUi::new_headless(b, Instant::now());
     ui.show_welcome = false;
     ui
 }
 
-fn harness_for(ui: PearlUi) -> Harness<'static, PearlUi> {
+fn harness_for(ui: KordwinUi) -> Harness<'static, KordwinUi> {
     let mut font_installed = false;
     Harness::new_state(
-        move |ctx, u: &mut PearlUi| {
+        move |ctx, u: &mut KordwinUi| {
             if !font_installed {
-                font_installed = pearl_ui_kit::fonts::install_cjk_font(ctx);
+                font_installed = kordwin_ui_kit::fonts::install_cjk_font(ctx);
             }
             u.ui(ctx)
         },
@@ -85,7 +85,7 @@ fn smtc_buttons_drive_play_pause_next_previous() {
     let mut harness = harness_for(ui);
     harness.step();
     let ctx = egui::Context::default();
-    let now_id = |h: &Harness<'static, PearlUi>| {
+    let now_id = |h: &Harness<'static, KordwinUi>| {
         h.state()
             .player
             .core()
@@ -96,7 +96,7 @@ fn smtc_buttons_drive_play_pause_next_previous() {
     assert_eq!(now_id(&harness).as_deref(), Some("v1"));
     assert_eq!(
         harness.state().player.state(),
-        pearl_engine::queue::QueueState::Playing
+        kordwin_engine::queue::QueueState::Playing
     );
 
     // SMTC Pause → PlayPause.
@@ -106,7 +106,7 @@ fn smtc_buttons_drive_play_pause_next_previous() {
     harness.step();
     assert_eq!(
         harness.state().player.state(),
-        pearl_engine::queue::QueueState::Paused,
+        kordwin_engine::queue::QueueState::Paused,
         "Pause button pauses"
     );
     // SMTC Play → PlayPause resumes.
@@ -116,7 +116,7 @@ fn smtc_buttons_drive_play_pause_next_previous() {
     harness.step();
     assert_eq!(
         harness.state().player.state(),
-        pearl_engine::queue::QueueState::Playing,
+        kordwin_engine::queue::QueueState::Playing,
         "Play button resumes"
     );
     // SMTC Next → next track; Previous → back.
@@ -181,7 +181,7 @@ fn tray_menu_and_hotkeys_drive_queue_and_window_actions() {
     let mut harness = harness_for(ui);
     harness.step();
     let ctx = egui::Context::default();
-    let now_id = |h: &Harness<'static, PearlUi>| {
+    let now_id = |h: &Harness<'static, KordwinUi>| {
         h.state()
             .player
             .core()
@@ -197,7 +197,7 @@ fn tray_menu_and_hotkeys_drive_queue_and_window_actions() {
     harness.step();
     assert_eq!(
         harness.state().player.state(),
-        pearl_engine::queue::QueueState::Paused
+        kordwin_engine::queue::QueueState::Paused
     );
     harness
         .state_mut()

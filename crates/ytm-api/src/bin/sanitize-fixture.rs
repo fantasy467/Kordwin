@@ -15,7 +15,7 @@ const FILES: [(&str, &str); 6] = [
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let mut src = PathBuf::from("/tmp/pearl-record-raw");
+    let mut src = PathBuf::from("/tmp/kordwin-record-raw");
     let mut dst = PathBuf::from("crates/ytm-api/tests/fixtures");
     while let Some(a) = args.next() {
         match a.as_str() {

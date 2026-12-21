@@ -1,6 +1,6 @@
 use egui::Color32;
 
-/// Design tokens from the Pearl plan (§6 石墨玻璃).
+/// Design tokens from the Kordwin plan (§6 石墨玻璃).
 pub struct Tokens;
 
 impl Tokens {
@@ -26,7 +26,7 @@ impl Tokens {
     pub const MOTION_SLOW_MS: u32 = 295;
 }
 
-/// Apply Pearl dark visuals to an egui context.
+/// Apply Kordwin dark visuals to an egui context.
 pub fn apply_style(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = Tokens::BACKGROUND;

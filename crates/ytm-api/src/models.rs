@@ -155,7 +155,7 @@ pub struct AudioFormat {
     pub signature_cipher: Option<String>,
 }
 
-/// `player` response subset Pearl needs (P3-D). Structural fields only —
+/// `player` response subset Kordwin needs (P3-D). Structural fields only —
 /// never persisted whole, no personal data.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlayerData {

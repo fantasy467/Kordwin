@@ -1,17 +1,17 @@
 //! P3-B bridge integration test (feature `bridge`, needs Xvfb/WebKitGTK):
 //! child-process bridge + local fixture page + command flow + relay
-//! self-evidence. Runs the real `pearl --bridge-window` binary (set
-//! PEARL_BRIDGE_EXE; falls back to ./target/debug/pearl).
+//! self-evidence. Runs the real `kordwin --bridge-window` binary (set
+//! KORDWIN_BRIDGE_EXE; falls back to ./target/debug/kordwin).
 #![cfg(feature = "bridge")]
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use pearl_engine::bridge_process::{spawn_bridge_process, BridgeConfig};
-use pearl_engine::bridge_protocol::BridgeBackend;
-use pearl_engine::queue::{QueueState, TrackRef};
-use pearl_engine::PlayerBackend;
-use pearl_proxy::relay::{Relay, UpstreamProxy};
+use kordwin_engine::bridge_process::{spawn_bridge_process, BridgeConfig};
+use kordwin_engine::bridge_protocol::BridgeBackend;
+use kordwin_engine::queue::{QueueState, TrackRef};
+use kordwin_engine::PlayerBackend;
+use kordwin_proxy::relay::{Relay, UpstreamProxy};
 
 fn mock_relay(handle: &tokio::runtime::Handle) -> Relay {
     // Upstream = the sandbox test proxy (egress-proxy restarted per D19-5). The
@@ -19,13 +19,13 @@ fn mock_relay(handle: &tokio::runtime::Handle) -> Relay {
     // is the self-evidence (bridge page traffic went through the relay).
     // Note: WebKitGTK proxies the fixture page itself through the relay too,
     // so the upstream must actually reach it (dead upstream = page load fails).
-    let raw = std::fs::read_to_string(std::path::Path::new("/root/.test-fixture-proxy"))
+    let raw = std::fs::read_to_string(std::path::Path::new("/root/.kordwin-test-proxy"))
         .unwrap_or_default()
         .trim()
         .to_string();
     assert!(
         !raw.is_empty(),
-        "test proxy url missing (~/.test-fixture-proxy) — BLOCKED, needs PM to ask user once"
+        "test proxy url missing (~/.kordwin-test-proxy) — BLOCKED, needs PM to ask user once"
     );
     let parsed = url::Url::parse(&raw).expect("parse test proxy url");
     let up = UpstreamProxy {
@@ -39,7 +39,7 @@ fn mock_relay(handle: &tokio::runtime::Handle) -> Relay {
 }
 
 fn bridge_exe() -> std::path::PathBuf {
-    std::env::var_os("PEARL_BRIDGE_EXE")
+    std::env::var_os("KORDWIN_BRIDGE_EXE")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
             // cargo test cwd is the package root; workspace target is two up.
@@ -47,30 +47,30 @@ fn bridge_exe() -> std::path::PathBuf {
                 .ancestors()
                 .nth(2)
                 .unwrap()
-                .join("target/debug/pearl");
+                .join("target/debug/kordwin");
             if t.exists() {
                 t
             } else {
-                std::path::PathBuf::from("target/debug/pearl")
+                std::path::PathBuf::from("target/debug/kordwin")
             }
         })
 }
 
 #[test]
 fn bridge_fixture_full_flow_with_relay_evidence() {
-    // Runtime guard: needs an explicit opt-in (Xvfb runs set PEARL_BRIDGE_IT=1;
+    // Runtime guard: needs an explicit opt-in (Xvfb runs set KORDWIN_BRIDGE_IT=1;
     // a sandbox DISPLAY like :0 may exist but be unusable).
-    if std::env::var("PEARL_BRIDGE_IT").ok().as_deref() != Some("1") {
-        eprintln!("BRIDGE_IT_SKIPPED (set PEARL_BRIDGE_IT=1 under Xvfb for the real test)");
+    if std::env::var("KORDWIN_BRIDGE_IT").ok().as_deref() != Some("1") {
+        eprintln!("BRIDGE_IT_SKIPPED (set KORDWIN_BRIDGE_IT=1 under Xvfb for the real test)");
         return;
     }
     let exe = bridge_exe();
     assert!(
         exe.exists(),
-        "bridge child exe missing: {:?} (cargo build -p pearl-app first)",
+        "bridge child exe missing: {:?} (cargo build -p kordwin-app first)",
         exe
     );
-    std::env::set_var("PEARL_BRIDGE_EXE", &exe);
+    std::env::set_var("KORDWIN_BRIDGE_EXE", &exe);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

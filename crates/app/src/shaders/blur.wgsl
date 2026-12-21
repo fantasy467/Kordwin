@@ -1,4 +1,4 @@
-// Pearl P4-A separable 9-tap Gaussian blur pass (GPU, ping-pong 256×256).
+// Kordwin P4-A separable 9-tap Gaussian blur pass (GPU, ping-pong 256×256).
 struct BlurU {
     step: vec2<f32>,
     _pad: vec2<f32>,

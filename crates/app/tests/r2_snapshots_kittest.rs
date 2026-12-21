@@ -1,20 +1,20 @@
 //! P4-C (R2) snapshot evidence for the unified empty / error / loading states
 //! across pages. Ignored in the regular gate (like the other snapshot tests);
 //! regenerate with:
-//!   UPDATE_SNAPSHOTS=1 CARGO_PROFILE_TEST_DEBUG=0 cargo test -p pearl-app \
+//!   UPDATE_SNAPSHOTS=1 CARGO_PROFILE_TEST_DEBUG=0 cargo test -p kordwin-app \
 //!     --test r2_snapshots_kittest -- --ignored
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
-use pearl_app::boot;
-use pearl_app::shell::{DetailKind, Route};
-use pearl_app::ui::PearlUi;
-use pearl_ytm_auth::SessionState;
+use kordwin_app::boot;
+use kordwin_app::shell::{DetailKind, Route};
+use kordwin_app::ui::KordwinUi;
+use kordwin_ytm_auth::SessionState;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 fn temp_dir(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!(
-        "pearl-r2-snap-{tag}-{}-{}",
+        "kordwin-r2-snap-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -25,23 +25,23 @@ fn temp_dir(tag: &str) -> PathBuf {
     p
 }
 
-fn make_ui(dir: &Path) -> PearlUi {
-    std::env::set_var("PEARL_DISABLE_LOGIN_WINDOW", "1");
+fn make_ui(dir: &Path) -> KordwinUi {
+    std::env::set_var("KORDWIN_DISABLE_LOGIN_WINDOW", "1");
     if let Some(s) = &boot::boot(dir.to_path_buf()).store {
         let _ = s.set(boot::WELCOME_DONE_KEY, "1");
     }
     let b = boot::boot(dir.to_path_buf());
-    let mut ui = PearlUi::new_headless(b, Instant::now());
+    let mut ui = KordwinUi::new_headless(b, Instant::now());
     ui.show_welcome = false;
     ui
 }
 
-fn harness_for(ui: PearlUi) -> Harness<'static, PearlUi> {
+fn harness_for(ui: KordwinUi) -> Harness<'static, KordwinUi> {
     let mut font_installed = false;
     Harness::new_state(
-        move |ctx, u: &mut PearlUi| {
+        move |ctx, u: &mut KordwinUi| {
             if !font_installed {
-                font_installed = pearl_ui_kit::fonts::install_cjk_font(ctx);
+                font_installed = kordwin_ui_kit::fonts::install_cjk_font(ctx);
             }
             u.ui(ctx)
         },
@@ -53,7 +53,7 @@ fn harness_for(ui: PearlUi) -> Harness<'static, PearlUi> {
 #[ignore]
 fn snapshot_r2_states() {
     // Pin the build id so committed snapshots do not churn on every commit.
-    std::env::set_var("PEARL_SNAPSHOT_BUILD_ID", "0000000");
+    std::env::set_var("KORDWIN_SNAPSHOT_BUILD_ID", "0000000");
     // 1) Home · error (diagnostics expanded).
     let dir = temp_dir("home-err");
     let mut ui = make_ui(&dir);

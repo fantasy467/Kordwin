@@ -11,7 +11,7 @@
 //!   `$XDG_CONFIG_HOME|~/.config/<app>/config.json`.
 //! - Documented defaults (`src/config/defaults.ts`): `options.proxy` (string
 //!   URL or "direct"/"system") and `options.themes` (array of custom CSS theme
-//!   file names — not mappable to Pearl tokens). There is no structured
+//!   file names — not mappable to Kordwin tokens). There is no structured
 //!   light/dark/accent/reduced-motion field in the official defaults; the
 //!   importer additionally accepts optional `options.theme` / `darkMode` /
 //!   `reducedMotion` / `glass` keys best-effort (forks / user edits).
@@ -22,10 +22,10 @@
 //! that sensitive fields were ignored). The pear file is opened read-only and
 //! never modified. Proxy credentials (user:pass in the URL) are never copied:
 //! the sanitized URL drops userinfo and the caller is told to re-enter the
-//! password (Pearl stores proxy credentials in CredStore, never in JSON).
+//! password (Kordwin stores proxy credentials in CredStore, never in JSON).
 
-use pearl_proxy::{ProxyConfig, ProxyMode, Rule, RuleAction};
-use pearl_ui_kit::tokens::ThemeId;
+use kordwin_proxy::{ProxyConfig, ProxyMode, Rule, RuleAction};
+use kordwin_ui_kit::tokens::ThemeId;
 use std::path::{Path, PathBuf};
 
 /// Hard cap for the pear config file (config.json is typically a few KB).
@@ -36,15 +36,15 @@ pub const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 pub enum ImportNote {
     /// Proxy URL contained userinfo; credentials were dropped, not imported.
     ProxyCredentialsSkipped,
-    /// Custom accent colour present in pear config; Pearl uses theme tokens.
+    /// Custom accent colour present in pear config; Kordwin uses theme tokens.
     AccentNotMappable,
     /// `options.theme`/appearance value was not a recognised theme name.
     InvalidThemeValue,
     /// `options.proxy` could not be parsed as a URL.
     InvalidProxyUrl,
-    /// `options.proxy` used a scheme Pearl does not support.
+    /// `options.proxy` used a scheme Kordwin does not support.
     UnsupportedProxyScheme,
-    /// Some bypass tokens (e.g. `<local>`) have no Pearl equivalent and were skipped.
+    /// Some bypass tokens (e.g. `<local>`) have no Kordwin equivalent and were skipped.
     SomeBypassRulesSkipped,
     /// Cookie/account/plugin/history-like keys were present and ignored.
     SensitiveFieldsIgnored,
@@ -69,7 +69,7 @@ pub struct ImportedProxy {
 }
 
 impl ImportedProxy {
-    /// Build the Pearl `ProxyConfig` for this import (auth stays None).
+    /// Build the Kordwin `ProxyConfig` for this import (auth stays None).
     pub fn to_config(&self) -> ProxyConfig {
         match self.mode {
             ProxyMode::Manual => ProxyConfig {
@@ -132,8 +132,8 @@ impl PearImportPlan {
     }
 }
 
-/// Outcome of applying an import plan to Pearl (idempotent; never overwrites
-/// settings already saved in Pearl). Contains no values/credentials.
+/// Outcome of applying an import plan to Kordwin (idempotent; never overwrites
+/// settings already saved in Kordwin). Contains no values/credentials.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PearImportStatus {
     pub imported_proxy: bool,
@@ -453,7 +453,7 @@ fn parse_appearance(
     if let Some(b) = opts.get("glassDisabled").and_then(|v| v.as_bool()) {
         app.glass_disabled = Some(b);
     }
-    // Accent colour is not mappable: Pearl accent colours are contrast-tested
+    // Accent colour is not mappable: Kordwin accent colours are contrast-tested
     // theme tokens; never import arbitrary colours.
     if ["accentColor", "accent", "primaryColor"]
         .iter()
@@ -637,7 +637,7 @@ mod tests {
     #[test]
     fn file_too_large_unreadable_and_discovery_order() {
         let dir =
-            std::env::temp_dir().join(format!("pearl-pearimport-disc-{}", std::process::id()));
+            std::env::temp_dir().join(format!("kordwin-pearimport-disc-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let a = dir.join("a/config.json");
         let b = dir.join("b/config.json");

@@ -1,7 +1,7 @@
 use crate::config::ProxyConfig;
 use crate::egress::Egress;
-use pearl_core::redact::redact_url_userinfo;
-use pearl_core::state::{NetworkState, NetworkStatus, StatusReason};
+use kordwin_core::redact::redact_url_userinfo;
+use kordwin_core::state::{NetworkState, NetworkStatus, StatusReason};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug)]
@@ -133,8 +133,8 @@ impl DiagnosisReport {
         };
         let mut lines = Vec::new();
         lines.push(format!(
-            "Pearl 网络诊断 {}",
-            pearl_core::logging::format_utc(now_secs())
+            "Kordwin 网络诊断 {}",
+            kordwin_core::logging::format_utc(now_secs())
         ));
         lines.push(format!("状态: {} ({:?})", status_zh, self.status()));
         lines.push(format!("出口配置: {}", config.redacted_summary()));

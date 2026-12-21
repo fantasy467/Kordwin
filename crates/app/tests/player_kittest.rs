@@ -2,16 +2,16 @@
 //! offline — the demo MockBackend drives progress without any network).
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
-use pearl_app::boot;
-use pearl_app::shell::Route;
-use pearl_app::ui::PearlUi;
-use pearl_engine::queue::{PlayerEvent, QueueOp, TrackRef};
+use kordwin_app::boot;
+use kordwin_app::shell::Route;
+use kordwin_app::ui::KordwinUi;
+use kordwin_engine::queue::{PlayerEvent, QueueOp, TrackRef};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 fn temp_dir(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!(
-        "pearl-player-{tag}-{}-{}",
+        "kordwin-player-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -22,13 +22,13 @@ fn temp_dir(tag: &str) -> PathBuf {
     p
 }
 
-fn make_ui(dir: &Path) -> PearlUi {
-    std::env::set_var("PEARL_DISABLE_LOGIN_WINDOW", "1");
+fn make_ui(dir: &Path) -> KordwinUi {
+    std::env::set_var("KORDWIN_DISABLE_LOGIN_WINDOW", "1");
     if let Some(s) = &boot::boot(dir.to_path_buf()).store {
         let _ = s.set(boot::WELCOME_DONE_KEY, "1");
     }
     let b = boot::boot(dir.to_path_buf());
-    let mut ui = PearlUi::new_headless(b, Instant::now());
+    let mut ui = KordwinUi::new_headless(b, Instant::now());
     ui.show_welcome = false;
     ui
 }
@@ -37,12 +37,12 @@ fn tr(id: &str) -> TrackRef {
     TrackRef::new(id, &format!("曲目 {id}"), "测试艺人", Some(120))
 }
 
-fn harness_for(ui: PearlUi) -> Harness<'static, PearlUi> {
+fn harness_for(ui: KordwinUi) -> Harness<'static, KordwinUi> {
     let mut font_installed = false;
     Harness::new_state(
-        move |ctx, u: &mut PearlUi| {
+        move |ctx, u: &mut KordwinUi| {
             if !font_installed {
-                font_installed = pearl_ui_kit::fonts::install_cjk_font(ctx);
+                font_installed = kordwin_ui_kit::fonts::install_cjk_font(ctx);
             }
             u.ui(ctx)
         },
@@ -74,7 +74,7 @@ fn playbar_playing_shows_controls_and_progress() {
         "playing state shows pause glyph"
     );
     let st = harness.state().player.state();
-    assert_eq!(st, pearl_engine::queue::QueueState::Playing);
+    assert_eq!(st, kordwin_engine::queue::QueueState::Playing);
     println!("PLAYBAR playing=PASS state={st:?}");
     drop(harness);
     let _ = std::fs::remove_dir_all(&dir);
@@ -100,7 +100,7 @@ fn playbar_paused_shows_play_glyph() {
     );
     assert_eq!(
         harness.state().player.state(),
-        pearl_engine::queue::QueueState::Paused
+        kordwin_engine::queue::QueueState::Paused
     );
     println!("PLAYBAR paused=PASS");
     drop(harness);
@@ -131,7 +131,7 @@ fn now_playing_error_state_shows_retry_and_settings() {
         .is_some());
     assert_eq!(
         harness.state().player.state(),
-        pearl_engine::queue::QueueState::Error
+        kordwin_engine::queue::QueueState::Error
     );
     println!("NOWPLAYING error=PASS");
     drop(harness);
@@ -199,7 +199,7 @@ fn now_playing_playing_state_shows_track_info() {
 #[ignore]
 fn snapshot_player_states() {
     // Pin the build id so committed snapshots do not churn on every commit.
-    std::env::set_var("PEARL_SNAPSHOT_BUILD_ID", "0000000");
+    std::env::set_var("KORDWIN_SNAPSHOT_BUILD_ID", "0000000");
     // Playing (bar + now playing page).
     let dir = temp_dir("snap-playing");
     let mut ui = make_ui(&dir);

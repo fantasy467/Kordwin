@@ -1,4 +1,4 @@
-//! Pearl app library: shell model, boot, network form and UI (testable via kittest).
+//! Kordwin app library: shell model, boot, network form and UI (testable via kittest).
 
 pub mod boot;
 pub mod crash;
@@ -12,24 +12,28 @@ pub mod ui;
 pub mod update;
 
 /// Current development stage shown in the sidebar / About (D23-3①).
-pub const APP_STAGE: &str = "P5-R3";
+pub const APP_STAGE: &str = "P5-R4";
 
 /// Real build identifier baked in by `build.rs` (short git hash or
-/// `PEARL_BUILD_ID` override at build time; never the snapshot pin).
+/// `KORDWIN_BUILD_ID` override at build time; never the snapshot pin).
 pub fn build_id() -> String {
-    env!("PEARL_BUILD_ID").to_string()
+    env!("KORDWIN_BUILD_ID").to_string()
 }
 
-/// Build label: `v0.1.0 · P5-R3 · <short-hash>`.
+/// Build label: `Kordwin v0.1.0 · P5-R4 · <short-hash>`.
 ///
 /// The short hash is baked in by `build.rs` (reruns on every commit via the
-/// branch ref watch). `PEARL_SNAPSHOT_BUILD_ID` is a test-only override used
+/// branch ref watch). `KORDWIN_SNAPSHOT_BUILD_ID` is a test-only override used
 /// by the `#[ignore]` image-snapshot tests so committed PNGs do not churn on
 /// every commit; it is never set by the app itself.
 pub fn version_label() -> String {
-    let build = std::env::var("PEARL_SNAPSHOT_BUILD_ID")
+    let build = std::env::var("KORDWIN_SNAPSHOT_BUILD_ID")
         .ok()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| env!("PEARL_BUILD_ID").to_string());
-    format!("v{} · {} · {build}", env!("CARGO_PKG_VERSION"), APP_STAGE)
+        .unwrap_or_else(|| env!("KORDWIN_BUILD_ID").to_string());
+    format!(
+        "Kordwin v{} · {} · {build}",
+        env!("CARGO_PKG_VERSION"),
+        APP_STAGE
+    )
 }

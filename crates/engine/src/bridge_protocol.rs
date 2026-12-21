@@ -2,7 +2,7 @@
 //! The wry window thread lives in `bridge_window` (feature `bridge`).
 //!
 //! Protocol:
-//! - injected script exposes `window.__pearl` (`load/play/pause/seek/setVolume/getState`)
+//! - injected script exposes `window.__kordwin` (`load/play/pause/seek/setVolume/getState`)
 //! - the page posts `{type:"state", state, position, duration, error}` via
 //!   `window.ipc.postMessage` every 500 ms
 //! - a single command is considered failed if no state confirmation arrives
@@ -104,108 +104,108 @@ impl BridgeState {
     }
 }
 
-/// The injected `window.__pearl` bridge script (also used by the fixture page).
+/// The injected `window.__kordwin` bridge script (also used by the fixture page).
 /// Protocol contract lives here so page and Rust stay in sync.
 pub fn bridge_init_script() -> String {
     r#"(function(){
-  window.__pearlState = { state:'idle', position:0, duration:0, error:'' };
-  window.__pearl = {
+  window.__kordwinState = { state:'idle', position:0, duration:0, error:'' };
+  window.__kordwin = {
     load: function(videoId){
-      window.__pearlState = { state:'loading', position:0, duration:0, error:'' };
-      try { PearlOnLoad && PearlOnLoad(videoId); } catch(e) {}
+      window.__kordwinState = { state:'loading', position:0, duration:0, error:'' };
+      try { KordwinOnLoad && KordwinOnLoad(videoId); } catch(e) {}
       window.ipc.postMessage(JSON.stringify({type:'state', state:'loading', position:0, duration:0, error:''}));
     },
     play: function(){
-      window.__pearlState.state = 'playing';
-      try { PearlOnPlay && PearlOnPlay(); } catch(e) {}
-      window.ipc.postMessage(JSON.stringify({type:'state', state:'playing', position:window.__pearlState.position, duration:window.__pearlState.duration, error:''}));
+      window.__kordwinState.state = 'playing';
+      try { KordwinOnPlay && KordwinOnPlay(); } catch(e) {}
+      window.ipc.postMessage(JSON.stringify({type:'state', state:'playing', position:window.__kordwinState.position, duration:window.__kordwinState.duration, error:''}));
     },
     pause: function(){
-      window.__pearlState.state = 'paused';
-      try { PearlOnPause && PearlOnPause(); } catch(e) {}
-      window.ipc.postMessage(JSON.stringify({type:'state', state:'paused', position:window.__pearlState.position, duration:window.__pearlState.duration, error:''}));
+      window.__kordwinState.state = 'paused';
+      try { KordwinOnPause && KordwinOnPause(); } catch(e) {}
+      window.ipc.postMessage(JSON.stringify({type:'state', state:'paused', position:window.__kordwinState.position, duration:window.__kordwinState.duration, error:''}));
     },
     seek: function(secs){
-      window.__pearlState.position = secs;
-      try { PearlOnSeek && PearlOnSeek(secs); } catch(e) {}
+      window.__kordwinState.position = secs;
+      try { KordwinOnSeek && KordwinOnSeek(secs); } catch(e) {}
     },
-    setVolume: function(v){ window.__pearlState.volume = v; },
-    getState: function(){ return JSON.stringify(window.__pearlState); }
+    setVolume: function(v){ window.__kordwinState.volume = v; },
+    getState: function(){ return JSON.stringify(window.__kordwinState); }
   };
   // Deep query that pierces open shadow roots (YouTube Music renders its
   // player inside shadow DOM — plain querySelector never finds the <video>).
-  window.__pearlDeepQuery = function(selector, root){
+  window.__kordwinDeepQuery = function(selector, root){
     root = root || document;
     var el = root.querySelector(selector);
     if (el) return el;
     var all = root.querySelectorAll('*');
     for (var i = 0; i < all.length; i++) {
       if (all[i].shadowRoot) {
-        el = window.__pearlDeepQuery(selector, all[i].shadowRoot);
+        el = window.__kordwinDeepQuery(selector, all[i].shadowRoot);
         if (el) return el;
       }
     }
     return null;
   };
-  window.__pearlVideo = function(){ return window.__pearlDeepQuery('video'); };
+  window.__kordwinVideo = function(){ return window.__kordwinDeepQuery('video'); };
   // Real-page adapter: drive the YouTube <video> element when present
   // (the fixture page overrides these hooks with synthetic playback).
-  window.PearlOnPlay = window.PearlOnPlay || function(){
-    var v = window.__pearlVideo();
-    if (v && v.play) { v.play().catch(function(e){ window.__pearlState.error = String(e && e.message || e); }); }
+  window.KordwinOnPlay = window.KordwinOnPlay || function(){
+    var v = window.__kordwinVideo();
+    if (v && v.play) { v.play().catch(function(e){ window.__kordwinState.error = String(e && e.message || e); }); }
   };
-  window.PearlOnPause = window.PearlOnPause || function(){
-    var v = window.__pearlVideo();
+  window.KordwinOnPause = window.KordwinOnPause || function(){
+    var v = window.__kordwinVideo();
     if (v) { v.pause(); }
   };
-  window.PearlOnSeek = window.PearlOnSeek || function(s){
-    var v = window.__pearlVideo();
+  window.KordwinOnSeek = window.KordwinOnSeek || function(s){
+    var v = window.__kordwinVideo();
     if (v) { try { v.currentTime = s; } catch(e) {} }
   };
   // Mirror real <video> state into the bridge state (real page path).
   setInterval(function(){
-    var v = window.__pearlVideo();
+    var v = window.__kordwinVideo();
     if (v) {
-      window.__pearlState.state = v.paused ? window.__pearlState.state : 'playing';
-      window.__pearlState.position = v.currentTime || window.__pearlState.position;
-      window.__pearlState.duration = v.duration || window.__pearlState.duration;
+      window.__kordwinState.state = v.paused ? window.__kordwinState.state : 'playing';
+      window.__kordwinState.position = v.currentTime || window.__kordwinState.position;
+      window.__kordwinState.duration = v.duration || window.__kordwinState.duration;
     }
   }, 500);
   setInterval(function(){
-    window.ipc.postMessage(JSON.stringify({type:'state', state:window.__pearlState.state, position:window.__pearlState.position, duration:window.__pearlState.duration, error:window.__pearlState.error||''}));
+    window.ipc.postMessage(JSON.stringify({type:'state', state:window.__kordwinState.state, position:window.__kordwinState.position, duration:window.__kordwinState.duration, error:window.__kordwinState.error||''}));
   }, 500);
   window.ipc.postMessage(JSON.stringify({type:'bridge_ready'}));
 })();"#
         .to_string()
 }
 
-/// Local fixture stand-in page implementing the same `__pearl` protocol with a
+/// Local fixture stand-in page implementing the same `__kordwin` protocol with a
 /// synthetic 120s track; also fetches one remote URL through the page network
 /// stack so the relay counter proves the bridge's page traffic is proxied.
 pub fn fixture_bridge_html() -> String {
-    r#"<!doctype html><html><head><meta charset="utf-8"><title>Pearl Bridge Fixture</title></head>
+    r#"<!doctype html><html><head><meta charset="utf-8"><title>Kordwin Bridge Fixture</title></head>
 <body style="font-family:sans-serif;background:#111;color:#eee"><h3>bridge fixture</h3><div id="st">idle</div>
 <script>
 // Proxy self-evidence: one page-initiated network fetch must go through the
 // local relay (counted there). Failure is non-fatal for the fixture.
 fetch('http://music.youtube.com/favicon.ico').catch(function(){});
-window.PearlOnLoad = function(videoId){
-  window.__pearlState.duration = 120;
-  window.__pearlState.videoId = videoId;
+window.KordwinOnLoad = function(videoId){
+  window.__kordwinState.duration = 120;
+  window.__kordwinState.videoId = videoId;
 };
-window.PearlOnPlay = function(){ };
-window.PearlOnPause = function(){ };
-window.PearlOnSeek = function(s){ };
+window.KordwinOnPlay = function(){ };
+window.KordwinOnPause = function(){ };
+window.KordwinOnSeek = function(s){ };
 setInterval(function(){
-  if (window.__pearlState.state === 'playing') {
-    window.__pearlState.position = Math.min(window.__pearlState.position + 0.5, window.__pearlState.duration);
-    document.getElementById('st').textContent = 'playing ' + window.__pearlState.position.toFixed(1) + 's';
-  } else if (window.__pearlState.state === 'loading') {
+  if (window.__kordwinState.state === 'playing') {
+    window.__kordwinState.position = Math.min(window.__kordwinState.position + 0.5, window.__kordwinState.duration);
+    document.getElementById('st').textContent = 'playing ' + window.__kordwinState.position.toFixed(1) + 's';
+  } else if (window.__kordwinState.state === 'loading') {
     // Auto-transition to ready after load (fixture behavior).
-    window.__pearlState.state = 'paused';
+    window.__kordwinState.state = 'paused';
     document.getElementById('st').textContent = 'paused (loaded)';
   } else {
-    document.getElementById('st').textContent = window.__pearlState.state;
+    document.getElementById('st').textContent = window.__kordwinState.state;
   }
 }, 500);
 </script></body></html>"#
@@ -398,10 +398,10 @@ mod tests {
     }
 
     #[test]
-    fn init_script_exposes_pearl_api() {
+    fn init_script_exposes_kordwin_api() {
         let s = bridge_init_script();
         for token in [
-            "__pearl",
+            "__kordwin",
             "load",
             "play",
             "pause",
@@ -417,7 +417,7 @@ mod tests {
     #[test]
     fn fixture_html_implements_protocol_and_relay_probe() {
         let h = fixture_bridge_html();
-        assert!(h.contains("__pearlState"));
+        assert!(h.contains("__kordwinState"));
         assert!(
             h.contains("fetch('http://music.youtube.com/favicon.ico')"),
             "relay self-evidence fetch missing"

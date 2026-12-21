@@ -18,7 +18,7 @@
 use eframe::egui;
 use eframe::egui_wgpu::{self, CallbackTrait};
 use eframe::wgpu;
-use pearl_ui_kit::tokens::{resolve_glass, FlatReason, GlassMode, ThemeState};
+use kordwin_ui_kit::tokens::{resolve_glass, FlatReason, GlassMode, ThemeState};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -733,7 +733,7 @@ pub fn backdrop_shape(
     let pal = theme.palette();
     let g = theme.glass_params();
     let tint = linear_tint(pal.background);
-    let (dim, mix) = if theme.id == pearl_ui_kit::tokens::ThemeId::Light {
+    let (dim, mix) = if theme.id == kordwin_ui_kit::tokens::ThemeId::Light {
         (0.94, 0.45)
     } else {
         (0.66, 0.12)

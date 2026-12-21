@@ -2,11 +2,11 @@
 //! loading states with collapsible diagnostics, lyrics card, and reduced motion.
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
-use pearl_app::boot;
-use pearl_app::shell::{DetailKind, Route, SettingsTab};
-use pearl_app::ui::PearlUi;
-use pearl_engine::queue::{PlayerEvent, QueueOp, TrackRef};
-use pearl_ui_kit::tokens::{
+use kordwin_app::boot;
+use kordwin_app::shell::{DetailKind, Route, SettingsTab};
+use kordwin_app::ui::KordwinUi;
+use kordwin_engine::queue::{PlayerEvent, QueueOp, TrackRef};
+use kordwin_ui_kit::tokens::{
     anim_progress, decay, fade_alpha, DUR_BAR_MS, DUR_DRAWER_MS, DUR_OVERLAY_MS, DUR_PAGE_MS,
     DUR_TOAST_MS,
 };
@@ -15,7 +15,7 @@ use std::time::Instant;
 
 fn temp_dir(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!(
-        "pearl-r2-{tag}-{}-{}",
+        "kordwin-r2-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -26,23 +26,23 @@ fn temp_dir(tag: &str) -> PathBuf {
     p
 }
 
-fn make_ui(dir: &Path) -> PearlUi {
-    std::env::set_var("PEARL_DISABLE_LOGIN_WINDOW", "1");
+fn make_ui(dir: &Path) -> KordwinUi {
+    std::env::set_var("KORDWIN_DISABLE_LOGIN_WINDOW", "1");
     if let Some(s) = &boot::boot(dir.to_path_buf()).store {
         let _ = s.set(boot::WELCOME_DONE_KEY, "1");
     }
     let b = boot::boot(dir.to_path_buf());
-    let mut ui = PearlUi::new_headless(b, Instant::now());
+    let mut ui = KordwinUi::new_headless(b, Instant::now());
     ui.show_welcome = false;
     ui
 }
 
-fn harness_with_dt(ui: PearlUi, step_dt: f32) -> Harness<'static, PearlUi> {
+fn harness_with_dt(ui: KordwinUi, step_dt: f32) -> Harness<'static, KordwinUi> {
     let mut font_installed = false;
     Harness::builder().with_step_dt(step_dt).build_state(
-        move |ctx, u: &mut PearlUi| {
+        move |ctx, u: &mut KordwinUi| {
             if !font_installed {
-                font_installed = pearl_ui_kit::fonts::install_cjk_font(ctx);
+                font_installed = kordwin_ui_kit::fonts::install_cjk_font(ctx);
             }
             u.ui(ctx)
         },
@@ -51,7 +51,7 @@ fn harness_with_dt(ui: PearlUi, step_dt: f32) -> Harness<'static, PearlUi> {
 }
 
 /// Default kittest harness (step 250ms → time-based motion settles within a step).
-fn harness_for(ui: PearlUi) -> Harness<'static, PearlUi> {
+fn harness_for(ui: KordwinUi) -> Harness<'static, KordwinUi> {
     harness_with_dt(ui, 0.25)
 }
 
@@ -184,7 +184,7 @@ fn unified_state_blocks_have_what_next_and_collapsible_details() {
         .state_mut()
         .search
         .results
-        .replace(pearl_ytm_api_shim::empty_search());
+        .replace(kordwin_ytm_api_shim::empty_search());
     harness.run();
     assert!(harness.query_by_label("没有找到相关结果").is_some());
     assert!(harness
@@ -217,7 +217,7 @@ fn unified_state_blocks_have_what_next_and_collapsible_details() {
 }
 
 /// Minimal empty SearchResults without depending on ytm-api fixtures.
-mod pearl_ytm_api_shim {
+mod kordwin_ytm_api_shim {
     pub fn empty_search() -> ytm_api::SearchResults {
         ytm_api::SearchResults {
             songs: vec![],

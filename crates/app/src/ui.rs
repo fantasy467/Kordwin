@@ -2,36 +2,36 @@ use crate::boot::{Boot, WELCOME_DONE_KEY};
 use crate::form::{FieldError, FormField, ManualKind, NetworkForm};
 use crate::shell::{DetailKind, Route, SettingsTab, ShellState};
 use eframe::egui;
-use pearl_core::cred::CredStore;
-use pearl_core::events::EventBus;
-use pearl_core::state::{NetworkState, NetworkStatus, StatusReason};
-use pearl_engine::backend::MockBackend;
-use pearl_engine::dual::DualChannel;
-use pearl_engine::native::NativeBackend;
-use pearl_engine::queue::{QueueOp, QueueState, TrackRef};
-use pearl_engine::{PlayerController, PlayerEvent};
-use pearl_platform_win::media_session::{
+use kordwin_core::cred::CredStore;
+use kordwin_core::events::EventBus;
+use kordwin_core::state::{NetworkState, NetworkStatus, StatusReason};
+use kordwin_engine::backend::MockBackend;
+use kordwin_engine::dual::DualChannel;
+use kordwin_engine::native::NativeBackend;
+use kordwin_engine::queue::{QueueOp, QueueState, TrackRef};
+use kordwin_engine::{PlayerController, PlayerEvent};
+use kordwin_platform_win::media_session::{
     command_for_hotkey, command_for_smtc_button, command_for_tray_action, MediaCommand, SmtcButton,
 };
-use pearl_platform_win::native_shell::{HotkeyAction, PumpEvent, TrayAction};
-use pearl_proxy::{
+use kordwin_platform_win::native_shell::{HotkeyAction, PumpEvent, TrayAction};
+use kordwin_proxy::{
     DiagnosisReport, Egress, EgressManager, ProxyConfig, ProxyConfigDoc, ProxyMode, RuleAction,
 };
-use pearl_store::Store;
-use pearl_ui_kit::i18n::{state_tip, status_label, t, Key};
-use pearl_ui_kit::tokens::{
+use kordwin_store::Store;
+use kordwin_ui_kit::i18n::{state_tip, status_label, t, Key};
+use kordwin_ui_kit::tokens::{
     decay, fade_alpha, lang, palette, palette_ctx, resolve_glass, set_lang, ContrastPair,
     FlatReason, GlassMode, Lang, ThemeId, ThemeState, Tokens, DUR_BAR_MS, DUR_DRAWER_MS,
     DUR_OVERLAY_MS, DUR_PAGE_MS, DUR_TOAST_MS,
 };
-use pearl_ui_kit::widgets::{loading_block, status_capsule, surface_frame, StateBlock, Tone};
+use kordwin_ui_kit::widgets::{loading_block, status_capsule, surface_frame, StateBlock, Tone};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Instant;
 use ytm_api::{ClientConfig, HomePage, TrackItem, YtmClient};
 
-use pearl_ytm_auth::SessionState;
+use kordwin_ytm_auth::SessionState;
 use ytm_api::image_cache::{DecodedImage, ThumbSize};
 use ytm_api::{AlbumDetail, ArtistDetail, LibraryPage, PlaylistDetail, SearchResults};
 
@@ -141,9 +141,9 @@ enum BgMsg {
     UpdateDownloaded(Result<(String, std::path::PathBuf), crate::update::UpdateFailure>),
 }
 
-/// All UI state and drawing for Pearl (P1 Round 2). Used by the eframe shell and by
+/// All UI state and drawing for Kordwin (P1 Round 2). Used by the eframe shell and by
 /// egui_kittest interaction tests.
-pub struct PearlUi {
+pub struct KordwinUi {
     pub state: ShellState,
     pub network: NetworkState,
     pub form: NetworkForm,
@@ -162,7 +162,7 @@ pub struct PearlUi {
     pub store: Option<Arc<Store>>,
     pub creds: Arc<dyn CredStore>,
     pub manager: Arc<EgressManager>,
-    pub runtime: Option<pearl_proxy::runtime::ProxyRuntime>,
+    pub runtime: Option<kordwin_proxy::runtime::ProxyRuntime>,
     handle: Option<tokio::runtime::Handle>,
     tx: Sender<BgMsg>,
     rx: Receiver<BgMsg>,
@@ -278,7 +278,7 @@ pub struct PearlUi {
     last_queue_sig: Option<String>,
     last_persisted_position: f64,
     // ---------------- P5-E: verified auto update ----------------
-    /// Feed URL from Store kv `update.feed_url` (env `PEARL_UPDATE_FEED_URL` overrides).
+    /// Feed URL from Store kv `update.feed_url` (env `KORDWIN_UPDATE_FEED_URL` overrides).
     pub update_feed_url: Option<String>,
     /// "Auto check for updates on startup" switch (kv `update.auto_check`, default off).
     pub update_auto_check: bool,
@@ -294,7 +294,7 @@ pub struct PearlUi {
     pub pear_read: crate::pear_import::PearReadResult,
     /// P5-F: onboarding/About checkbox "import proxy + appearance from pear" (default off).
     pub pear_import_enabled: bool,
-    /// P5-F: last import outcome (idempotent, never overwrites saved Pearl settings).
+    /// P5-F: last import outcome (idempotent, never overwrites saved Kordwin settings).
     pub pear_import_status: Option<crate::pear_import::PearImportStatus>,
     /// Update trust anchor (defaults to embedded [`crate::update::UPDATE_PUBLIC_KEY_HEX`];
     /// injectable in tests with ephemeral key pairs).
@@ -322,8 +322,8 @@ fn fmt_n(template: &str, args: &[&str]) -> String {
 }
 
 /// Localized diagnostic cause text by failure kind (mirrors proxy zh text).
-fn diag_reason_text(failure: Option<pearl_proxy::FailureKind>) -> String {
-    use pearl_proxy::FailureKind as F;
+fn diag_reason_text(failure: Option<kordwin_proxy::FailureKind>) -> String {
+    use kordwin_proxy::FailureKind as F;
     match failure {
         None => t(Key::DiagReasonOk).to_string(),
         Some(F::Timeout) => t(Key::DiagReasonTimeout).to_string(),
@@ -335,8 +335,8 @@ fn diag_reason_text(failure: Option<pearl_proxy::FailureKind>) -> String {
 }
 
 /// Localized diagnostic next-step text by failure kind.
-fn diag_suggest_text(failure: Option<pearl_proxy::FailureKind>) -> String {
-    use pearl_proxy::FailureKind as F;
+fn diag_suggest_text(failure: Option<kordwin_proxy::FailureKind>) -> String {
+    use kordwin_proxy::FailureKind as F;
     match failure {
         None => t(Key::DiagSuggestNone).to_string(),
         Some(F::Timeout) => t(Key::DiagSuggestTimeout).to_string(),
@@ -347,7 +347,7 @@ fn diag_suggest_text(failure: Option<pearl_proxy::FailureKind>) -> String {
     }
 }
 
-impl PearlUi {
+impl KordwinUi {
     /// App entry: constructs UI state and starts the home load in the background.
     pub fn new(boot: Boot, process_start: Instant) -> Self {
         let mut ui = Self::new_inner(boot, process_start);
@@ -366,10 +366,10 @@ impl PearlUi {
 
     fn new_inner(boot: Boot, process_start: Instant) -> Self {
         let creds: Arc<dyn CredStore> =
-            Arc::from(pearl_platform_win::default_cred_store(&boot.data_dir));
-        let runtime = pearl_proxy::runtime::ProxyRuntime::new(2).ok();
+            Arc::from(kordwin_platform_win::default_cred_store(&boot.data_dir));
+        let runtime = kordwin_proxy::runtime::ProxyRuntime::new(2).ok();
         let handle = runtime.as_ref().map(|r| r.handle());
-        let system = pearl_platform_win::system_proxy_snapshot();
+        let system = kordwin_platform_win::system_proxy_snapshot();
 
         let t_proxy = Instant::now();
         let initial_cfg = boot.proxy_doc.proxy.clone();
@@ -555,7 +555,7 @@ impl PearlUi {
     }
 
     /// Stable signature of the queue content/order/mode (for change detection).
-    fn queue_signature(core: &pearl_engine::queue::QueueCore) -> String {
+    fn queue_signature(core: &kordwin_engine::queue::QueueCore) -> String {
         let ids: Vec<&str> = core
             .queue
             .items
@@ -756,9 +756,9 @@ impl PearlUi {
 
     /// Push the UI theme into egui memory + visuals whenever it changed.
     pub fn sync_theme(&self, ctx: &egui::Context) {
-        let current = ctx.data(|m| m.get_temp::<ThemeState>(egui::Id::new("pearl_theme")));
+        let current = ctx.data(|m| m.get_temp::<ThemeState>(egui::Id::new("kordwin_theme")));
         if current.as_ref() != Some(&self.theme) {
-            pearl_ui_kit::tokens::set_theme(ctx, self.theme.clone());
+            kordwin_ui_kit::tokens::set_theme(ctx, self.theme.clone());
         }
     }
 
@@ -800,7 +800,7 @@ impl PearlUi {
             return;
         }
         self.theme = st;
-        pearl_ui_kit::tokens::set_theme(ctx, self.theme.clone());
+        kordwin_ui_kit::tokens::set_theme(ctx, self.theme.clone());
         self.persist_theme();
     }
 
@@ -870,7 +870,7 @@ impl PearlUi {
         let Some(store) = self.store.clone() else {
             return;
         };
-        let write = move |s: &pearl_store::Store| {
+        let write = move |s: &kordwin_store::Store| {
             let _ = s.set(crate::boot::ONBOARDED_KEY, "1");
             let _ = s.set(WELCOME_DONE_KEY, "1");
         };
@@ -1015,7 +1015,7 @@ impl PearlUi {
     /// generated 512×512 cover into the image LRU disk index (no network) and
     /// enqueues three demo tracks, then applies the requested playback state.
     pub fn seed_demo(&mut self, state: &str) {
-        let base = "https://pearl.invalid/demo-cover-gradient";
+        let base = "https://kordwin.invalid/demo-cover-gradient";
         if state == "loading" {
             // Deterministic Loading state for screenshots: no DualChannel handoff.
             self.player = PlayerController::new(Box::new(MockBackend::new()), EventBus::new());
@@ -1039,10 +1039,10 @@ impl PearlUi {
             }
         }
         let tracks = vec![
-            TrackRef::new("demo-1", "夜航星图", "Pearl 演示", Some(214))
+            TrackRef::new("demo-1", "夜航星图", "Kordwin 演示", Some(214))
                 .with_thumb(Some(base.to_string())),
-            TrackRef::new("demo-2", "玻璃海", "Pearl 演示", Some(187)),
-            TrackRef::new("demo-3", "石墨晨光", "Pearl 演示", Some(241)),
+            TrackRef::new("demo-2", "玻璃海", "Kordwin 演示", Some(187)),
+            TrackRef::new("demo-3", "石墨晨光", "Kordwin 演示", Some(241)),
         ];
         let _ = self.player.handle_op(QueueOp::Enqueue(tracks));
         let _ = self.player.handle_op(QueueOp::Play { index: Some(0) });
@@ -1279,15 +1279,19 @@ impl PearlUi {
         });
     }
 
-    /// Open the login window as a child process (`pearl --login-window`).
+    /// Open the login window as a child process (`kordwin --login-window`).
     /// A separate process avoids tao/eframe event-loop conflicts; after the
     /// window closes the cookie store is re-read (restores `Authenticated`
     /// when a SAPISID was exported). Real Google login is verified at G2.
     fn spawn_login_window(&mut self) {
         // Tests/CI disable the child-process window (current_exe is the test
         // binary there); relogin state machine is covered via attempt_relogin.
-        if std::env::var("PEARL_DISABLE_LOGIN_WINDOW").ok().as_deref() == Some("1") {
-            log::info!("login window disabled by PEARL_DISABLE_LOGIN_WINDOW");
+        if std::env::var("KORDWIN_DISABLE_LOGIN_WINDOW")
+            .ok()
+            .as_deref()
+            == Some("1")
+        {
+            log::info!("login window disabled by KORDWIN_DISABLE_LOGIN_WINDOW");
             self.attempt_relogin();
             return;
         }
@@ -1315,7 +1319,7 @@ impl PearlUi {
     /// Re-read the cookie store after a (re)login; restores `Authenticated`
     /// when a SAPISID is present. Never logs cookie values.
     pub fn attempt_relogin(&mut self) {
-        let cs = match pearl_ytm_auth::default_store(&self.data_dir) {
+        let cs = match kordwin_ytm_auth::default_store(&self.data_dir) {
             Ok(cs) => cs,
             Err(_) => return,
         };
@@ -2013,16 +2017,16 @@ impl PearlUi {
             (t(Key::ShortcutsRowLyrics), "—"),
         ];
         egui::Window::new(t(Key::ShortcutsTitle))
-            .id(egui::Id::new("pearl_shortcuts_help"))
+            .id(egui::Id::new("kordwin_shortcuts_help"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .frame(pearl_ui_kit::widgets::surface_frame(ctx))
+            .frame(kordwin_ui_kit::widgets::surface_frame(ctx))
             .show(ctx, |ui| {
                 ui.multiply_opacity(self.help_alpha());
                 ui.set_min_width(380.0);
-                egui::Grid::new("pearl_shortcuts_grid")
+                egui::Grid::new("kordwin_shortcuts_grid")
                     .num_columns(2)
                     .spacing([18.0, 8.0])
                     .show(ui, |ui| {
@@ -2043,7 +2047,7 @@ impl PearlUi {
     }
 
     fn top_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("pearl_top")
+        egui::TopBottomPanel::top("kordwin_top")
             .exact_height(56.0)
             .frame(
                 egui::Frame::new()
@@ -2061,7 +2065,7 @@ impl PearlUi {
                     ui.add_space(16.0);
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.search_text)
-                            .id(egui::Id::new("pearl_search_box"))
+                            .id(egui::Id::new("kordwin_search_box"))
                             .hint_text(t(Key::SearchPlaceholder))
                             .desired_width(380.0),
                     );
@@ -2104,7 +2108,7 @@ impl PearlUi {
         } else {
             Tokens::SIDEBAR_WIDTH
         };
-        egui::SidePanel::left("pearl_nav")
+        egui::SidePanel::left("kordwin_nav")
             .resizable(false)
             .exact_width(width)
             .frame(
@@ -2523,8 +2527,8 @@ impl PearlUi {
         parts.join(" · ")
     }
 
-    /// Read-only import of the cached pear plan into Pearl. Never overwrites
-    /// settings already saved in Pearl (idempotent). Returns the outcome.
+    /// Read-only import of the cached pear plan into Kordwin. Never overwrites
+    /// settings already saved in Kordwin (idempotent). Returns the outcome.
     pub fn apply_pear_import(
         &mut self,
         ctx: &egui::Context,
@@ -2937,7 +2941,7 @@ impl PearlUi {
                     self.appearance_page(ui);
                 } else if tab == SettingsTab::About {
                     surface_frame(ui.ctx()).show(ui, |ui| {
-                        ui.label(format!("Pearl {} · MIT", crate::version_label()));
+                        ui.label(format!("{} · MIT", crate::version_label()));
                         ui.label(
                             egui::RichText::new(fmt_n(t(Key::StageLabelFmt), &[crate::APP_STAGE]))
                                 .color(palette(ui).text_secondary),
@@ -3176,7 +3180,7 @@ impl PearlUi {
                         }
                     });
                     ui.add_space(8.0);
-                    // P5-F: read-only pear-desktop import (idempotent; never overwrites saved Pearl settings).
+                    // P5-F: read-only pear-desktop import (idempotent; never overwrites saved Kordwin settings).
                     surface_frame(ui.ctx()).show(ui, |ui| {
                         let pal = palette(ui);
                         ui.label(
@@ -3250,7 +3254,7 @@ impl PearlUi {
 
     // ---------------- P5-E: verified auto update (check / download / install) ----------------
 
-    /// Effective feed URL: `PEARL_UPDATE_FEED_URL` env overrides `update.feed_url` kv.
+    /// Effective feed URL: `KORDWIN_UPDATE_FEED_URL` env overrides `update.feed_url` kv.
     pub fn effective_update_feed(&self) -> Option<String> {
         crate::update::resolve_feed_url(self.update_feed_url.as_deref())
     }
@@ -3264,7 +3268,7 @@ impl PearlUi {
         } else {
             // Headless/tests without a runtime handle: tiny background runtime.
             let _ = std::thread::Builder::new()
-                .name("pearl-update-bg".into())
+                .name("kordwin-update-bg".into())
                 .spawn(move || {
                     if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
@@ -3445,7 +3449,7 @@ impl PearlUi {
         let gpu = self.glass_adapter_desc.clone();
         let tx = self.tx.clone();
         std::thread::Builder::new()
-            .name("pearl-diag-export".into())
+            .name("kordwin-diag-export".into())
             .spawn(move || {
                 let res = crate::diag::export_diagnostics(&data_dir, &out, gpu.as_deref())
                     .map_err(|e| e.to_string());
@@ -3589,7 +3593,7 @@ impl PearlUi {
                     .size(16.0),
             );
             ui.add_space(4.0);
-            for (pair, ratio) in pearl_ui_kit::tokens::contrast_pairs(&self.theme.palette()) {
+            for (pair, ratio) in kordwin_ui_kit::tokens::contrast_pairs(&self.theme.palette()) {
                 let name = match pair {
                     ContrastPair::TextOnBg => t(Key::ContrastTextBg),
                     ContrastPair::TextOnSurface => t(Key::ContrastTextSurface),
@@ -3854,7 +3858,7 @@ impl PearlUi {
                         ));
                     }
                     // D23-3⑤: 按「原因」聚合去重（失败类型枚举），并把原因/建议本地化。
-                    let mut seen: Vec<Option<pearl_proxy::FailureKind>> = Vec::new();
+                    let mut seen: Vec<Option<kordwin_proxy::FailureKind>> = Vec::new();
                     for tgt in &rep.targets {
                         if !seen.contains(&tgt.failure) {
                             seen.push(tgt.failure);
@@ -4716,7 +4720,7 @@ impl PearlUi {
             }
             QueueState::Loading | QueueState::Buffering => {
                 self.themed_card(ui, None, |this, ui| {
-                    pearl_ui_kit::widgets::loading_body(ui, t(Key::PlaybackLoading));
+                    kordwin_ui_kit::widgets::loading_body(ui, t(Key::PlaybackLoading));
                     if let Some(track) = &current {
                         ui.add_space(8.0);
                         this.cover_ui(ui, track.thumb_url.as_deref(), ThumbSize::W544, 300.0);

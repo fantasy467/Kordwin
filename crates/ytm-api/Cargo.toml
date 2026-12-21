@@ -10,9 +10,9 @@ serde_json.workspace = true
 log.workspace = true
 sha2.workspace = true
 image.workspace = true
-pearl-proxy = { path = "../proxy" }
-pearl-store = { path = "../store" }
-pearl-ytm-auth = { path = "../ytm-auth" }
+kordwin-proxy = { path = "../proxy" }
+kordwin-store = { path = "../store" }
+kordwin-ytm-auth = { path = "../ytm-auth" }
 
 # One-shot online library recheck (D20-4, temporary tool).
 [[example]]
@@ -21,4 +21,4 @@ required-features = []
 
 [dev-dependencies]
 tokio.workspace = true
-pearl-core = { path = "../core" }
+kordwin-core = { path = "../core" }

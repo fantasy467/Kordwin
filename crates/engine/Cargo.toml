@@ -1,19 +1,19 @@
 [package]
-name = "pearl-engine"
+name = "kordwin-engine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-pearl-core = { path = "../core" }
-pearl-audio = { path = "../audio" }
+kordwin-core = { path = "../core" }
+kordwin-audio = { path = "../audio" }
 log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
 # wry/tao are heavy; gate the bridge window behind a feature so the default
-# workspace gate stays lean (same pattern as pearl-ytm-auth login-window).
+# workspace gate stays lean (same pattern as kordwin-ytm-auth login-window).
 [features]
 default = []
 bridge = ["dep:wry", "dep:tao", "dep:gtk"]
@@ -42,4 +42,4 @@ required-features = ["bridge"]
 [dev-dependencies]
 url.workspace = true
 tokio.workspace = true
-pearl-proxy = { path = "../proxy" }
+kordwin-proxy = { path = "../proxy" }

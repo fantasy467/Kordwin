@@ -1,6 +1,6 @@
 //! P4-D monitor / DPI adapter.
 //!
-//! The layout math itself is platform-neutral (`pearl-ui-kit::layout`); this
+//! The layout math itself is platform-neutral (`kordwin-ui-kit::layout`); this
 //! module wraps the Windows monitor & DPI APIs behind [`MonitorApi`] so the
 //! logic is unit-testable on Linux with mocks and the Windows implementation
 //! is verified by cross-compilation (real multi-monitor behaviour is a G3

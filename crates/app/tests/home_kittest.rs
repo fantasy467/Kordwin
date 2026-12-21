@@ -1,9 +1,9 @@
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
-use pearl_app::boot;
-use pearl_app::shell::{DetailKind, Route};
-use pearl_app::ui::PearlUi;
-use pearl_store::Store;
+use kordwin_app::boot;
+use kordwin_app::shell::{DetailKind, Route};
+use kordwin_app::ui::KordwinUi;
+use kordwin_store::Store;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use ytm_api::HomePage;
@@ -12,7 +12,7 @@ const HOME_FIXTURE: &str = include_str!("../../ytm-api/tests/fixtures/home.json"
 
 fn temp_dir(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!(
-        "pearl-home-{tag}-{}-{}",
+        "kordwin-home-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -29,14 +29,14 @@ fn dead_port() -> u16 {
 }
 
 fn seed(dir: &Path, with_cache: bool, dead: u16) {
-    let store = Store::open(&dir.join("pearl.db")).unwrap();
+    let store = Store::open(&dir.join("kordwin.db")).unwrap();
     store.set(boot::WELCOME_DONE_KEY, "1").unwrap();
-    let cfg = pearl_proxy::manual_config_from_url(
+    let cfg = kordwin_proxy::manual_config_from_url(
         &format!("socks5://127.0.0.1:{dead}"),
-        &pearl_core::cred::LinuxFileStore::new(dir),
+        &kordwin_core::cred::LinuxFileStore::new(dir),
     )
     .unwrap();
-    let doc = pearl_proxy::ProxyConfigDoc::new(cfg);
+    let doc = kordwin_proxy::ProxyConfigDoc::new(cfg);
     store
         .set(
             boot::PROXY_CONFIG_KEY,
@@ -65,11 +65,11 @@ fn now_secs() -> i64 {
         .as_secs() as i64
 }
 
-fn harness_for(ui: PearlUi) -> Harness<'static, PearlUi> {
-    Harness::new_state(|ctx, ui: &mut PearlUi| ui.ui(ctx), ui)
+fn harness_for(ui: KordwinUi) -> Harness<'static, KordwinUi> {
+    Harness::new_state(|ctx, ui: &mut KordwinUi| ui.ui(ctx), ui)
 }
 
-fn wait_home(harness: &mut Harness<'static, PearlUi>, max_steps: usize) -> usize {
+fn wait_home(harness: &mut Harness<'static, KordwinUi>, max_steps: usize) -> usize {
     let mut steps = 0;
     loop {
         harness.step();
@@ -89,7 +89,7 @@ fn offline_cache_home_shows_content_notice_and_local_state() {
     seed(&dir, true, dead);
     let b = boot::boot(dir.clone());
     assert!(b.cached_home.is_some(), "boot must preload cached home");
-    let ui = PearlUi::new_headless(b, Instant::now());
+    let ui = KordwinUi::new_headless(b, Instant::now());
     assert!(!ui.show_welcome, "welcome.done=1 => show home directly");
     assert!(ui.home_page.is_some());
     let mut harness = harness_for(ui);
@@ -125,7 +125,10 @@ fn offline_cache_home_shows_content_notice_and_local_state() {
         Some("离线 · 显示缓存")
     );
     // D23-3④: 首页加载失败（全部探测失败）→ Degraded/离线。
-    assert_eq!(s.network.status, pearl_core::state::NetworkStatus::Degraded);
+    assert_eq!(
+        s.network.status,
+        kordwin_core::state::NetworkStatus::Degraded
+    );
     assert!(harness.query_by_label("离线 · 显示缓存").is_some());
     assert!(harness.query_by_label("重试").is_some());
     // Reloaded page still shows the shelf title.
@@ -149,7 +152,7 @@ fn home_card_click_opens_detail_route() {
     let dir = temp_dir("click");
     seed(&dir, true, dead_port());
     let b = boot::boot(dir.clone());
-    let ui = PearlUi::new_headless(b, Instant::now());
+    let ui = KordwinUi::new_headless(b, Instant::now());
     let mut harness = harness_for(ui);
     harness.run();
     let item = harness.state().home_page.as_ref().unwrap().sections[0].items[0].clone();
@@ -203,7 +206,7 @@ fn cold_home_without_cache_offline_shows_error_retry_and_empty_state() {
     let dir = temp_dir("coldfail");
     seed(&dir, false, dead_port());
     let b = boot::boot(dir.clone());
-    let ui = PearlUi::new_headless(b, Instant::now());
+    let ui = KordwinUi::new_headless(b, Instant::now());
     let mut harness = harness_for(ui);
     harness.run();
     assert!(harness.state().home_page.is_none());

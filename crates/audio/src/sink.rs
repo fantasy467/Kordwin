@@ -196,7 +196,7 @@ mod tests {
     #[test]
     fn wav_sink_roundtrip_header_and_pcm() {
         let dir = std::env::temp_dir().join(format!(
-            "pearl-audio-wav-{}-{}",
+            "kordwin-audio-wav-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

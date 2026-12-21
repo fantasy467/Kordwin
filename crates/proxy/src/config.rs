@@ -1,11 +1,11 @@
 use anyhow::{anyhow, Result};
-use pearl_core::cred::CredStore;
-use pearl_core::redact::redact_url_userinfo;
+use kordwin_core::cred::CredStore;
+use kordwin_core::redact::redact_url_userinfo;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 8000;
-pub const DEFAULT_CRED_TARGET: &str = "Pearl/proxy";
+pub const DEFAULT_CRED_TARGET: &str = "Kordwin/proxy";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -311,7 +311,7 @@ mod tests {
         assert!(json.contains(r#""timeoutMs":8000"#));
         assert!(json.contains(r#""allowDirectFallback":false"#));
         assert!(json.contains(r#""kind":"credstore""#));
-        assert!(json.contains(r#""target":"Pearl/proxy""#));
+        assert!(json.contains(r#""target":"Kordwin/proxy""#));
         let back: ProxyConfigDoc = serde_json::from_str(&json).unwrap();
         assert_eq!(back, doc);
     }
@@ -382,9 +382,9 @@ mod tests {
 
     #[test]
     fn manual_from_url_splits_credentials() {
-        let dir = std::env::temp_dir().join(format!("pearl-proxy-cfg-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("kordwin-proxy-cfg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let store = pearl_core::cred::LinuxFileStore::new(&dir);
+        let store = kordwin_core::cred::LinuxFileStore::new(&dir);
         let cfg =
             manual_config_from_url("socks5://alice:SecretSentinel_123@127.0.0.1:1080", &store)
                 .unwrap();

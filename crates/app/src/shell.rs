@@ -1,4 +1,4 @@
-use pearl_ui_kit::i18n::Key;
+use kordwin_ui_kit::i18n::Key;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -220,7 +220,7 @@ mod tests {
     #[test]
     fn settings_tabs_all_have_labels() {
         for tab in SettingsTab::ALL {
-            assert!(!pearl_ui_kit::t(tab.label_key()).is_empty());
+            assert!(!kordwin_ui_kit::t(tab.label_key()).is_empty());
         }
     }
 }

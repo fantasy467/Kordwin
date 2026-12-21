@@ -5,14 +5,14 @@
 //! download -> install failure on non-Windows / opt-in auto check).
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
-use pearl_app::boot;
-use pearl_app::queue_store::{PersistedQueue, QUEUE_KEY};
-use pearl_app::shell::{Route, SettingsTab};
-use pearl_app::ui::PearlUi;
-use pearl_app::update::{UpdateUiState, KV_AUTO_CHECK, KV_FEED_URL};
-use pearl_core::update::{canonical_payload, encode_hex, sha256_hex, UpdateManifest};
-use pearl_engine::queue::{QueueOp, RepeatMode, TrackRef};
-use pearl_engine::PlayerEvent;
+use kordwin_app::boot;
+use kordwin_app::queue_store::{PersistedQueue, QUEUE_KEY};
+use kordwin_app::shell::{Route, SettingsTab};
+use kordwin_app::ui::KordwinUi;
+use kordwin_app::update::{UpdateUiState, KV_AUTO_CHECK, KV_FEED_URL};
+use kordwin_core::update::{canonical_payload, encode_hex, sha256_hex, UpdateManifest};
+use kordwin_engine::queue::{QueueOp, RepeatMode, TrackRef};
+use kordwin_engine::PlayerEvent;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 fn temp_dir(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!(
-        "pearl-p5r2-{tag}-{}-{}",
+        "kordwin-p5r2-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -34,23 +34,23 @@ fn temp_dir(tag: &str) -> PathBuf {
     p
 }
 
-fn make_ui(dir: &Path) -> PearlUi {
-    std::env::set_var("PEARL_DISABLE_LOGIN_WINDOW", "1");
+fn make_ui(dir: &Path) -> KordwinUi {
+    std::env::set_var("KORDWIN_DISABLE_LOGIN_WINDOW", "1");
     if let Some(s) = &boot::boot(dir.to_path_buf()).store {
         let _ = s.set(boot::WELCOME_DONE_KEY, "1");
     }
     let b = boot::boot(dir.to_path_buf());
-    let mut ui = PearlUi::new_headless(b, Instant::now());
+    let mut ui = KordwinUi::new_headless(b, Instant::now());
     ui.show_welcome = false;
     ui
 }
 
-fn harness_for(ui: PearlUi) -> Harness<'static, PearlUi> {
+fn harness_for(ui: KordwinUi) -> Harness<'static, KordwinUi> {
     let mut font_installed = false;
     Harness::new_state(
-        move |ctx, u: &mut PearlUi| {
+        move |ctx, u: &mut KordwinUi| {
             if !font_installed {
-                font_installed = pearl_ui_kit::fonts::install_cjk_font(ctx);
+                font_installed = kordwin_ui_kit::fonts::install_cjk_font(ctx);
             }
             u.ui(ctx)
         },
@@ -179,7 +179,11 @@ fn signed_manifest(
     serde_json::to_vec(&m).unwrap()
 }
 
-fn wait_until<F: Fn(&PearlUi) -> bool>(harness: &mut Harness<'static, PearlUi>, what: &str, f: F) {
+fn wait_until<F: Fn(&KordwinUi) -> bool>(
+    harness: &mut Harness<'static, KordwinUi>,
+    what: &str,
+    f: F,
+) {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
         harness.step();
@@ -267,7 +271,7 @@ fn queue_persists_and_restores_items_index_and_position() {
     // restored position is sought on the restored current track.
     assert_eq!(
         h2.state().player.state(),
-        pearl_engine::queue::QueueState::Idle
+        kordwin_engine::queue::QueueState::Idle
     );
     h2.state_mut()
         .player
@@ -326,7 +330,7 @@ fn queue_persists_and_restores_items_index_and_position() {
 #[test]
 fn about_update_not_configured_then_manual_check_download_and_install_guard() {
     // ---------- Part A: no feed configured (default) ----------
-    assert!(std::env::var("PEARL_UPDATE_FEED_URL").is_err());
+    assert!(std::env::var("KORDWIN_UPDATE_FEED_URL").is_err());
     let dir0 = temp_dir("upd-none");
     let mut ui = make_ui(&dir0);
     ui.state.navigate(Route::Settings(SettingsTab::About));
@@ -336,7 +340,7 @@ fn about_update_not_configured_then_manual_check_download_and_install_guard() {
     assert!(h.query_by_label("软件更新").is_some());
     assert!(h
         .query_by_label_contains(
-            "未配置更新源（设置环境变量 PEARL_UPDATE_FEED_URL 或配置 update.feed_url）"
+            "未配置更新源（设置环境变量 KORDWIN_UPDATE_FEED_URL 或配置 update.feed_url）"
         )
         .is_some());
     assert!(h.query_by_label("检查更新").is_some());
@@ -411,7 +415,7 @@ fn about_update_not_configured_then_manual_check_download_and_install_guard() {
         unreachable!()
     };
     assert_eq!(version, "0.9.0");
-    assert_eq!(path, dir.join("updates").join("pearl-setup-0.9.0.exe"));
+    assert_eq!(path, dir.join("updates").join("kordwin-setup-0.9.0.exe"));
     assert_eq!(std::fs::read(&path).unwrap(), installer);
     assert_eq!(sha256_hex(&std::fs::read(&path).unwrap()), sha);
     assert!(h
@@ -425,7 +429,7 @@ fn about_update_not_configured_then_manual_check_download_and_install_guard() {
     h.run();
     match &h.state().update_state {
         UpdateUiState::Failed { kind, detail } => {
-            assert_eq!(*kind, pearl_app::update::UpdateErrorKind::Io);
+            assert_eq!(*kind, kordwin_app::update::UpdateErrorKind::Io);
             assert!(
                 detail.contains("only supported on Windows"),
                 "detail={detail}"

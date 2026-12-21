@@ -1,4 +1,4 @@
-//! Pearl ProxyManager core: config model, rules, Egress (single egress controller),
+//! Kordwin ProxyManager core: config model, rules, Egress (single egress controller),
 //! hot-switch manager and background runtime.
 
 pub mod config;

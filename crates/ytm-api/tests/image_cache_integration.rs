@@ -1,8 +1,8 @@
 //! P2-F integration tests: cover download-through-Egress, disk hit without
 //! re-download, and 404 placeholder. Uses a local mock HTTP server (no external net).
-use pearl_core::cred::LinuxFileStore;
-use pearl_proxy::{Egress, ProxyConfig};
-use pearl_store::Store;
+use kordwin_core::cred::LinuxFileStore;
+use kordwin_proxy::{Egress, ProxyConfig};
+use kordwin_store::Store;
 use std::io::{Cursor, Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -124,7 +124,7 @@ fn load_with_retry(
 
 fn setup(tag: &str) -> (Arc<Store>, std::path::PathBuf) {
     let tmp = std::env::temp_dir().join(format!(
-        "pearl-img-int-{tag}-{}-{}",
+        "kordwin-img-int-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -132,7 +132,7 @@ fn setup(tag: &str) -> (Arc<Store>, std::path::PathBuf) {
             .as_nanos()
     ));
     std::fs::create_dir_all(&tmp).unwrap();
-    (Arc::new(Store::open(&tmp.join("pearl.db")).unwrap()), tmp)
+    (Arc::new(Store::open(&tmp.join("kordwin.db")).unwrap()), tmp)
 }
 
 fn cache(store: Arc<Store>, tmp: &std::path::Path) -> ImageCache {

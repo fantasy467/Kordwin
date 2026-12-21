@@ -10,6 +10,10 @@ use pearl_engine::dual::DualChannel;
 use pearl_engine::native::NativeBackend;
 use pearl_engine::queue::{QueueOp, QueueState, TrackRef};
 use pearl_engine::{PlayerController, PlayerEvent};
+use pearl_platform_win::media_session::{
+    command_for_hotkey, command_for_smtc_button, command_for_tray_action, MediaCommand, SmtcButton,
+};
+use pearl_platform_win::native_shell::{HotkeyAction, PumpEvent, TrayAction};
 use pearl_proxy::{
     DiagnosisReport, Egress, EgressManager, ProxyConfig, ProxyConfigDoc, ProxyMode, RuleAction,
 };
@@ -220,6 +224,13 @@ pub struct PearlUi {
     pub status_anim_at: Option<f64>,
     /// Egui clock (seconds) when the shortcut help overlay opened.
     pub help_anim_at: Option<f64>,
+    // ---------------- P4-D: native shell (tray / hotkeys / SMTC) wiring ----------------
+    /// Number of "show main window" requests handled from the tray.
+    pub native_show_requests: u32,
+    /// Number of "quit" requests handled from the tray.
+    pub native_quit_requests: u32,
+    /// Pixels-per-point observed in the latest frame (DPI / zoom smoke + tests).
+    pub last_ppp: f32,
 }
 
 /// Retry target for unified error state blocks.
@@ -431,6 +442,9 @@ impl PearlUi {
             last_bar_state: QueueState::Idle,
             status_anim_at: None,
             help_anim_at: None,
+            native_show_requests: 0,
+            native_quit_requests: 0,
+            last_ppp: 1.0,
         }
     }
 
@@ -1533,6 +1547,7 @@ impl PearlUi {
 
     pub fn ui(&mut self, ctx: &egui::Context) {
         self.frames += 1;
+        self.last_ppp = ctx.pixels_per_point();
         self.frame_now = ctx.input(|i| i.time);
         self.sync_theme(ctx);
         self.glass_slot = 0;
@@ -1572,6 +1587,67 @@ impl PearlUi {
             || self.search.debounce_at.is_some()
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    }
+
+    // ---------------- P4-D: native shell action wiring (D22-3) ----------------
+
+    /// Apply a playback command coming from SMTC / tray menu / media hotkey.
+    pub fn handle_media_command(&mut self, ctx: &egui::Context, cmd: MediaCommand) {
+        match cmd {
+            MediaCommand::PlayPause => {
+                let _ = self.player.handle_op(QueueOp::PlayPause);
+            }
+            MediaCommand::Next => {
+                let _ = self.player.handle_op(QueueOp::Next);
+            }
+            MediaCommand::Previous => {
+                let _ = self.player.handle_op(QueueOp::Prev);
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    /// Handle an SMTC `ButtonPressed` event (Play/Pause/Next/Previous → queue op).
+    pub fn handle_smtc_button(&mut self, ctx: &egui::Context, button: SmtcButton) {
+        if let Some(cmd) = command_for_smtc_button(button) {
+            self.handle_media_command(ctx, cmd);
+        }
+    }
+
+    /// Handle a global media hotkey event from the native pump.
+    pub fn handle_hotkey(&mut self, ctx: &egui::Context, action: HotkeyAction) {
+        self.handle_media_command(ctx, command_for_hotkey(action));
+    }
+
+    /// Handle a tray right-click menu action (Show / PlayPause / Next / Prev / Quit).
+    pub fn handle_tray_action(&mut self, ctx: &egui::Context, action: TrayAction) {
+        match action {
+            TrayAction::Show => {
+                self.native_show_requests += 1;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.request_repaint();
+            }
+            TrayAction::Quit => {
+                self.native_quit_requests += 1;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            other => {
+                if let Some(cmd) = command_for_tray_action(other) {
+                    self.handle_media_command(ctx, cmd);
+                }
+            }
+        }
+    }
+
+    /// Dispatch an event from the native tray/hotkey pump thread.
+    pub fn handle_pump_event(&mut self, ctx: &egui::Context, ev: PumpEvent) {
+        match ev {
+            PumpEvent::Tray(a) => self.handle_tray_action(ctx, a),
+            PumpEvent::Hotkey(h) => self.handle_hotkey(ctx, h),
+            PumpEvent::Closed => log::warn!("native tray/hotkey pump closed"),
         }
     }
 
@@ -3086,6 +3162,9 @@ impl PearlUi {
             let state = core.state;
             let current = core.queue.current().cloned();
             let has_queue = !core.queue.is_empty();
+            // P4-D: on narrow logical widths (e.g. 1280×800 @ 200% → 640pt) drop
+            // the progress/title block so controls + Queue stay inside the bar.
+            let compact = ui.available_width() < 520.0;
             ui.horizontal(|ui| {
                 // D23-3③: 空态（无队列）时 上一首 / 播放 / 下一首 置灰。
                 let prev = ui.add_enabled(has_queue, egui::Button::new(t(Key::PlayerPrev)));
@@ -3105,37 +3184,50 @@ impl PearlUi {
                     let _ = self.player.handle_op(QueueOp::Next);
                 }
                 // Progress + title (read-only here; seek handled on drag end).
-                let dur = current
-                    .as_ref()
-                    .and_then(|t| t.duration_secs.map(f64::from));
-                if let (Some(p), Some(d)) = (self.player.backend_position(), dur) {
-                    if d > 0.0 {
-                        let frac = (p / d).clamp(0.0, 1.0) as f32;
-                        ui.add(
-                            egui::ProgressBar::new(frac)
-                                .text(format!("{} / {}", fmt_secs(p), fmt_secs(d)))
-                                .desired_width(220.0),
-                        );
+                // Compact mode (narrow logical width) hides them to avoid overflow.
+                if !compact {
+                    let dur = current
+                        .as_ref()
+                        .and_then(|t| t.duration_secs.map(f64::from));
+                    if let (Some(p), Some(d)) = (self.player.backend_position(), dur) {
+                        if d > 0.0 {
+                            let frac = (p / d).clamp(0.0, 1.0) as f32;
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .text(format!("{} / {}", fmt_secs(p), fmt_secs(d)))
+                                    .desired_width(220.0),
+                            );
+                        }
                     }
-                }
-                match &current {
-                    Some(track) => {
-                        ui.label(
-                            egui::RichText::new(format!("{} — {}", track.title, track.artists))
-                                .size(12.0)
-                                .color(palette(ui).text_secondary),
-                        );
-                    }
-                    None => {
-                        // D23-3②: 正式空态文案（P3-C 三态已交付；不再出现「播放条占位」）。
-                        ui.label(
-                            egui::RichText::new(t(Key::PlaybackEmptyTitle)).color(palette(ui).text),
-                        );
-                        ui.label(
-                            egui::RichText::new(t(Key::PlaybackEmptyHint))
-                                .size(12.0)
-                                .color(palette(ui).text_secondary),
-                        );
+                    match &current {
+                        Some(track) => {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!(
+                                        "{} — {}",
+                                        track.title, track.artists
+                                    ))
+                                    .size(12.0)
+                                    .color(palette(ui).text_secondary),
+                                )
+                                .truncate(),
+                            );
+                        }
+                        None => {
+                            // D23-3②: 正式空态文案（P3-C 三态已交付；不再出现「播放条占位」）。
+                            ui.label(
+                                egui::RichText::new(t(Key::PlaybackEmptyTitle))
+                                    .color(palette(ui).text),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(t(Key::PlaybackEmptyHint))
+                                        .size(12.0)
+                                        .color(palette(ui).text_secondary),
+                                )
+                                .truncate(),
+                            );
+                        }
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3229,6 +3321,57 @@ impl PearlUi {
     /// Immersive now-playing page (P4-B): 544 cover (cover LRU) + GPU-blurred
     /// cover backdrop + lyrics card (text scroll, hidden when unavailable) +
     /// queue + controls; three states: loading / playing / failure.
+    /// Title / progress / transport buttons block of the immersive player.
+    fn now_playing_info_ui(&mut self, ui: &mut egui::Ui, current: Option<&TrackRef>) {
+        if let Some(track) = current {
+            ui.label(
+                egui::RichText::new(&track.title)
+                    .size(24.0)
+                    .strong()
+                    .color(palette(ui).text),
+            );
+            ui.label(
+                egui::RichText::new(&track.artists)
+                    .size(14.0)
+                    .color(palette(ui).text_secondary),
+            );
+        }
+        ui.add_space(10.0);
+        let dur = current.and_then(|t| t.duration_secs.map(f64::from));
+        let (p, d) = self.player.backend_position_dur(dur);
+        ui.add(
+            egui::ProgressBar::new(if d > 0.0 {
+                ((p / d).clamp(0.0, 1.0)) as f32
+            } else {
+                0.0
+            })
+            .text(format!("{} / {}", fmt_secs(p), fmt_secs(d))),
+        );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.button(t(Key::PlayerPrev)).clicked() {
+                let _ = self.player.handle_op(QueueOp::Prev);
+            }
+            if ui.button(t(Key::PlayerPlayPause)).clicked() {
+                let _ = self.player.handle_op(QueueOp::PlayPause);
+            }
+            if ui.button(t(Key::PlayerNext)).clicked() {
+                let _ = self.player.handle_op(QueueOp::Next);
+            }
+            let st = self.player.state();
+            let st_label = match st {
+                QueueState::Paused => t(Key::PlaybackStatePaused),
+                QueueState::Playing => t(Key::PlaybackStatePlaying),
+                _ => "",
+            };
+            ui.label(
+                egui::RichText::new(st_label)
+                    .size(12.0)
+                    .color(palette(ui).text),
+            );
+        });
+    }
+
     fn render_now_playing(&mut self, ui: &mut egui::Ui) {
         let glass = self.glass_active();
         let theme = self.theme.clone();
@@ -3301,99 +3444,89 @@ impl PearlUi {
                 });
             }
             QueueState::Playing | QueueState::Paused => {
-                self.themed_card(ui, None, |this, ui| {
-                    ui.horizontal_top(|ui| {
-                        if let Some(track) = &current {
-                            // 544 cover through the cover LRU.
-                            this.cover_ui(ui, track.thumb_url.as_deref(), ThumbSize::W544, 300.0);
-                        }
-                        ui.add_space(8.0);
-                        ui.vertical(|ui| {
-                            if let Some(track) = &current {
-                                ui.label(
-                                    egui::RichText::new(&track.title)
-                                        .size(24.0)
-                                        .strong()
-                                        .color(palette(ui).text),
+                // P4-D: vertical scroll + adaptive cover so short/narrow logical
+                // viewports (e.g. 1920×1080 @ 200% → 960×540pt) keep transport
+                // controls reachable without overflowing.
+                egui::ScrollArea::vertical()
+                    .id_salt("now_playing_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let narrow = ui.available_width() < 760.0;
+                        let avail_h = ui.available_height();
+                        let cover = if avail_h < 420.0 {
+                            160.0
+                        } else if avail_h < 560.0 {
+                            220.0
+                        } else {
+                            300.0
+                        };
+                        self.themed_card(ui, None, |this, ui| {
+                            let draw_cover = |this: &mut Self, ui: &mut egui::Ui| {
+                                if let Some(track) = &current {
+                                    // 544 cover through the cover LRU.
+                                    this.cover_ui(
+                                        ui,
+                                        track.thumb_url.as_deref(),
+                                        ThumbSize::W544,
+                                        cover,
+                                    );
+                                }
+                            };
+                            if narrow {
+                                // Keep the cover a square (placeholder frames would
+                                // otherwise stretch to the card width in a vertical UI).
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(cover, cover),
+                                    egui::Layout::left_to_right(egui::Align::Min),
+                                    |ui| {
+                                        draw_cover(this, ui);
+                                    },
                                 );
-                                ui.label(
-                                    egui::RichText::new(&track.artists)
-                                        .size(14.0)
-                                        .color(palette(ui).text_secondary),
-                                );
+                                ui.add_space(8.0);
+                                this.now_playing_info_ui(ui, current.as_ref());
+                            } else {
+                                ui.horizontal_top(|ui| {
+                                    draw_cover(this, ui);
+                                    ui.add_space(8.0);
+                                    ui.vertical(|ui| {
+                                        this.now_playing_info_ui(ui, current.as_ref());
+                                    });
+                                });
                             }
-                            ui.add_space(10.0);
-                            let dur = current
-                                .as_ref()
-                                .and_then(|t| t.duration_secs.map(f64::from));
-                            let (p, d) = this.player.backend_position_dur(dur);
-                            ui.add(
-                                egui::ProgressBar::new(if d > 0.0 {
-                                    ((p / d).clamp(0.0, 1.0)) as f32
-                                } else {
-                                    0.0
-                                })
-                                .text(format!(
-                                    "{} / {}",
-                                    fmt_secs(p),
-                                    fmt_secs(d)
-                                )),
-                            );
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                if ui.button(t(Key::PlayerPrev)).clicked() {
-                                    let _ = this.player.handle_op(QueueOp::Prev);
-                                }
-                                if ui.button(t(Key::PlayerPlayPause)).clicked() {
-                                    let _ = this.player.handle_op(QueueOp::PlayPause);
-                                }
-                                if ui.button(t(Key::PlayerNext)).clicked() {
-                                    let _ = this.player.handle_op(QueueOp::Next);
-                                }
-                                let st = this.player.state();
-                                let st_label = match st {
-                                    QueueState::Paused => t(Key::PlaybackStatePaused),
-                                    QueueState::Playing => t(Key::PlaybackStatePlaying),
-                                    _ => "",
-                                };
-                                ui.label(
-                                    egui::RichText::new(st_label)
-                                        .size(12.0)
-                                        .color(palette(ui).text),
-                                );
+                            // Lyrics card: pure-text scroll; hidden entirely when unavailable
+                            // (no dead buttons / placeholder entries).
+                            let show_lyrics = this.lyrics_loading || this.lyrics.is_some();
+                            if show_lyrics {
+                                this.themed_card(ui, None, |this2, ui| {
+                                    ui.label(
+                                        egui::RichText::new(t(Key::LyricsTitle))
+                                            .strong()
+                                            .size(14.0),
+                                    );
+                                    ui.add_space(4.0);
+                                    if this2.lyrics_loading {
+                                        ui.label(
+                                            egui::RichText::new(t(Key::LyricsLoading))
+                                                .size(12.0)
+                                                .color(palette(ui).text_secondary),
+                                        );
+                                    } else if let Some(text) = this2.lyrics.clone() {
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("now_playing_lyrics")
+                                            .max_height(180.0)
+                                            .show(ui, |ui| {
+                                                ui.label(egui::RichText::new(text).size(13.0));
+                                            });
+                                    }
+                                });
+                                ui.add_space(8.0);
+                            }
+                            // Queue merged into the immersive page.
+                            this.themed_card(ui, None, |this2, ui| {
+                                this2.now_playing_queue_ui(ui);
                             });
                         });
                     });
-                    ui.add_space(10.0);
-                    // Lyrics card: pure-text scroll; hidden entirely when unavailable
-                    // (no dead buttons / placeholder entries).
-                    let show_lyrics = this.lyrics_loading || this.lyrics.is_some();
-                    if show_lyrics {
-                        this.themed_card(ui, None, |this2, ui| {
-                            ui.label(egui::RichText::new(t(Key::LyricsTitle)).strong().size(14.0));
-                            ui.add_space(4.0);
-                            if this2.lyrics_loading {
-                                ui.label(
-                                    egui::RichText::new(t(Key::LyricsLoading))
-                                        .size(12.0)
-                                        .color(palette(ui).text_secondary),
-                                );
-                            } else if let Some(text) = this2.lyrics.clone() {
-                                egui::ScrollArea::vertical()
-                                    .id_salt("now_playing_lyrics")
-                                    .max_height(180.0)
-                                    .show(ui, |ui| {
-                                        ui.label(egui::RichText::new(text).size(13.0));
-                                    });
-                            }
-                        });
-                        ui.add_space(8.0);
-                    }
-                    // Queue merged into the immersive page.
-                    this.themed_card(ui, None, |this2, ui| {
-                        this2.now_playing_queue_ui(ui);
-                    });
-                });
             }
         }
     }

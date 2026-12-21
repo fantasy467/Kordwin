@@ -51,6 +51,61 @@ impl MediaSession for MemoryMediaSession {
     }
 }
 
+/// Buttons delivered by the Windows SMTC (`ButtonPressed` event), reduced to
+/// the logical set Pearl reacts to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmtcButton {
+    Play,
+    Pause,
+    Next,
+    Previous,
+    Stop,
+    Other,
+}
+
+/// Playback control command produced by a native integration (SMTC button,
+/// tray menu or media hotkey) and applied to the player queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaCommand {
+    PlayPause,
+    Next,
+    Previous,
+}
+
+/// Map an SMTC button press to a playback command (Play and Pause both toggle
+/// — the queue state machine resolves the concrete action).
+pub fn command_for_smtc_button(button: SmtcButton) -> Option<MediaCommand> {
+    match button {
+        SmtcButton::Play | SmtcButton::Pause => Some(MediaCommand::PlayPause),
+        SmtcButton::Next => Some(MediaCommand::Next),
+        SmtcButton::Previous => Some(MediaCommand::Previous),
+        SmtcButton::Stop | SmtcButton::Other => None,
+    }
+}
+
+/// Map a tray right-click menu action to a playback command (None for
+/// window/quit actions handled separately).
+pub fn command_for_tray_action(action: crate::native_shell::TrayAction) -> Option<MediaCommand> {
+    use crate::native_shell::TrayAction as T;
+    match action {
+        T::PlayPause => Some(MediaCommand::PlayPause),
+        T::Next => Some(MediaCommand::Next),
+        T::Previous => Some(MediaCommand::Previous),
+        T::Show | T::Quit => None,
+    }
+}
+
+/// Map a native-shell global hotkey (the type carried by `PumpEvent`) to a
+/// playback command.
+pub fn command_for_hotkey(action: crate::native_shell::HotkeyAction) -> MediaCommand {
+    use crate::native_shell::HotkeyAction as H;
+    match action {
+        H::PlayPause => MediaCommand::PlayPause,
+        H::Next => MediaCommand::Next,
+        H::Previous => MediaCommand::Previous,
+    }
+}
+
 /// Global hotkey actions (media keys + Pearl shortcuts).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotkeyAction {
@@ -123,6 +178,50 @@ mod tests {
         assert_eq!(tray_action_label(3), Some("退出"));
         assert_eq!(tray_action_label(4), None);
     }
+
+    #[test]
+    fn smtc_button_mapping_covers_play_pause_next_prev() {
+        assert_eq!(
+            command_for_smtc_button(SmtcButton::Play),
+            Some(MediaCommand::PlayPause)
+        );
+        assert_eq!(
+            command_for_smtc_button(SmtcButton::Pause),
+            Some(MediaCommand::PlayPause)
+        );
+        assert_eq!(
+            command_for_smtc_button(SmtcButton::Next),
+            Some(MediaCommand::Next)
+        );
+        assert_eq!(
+            command_for_smtc_button(SmtcButton::Previous),
+            Some(MediaCommand::Previous)
+        );
+        assert_eq!(command_for_smtc_button(SmtcButton::Stop), None);
+        assert_eq!(command_for_smtc_button(SmtcButton::Other), None);
+        println!("SMTC button_map play/pause->PlayPause next/prev PASS");
+    }
+
+    #[test]
+    fn tray_and_hotkey_map_to_playback_commands() {
+        use crate::native_shell::TrayAction as T;
+        assert_eq!(
+            command_for_tray_action(T::PlayPause),
+            Some(MediaCommand::PlayPause)
+        );
+        assert_eq!(command_for_tray_action(T::Next), Some(MediaCommand::Next));
+        assert_eq!(
+            command_for_tray_action(T::Previous),
+            Some(MediaCommand::Previous)
+        );
+        assert_eq!(command_for_tray_action(T::Show), None);
+        assert_eq!(command_for_tray_action(T::Quit), None);
+        use crate::native_shell::HotkeyAction as H;
+        assert_eq!(command_for_hotkey(H::PlayPause), MediaCommand::PlayPause);
+        assert_eq!(command_for_hotkey(H::Next), MediaCommand::Next);
+        assert_eq!(command_for_hotkey(H::Previous), MediaCommand::Previous);
+        println!("TRAY/HOTKEY -> MediaCommand mapping=PASS");
+    }
 }
 
 #[cfg(windows)]
@@ -131,7 +230,7 @@ pub mod windows_impl {
     //! Pearl's ShellApp passes it once the frame exists). Cross-compile
     //! verified; runtime behaviour is a G2 manual check.
 
-    use super::{MediaSession, MediaSessionSnapshot, PlaybackStatus};
+    use super::{MediaSession, MediaSessionSnapshot, PlaybackStatus, SmtcButton};
     use anyhow::{anyhow, Result};
     use windows::Media::{
         MediaPlaybackType, MusicDisplayProperties, SystemMediaTransportControls,
@@ -168,6 +267,48 @@ pub mod windows_impl {
             let _ = ctrl.SetIsNextEnabled(true);
             let _ = ctrl.SetIsPreviousEnabled(true);
             Ok(Self { ctrl })
+        }
+
+        /// Attach to the main window and subscribe to `ButtonPressed`,
+        /// forwarding Play/Pause/Next/Previous/Stop to `tx` as logical
+        /// [`SmtcButton`] events (the UI thread maps them to playback
+        /// commands via `command_for_smtc_button`).
+        pub fn attach_with_events(
+            hwnd: isize,
+            tx: std::sync::mpsc::Sender<SmtcButton>,
+        ) -> Result<Self> {
+            let c = Self::attach(hwnd)?;
+            c.subscribe_buttons(tx)?;
+            Ok(c)
+        }
+
+        /// Subscribe to `ButtonPressed` on an existing controller instance.
+        pub fn subscribe_buttons(&self, tx: std::sync::mpsc::Sender<SmtcButton>) -> Result<()> {
+            use windows::Foundation::TypedEventHandler;
+            use windows::Media::{
+                SystemMediaTransportControls as S, SystemMediaTransportControlsButton as WinBtn,
+                SystemMediaTransportControlsButtonPressedEventArgs as Args,
+            };
+            let handler = TypedEventHandler::<S, Args>::new(move |_sender, args| {
+                if let Some(args) = args.as_ref() {
+                    if let Ok(btn) = args.Button() {
+                        let mapped = match btn {
+                            WinBtn::Play => SmtcButton::Play,
+                            WinBtn::Pause => SmtcButton::Pause,
+                            WinBtn::Next => SmtcButton::Next,
+                            WinBtn::Previous => SmtcButton::Previous,
+                            WinBtn::Stop => SmtcButton::Stop,
+                            _ => SmtcButton::Other,
+                        };
+                        let _ = tx.send(mapped);
+                    }
+                }
+                Ok(())
+            });
+            self.ctrl
+                .ButtonPressed(&handler)
+                .map_err(|e| anyhow!("SMTC ButtonPressed: {e}"))?;
+            Ok(())
         }
 
         /// Attach from an externally-provided SMTC instance (dependency

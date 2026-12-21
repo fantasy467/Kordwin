@@ -13,6 +13,26 @@ pub enum TrayAction {
 }
 
 impl TrayAction {
+    /// Menu order used by the native right-click menu (Win32 command ids).
+    pub const ALL: [TrayAction; 5] = [
+        Self::Show,
+        Self::PlayPause,
+        Self::Next,
+        Self::Previous,
+        Self::Quit,
+    ];
+
+    /// Stable command id (1..=5) attached to the popup menu items.
+    pub fn menu_index(&self) -> u32 {
+        match self {
+            Self::Show => 1,
+            Self::PlayPause => 2,
+            Self::Next => 3,
+            Self::Previous => 4,
+            Self::Quit => 5,
+        }
+    }
+
     pub fn from_menu_index(index: u32) -> Option<Self> {
         match index {
             1 => Some(Self::Show),
@@ -36,6 +56,7 @@ impl TrayAction {
 }
 
 /// Global hotkey → action mapping (media keys first, then fallback keys).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotkeyAction {
     PlayPause,
     Next,
@@ -51,6 +72,14 @@ pub fn hotkey_from_vk(vk: u32) -> Option<HotkeyAction> {
     }
 }
 
+/// Events forwarded from the native tray/hotkey pump thread to the UI thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PumpEvent {
+    Hotkey(HotkeyAction),
+    Tray(TrayAction),
+    Closed,
+}
+
 /// Win32 constants (kept local — windows-sys re-exports them, but these are
 /// stable ABI values used by the message pump).
 #[allow(dead_code)]
@@ -64,29 +93,24 @@ mod vk {
 
 #[cfg(windows)]
 mod win {
-    use super::{vk, HotkeyAction, TrayAction};
+    use super::{vk, TrayAction};
     use anyhow::{anyhow, Result};
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey;
     use windows_sys::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW,
-        TranslateMessage, CW_USEDEFAULT, MSG, WM_DESTROY, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+        DispatchMessageW, GetCursorPos, GetMessageW, PostMessageW, RegisterClassW,
+        SetForegroundWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, MF_SEPARATOR,
+        MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_COMMAND,
+        WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+        WNDCLASSW, WS_OVERLAPPEDWINDOW,
     };
 
-    /// Events the pump thread forwards to the UI thread (via a Sender or
-    /// channel supplied by the caller).
-    #[allow(dead_code)]
-    pub type PumpEvent = PumpEventInner;
-
-    pub enum PumpEventInner {
-        Hotkey(HotkeyAction),
-        Tray(TrayAction),
-        Closed,
-    }
+    use super::PumpEvent;
 
     /// Register the four media hotkeys on a dedicated message-only window.
     pub fn register_media_hotkeys(hwnd: HWND) -> Result<()> {
@@ -130,11 +154,56 @@ mod win {
         }
     }
 
+    /// Show the native tray right-click menu (CreatePopupMenu / AppendMenuW /
+    /// TrackPopupMenu) and translate the chosen command id into a `TrayAction`
+    /// forwarded through `sender`. Must run on the pump thread (it owns the
+    /// hidden tray window and its message loop).
+    unsafe fn show_tray_menu(hwnd: HWND, sender: &std::sync::mpsc::Sender<PumpEvent>) {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        for action in TrayAction::ALL {
+            if matches!(action, TrayAction::Quit) {
+                AppendMenuW(menu, MF_SEPARATOR, 0, core::ptr::null());
+            }
+            let label: Vec<u16> = action
+                .label()
+                .encode_utf16()
+                .chain(core::iter::once(0))
+                .collect();
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                action.menu_index() as usize,
+                label.as_ptr(),
+            );
+        }
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        // Required so the popup closes when the user clicks elsewhere.
+        SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            core::ptr::null(),
+        );
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+        if let Some(action) = TrayAction::from_menu_index(cmd as u32) {
+            let _ = sender.send(PumpEvent::Tray(action));
+        }
+    }
+
     /// Spawn the hotkey + tray message pump on a dedicated thread. The hidden
     /// pump window owns both the hotkeys and the tray callback; events are
-    /// forwarded to `sender` (a `std::sync::mpsc::Sender<PumpEventInner>`).
+    /// forwarded to `sender` (a `std::sync::mpsc::Sender<PumpEvent>`).
     pub fn spawn_pump(
-        sender: std::sync::mpsc::Sender<PumpEventInner>,
+        sender: std::sync::mpsc::Sender<PumpEvent>,
     ) -> Result<std::thread::JoinHandle<()>> {
         std::thread::Builder::new()
             .name("pearl-tray-hotkey".into())
@@ -165,11 +234,11 @@ mod win {
                         core::ptr::null_mut(),
                     );
                     if hwnd.is_null() {
-                        let _ = sender.send(PumpEventInner::Closed);
+                        let _ = sender.send(PumpEvent::Closed);
                         return;
                     }
                     if register_media_hotkeys(hwnd).is_err() {
-                        let _ = sender.send(PumpEventInner::Closed);
+                        let _ = sender.send(PumpEvent::Closed);
                         return;
                     }
                     let _ = add_tray_icon(hwnd, "Pearl");
@@ -194,23 +263,39 @@ mod win {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        let sender_slot =
+            GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut std::sync::mpsc::Sender<PumpEvent>;
+        let sender = sender_slot.as_ref();
         if msg == super::vk::WM_HOTKEY {
-            let sender_slot = GetWindowLongPtrW(hwnd, GWLP_USERDATA)
-                as *mut std::sync::mpsc::Sender<PumpEventInner>;
-            if let Some(sender) = sender_slot.as_ref() {
+            if let Some(sender) = sender {
                 if let Some(action) = super::hotkey_from_vk(wparam as u32) {
-                    let _ = sender.send(PumpEventInner::Hotkey(action));
+                    let _ = sender.send(PumpEvent::Hotkey(action));
                 }
             }
             return 0;
         }
         if msg == super::vk::WM_TRAYICON {
-            // lParam = mouse message; left click = show, right click menu is a
-            // G2 refinement — map click → Show for now.
-            let sender_slot = GetWindowLongPtrW(hwnd, GWLP_USERDATA)
-                as *mut std::sync::mpsc::Sender<PumpEventInner>;
-            if let Some(sender) = sender_slot.as_ref() {
-                let _ = sender.send(PumpEventInner::Tray(TrayAction::Show));
+            // lParam low word = mouse message: left click shows the main
+            // window, right click opens the native context menu.
+            let mouse = (lparam & 0xFFFF) as u32;
+            if let Some(sender) = sender {
+                match mouse {
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                        let _ = sender.send(PumpEvent::Tray(TrayAction::Show));
+                    }
+                    WM_RBUTTONUP | WM_CONTEXTMENU => show_tray_menu(hwnd, sender),
+                    _ => {}
+                }
+            }
+            return 0;
+        }
+        if msg == WM_COMMAND {
+            // Fallback path when a menu is tracked without TPM_RETURNCMD.
+            if let Some(sender) = sender {
+                let cmd = (wparam & 0xFFFF) as u32;
+                if let Some(action) = TrayAction::from_menu_index(cmd) {
+                    let _ = sender.send(PumpEvent::Tray(action));
+                }
             }
             return 0;
         }
@@ -254,5 +339,37 @@ mod tests {
         assert_eq!(TrayAction::from_menu_index(9), None);
         assert_eq!(TrayAction::Show.label(), "显示主窗口");
         println!("TRAY menu=PASS 5 actions");
+    }
+
+    #[test]
+    fn tray_menu_roundtrip_and_order() {
+        // Every action has a unique command id that round-trips, in menu order:
+        // 显示主窗口 / 播放/暂停 / 下一首 / 上一首 / 退出.
+        let labels: Vec<&str> = TrayAction::ALL.iter().map(|a| a.label()).collect();
+        assert_eq!(
+            labels,
+            vec!["显示主窗口", "播放 / 暂停", "下一首", "上一首", "退出"]
+        );
+        for (i, action) in TrayAction::ALL.iter().enumerate() {
+            assert_eq!(action.menu_index(), i as u32 + 1);
+            assert_eq!(
+                TrayAction::from_menu_index(action.menu_index()),
+                Some(*action)
+            );
+        }
+        assert_eq!(TrayAction::from_menu_index(0), None);
+        assert_eq!(TrayAction::from_menu_index(6), None);
+        println!("TRAY menu_roundtrip=PASS 5/5 ids 1..=5");
+    }
+
+    #[test]
+    fn pump_event_carries_tray_and_hotkey() {
+        let ev = PumpEvent::Tray(TrayAction::PlayPause);
+        assert!(matches!(ev, PumpEvent::Tray(TrayAction::PlayPause)));
+        let ev = PumpEvent::Hotkey(HotkeyAction::Next);
+        assert!(matches!(ev, PumpEvent::Hotkey(HotkeyAction::Next)));
+        let ev = PumpEvent::Closed;
+        assert!(matches!(ev, PumpEvent::Closed));
+        println!("PumpEvent tray/hotkey/closed = PASS");
     }
 }

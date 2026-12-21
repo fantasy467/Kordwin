@@ -68,6 +68,7 @@ pub fn apply_style(ctx: &egui::Context) {
 }
 
 pub use crate::i18n::{lang, set_lang, t_lang, Lang};
+pub use crate::layout::{self, LogicalRect, Rect2, Size2};
 pub use crate::motion::{
     anim_progress, decay, ease_out, fade_alpha, DUR_BAR_MS, DUR_DRAWER_MS, DUR_OVERLAY_MS,
     DUR_PAGE_MS, DUR_TOAST_MS,

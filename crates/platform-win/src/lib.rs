@@ -6,6 +6,7 @@ use std::path::Path;
 
 pub mod cred;
 pub mod media_session;
+pub mod monitor;
 pub mod native_shell;
 
 /// Pick the platform credential store: Windows Credential Manager on Windows,

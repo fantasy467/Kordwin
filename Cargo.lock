@@ -3464,6 +3464,7 @@ dependencies = [
  "pearl-store",
  "pearl-ui-kit",
  "pearl-ytm-auth",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "tokio",

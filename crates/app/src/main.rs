@@ -37,6 +37,8 @@ struct Args {
     open_help: bool,
     /// P4-C: UI language override for screenshots/smoke (`zh` / `en`; not persisted).
     lang: Option<String>,
+    /// P4-D: DPI scale override for screenshots/smoke (`1.0`–`2.0`, not persisted).
+    dpi: Option<f32>,
 }
 
 fn parse_args() -> Args {
@@ -62,6 +64,7 @@ fn parse_args() -> Args {
             "--demo" => args.demo = it.next(),
             "--open-help" => args.open_help = true,
             "--lang" => args.lang = it.next(),
+            "--dpi" => args.dpi = it.next().and_then(|v| v.parse::<f32>().ok()),
             _ => {}
         }
     }
@@ -79,6 +82,16 @@ struct ShellApp {
     auto_close: Option<Duration>,
     perf_path: Option<PathBuf>,
     perf_written: bool,
+    /// P4-D perf smoke: per-frame UI-thread CPU samples (ms).
+    ui_frame_ms: Vec<f64>,
+    /// Native tray/hotkey pump events (Windows only).
+    #[cfg(windows)]
+    native_rx: Option<std::sync::mpsc::Receiver<pearl_platform_win::native_shell::PumpEvent>>,
+    /// SMTC controller kept alive for the app lifetime (Windows only).
+    #[cfg(windows)]
+    smtc: Option<pearl_platform_win::media_session::windows_impl::SmtcController>,
+    #[cfg(windows)]
+    smtc_rx: Option<std::sync::mpsc::Receiver<pearl_platform_win::media_session::SmtcButton>>,
 }
 
 impl ShellApp {
@@ -108,6 +121,11 @@ impl ShellApp {
             }
         }
         pearl_ui_kit::tokens::set_theme(&cc.egui_ctx, ui.theme.clone());
+        if let Some(dpi) = args.dpi {
+            let z = pearl_ui_kit::layout::clamp_dpi_scale(dpi);
+            cc.egui_ctx.set_zoom_factor(z);
+            log::info!("dpi override: zoom_factor={z}");
+        }
         let glass_rt = pearl_app::glass::GlassRuntime::init(cc, &ui.theme, ui.glass_mode);
         ui.glass_adapter_software = glass_rt.adapter_software;
         ui.glass_ready = glass_rt.ready();
@@ -198,6 +216,77 @@ impl ShellApp {
             auto_close: args.auto_close_ms.map(Duration::from_millis),
             perf_path: args.perf_report.clone(),
             perf_written: false,
+            ui_frame_ms: Vec::new(),
+            #[cfg(windows)]
+            native_rx: {
+                let (tx, rx) = std::sync::mpsc::channel();
+                match pearl_platform_win::native_shell::spawn_pump(tx) {
+                    Ok(_handle) => Some(rx),
+                    Err(e) => {
+                        log::warn!("native tray/hotkey pump unavailable: {e}");
+                        None
+                    }
+                }
+            },
+            #[cfg(windows)]
+            smtc: None,
+            #[cfg(windows)]
+            smtc_rx: None,
+        }
+    }
+
+    /// Mean / p95 of per-frame UI-thread CPU time (ms) sampled this session.
+    fn ui_frame_stats(&self) -> (f64, f64, usize) {
+        let n = self.ui_frame_ms.len();
+        if n == 0 {
+            return (0.0, 0.0, 0);
+        }
+        let mean = self.ui_frame_ms.iter().sum::<f64>() / n as f64;
+        let mut v = self.ui_frame_ms.clone();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let k = (n - 1) as f64 * 0.95;
+        let i = k.floor() as usize;
+        let j = (i + 1).min(n - 1);
+        let p95 = v[i] + (v[j] - v[i]) * (k - i as f64);
+        (mean, p95, n)
+    }
+
+    /// Drain native tray/hotkey/SMTC events (Windows only).
+    #[cfg(windows)]
+    fn pump_native(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if self.smtc.is_none() {
+            if let Ok(h) = frame.window_handle() {
+                if let RawWindowHandle::Win32(w) = h.as_raw() {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    match pearl_platform_win::media_session::windows_impl::SmtcController::attach_with_events(
+                        w.hwnd.get(),
+                        tx,
+                    ) {
+                        Ok(c) => {
+                            self.smtc = Some(c);
+                            self.smtc_rx = Some(rx);
+                        }
+                        Err(e) => log::warn!("SMTC attach unavailable: {e}"),
+                    }
+                }
+            }
+        }
+        let events: Vec<_> = self
+            .native_rx
+            .as_ref()
+            .map(|rx| rx.try_iter().collect())
+            .unwrap_or_default();
+        for ev in events {
+            self.ui.handle_pump_event(ctx, ev);
+        }
+        let buttons: Vec<_> = self
+            .smtc_rx
+            .as_ref()
+            .map(|rx| rx.try_iter().collect())
+            .unwrap_or_default();
+        for b in buttons {
+            self.ui.handle_smtc_button(ctx, b);
         }
     }
 
@@ -207,9 +296,13 @@ impl ShellApp {
             return;
         };
         let f = |v: Option<f64>| v.unwrap_or(0.0);
+        let (ui_mean, ui_p95, ui_n) = self.ui_frame_stats();
+        let gp = pearl_app::glass::perf_snapshot();
         let text = format!(
             "t_first_frame_ms={:.2}\nt_interactive_ms={:.2}\nt_db_open_ms={:.2}\nt_proxy_init_ms={:.2}\n\
-             t_home_content_ms={:.2}\nt_page_cached_ms={:.2}\nt_page_network_ms={:.2}\nt_list_frame_ms={:.2}\n",
+             t_home_content_ms={:.2}\nt_page_cached_ms={:.2}\nt_page_network_ms={:.2}\nt_list_frame_ms={:.2}\n\
+             ui_frame_cpu_ms_mean={:.4}\nui_frame_cpu_ms_p95={:.4}\nui_frame_samples={}\n\
+             glass_cpu_us_mean={:.2}\nglass_cpu_us_max={:.2}\nglass_frames={}\n",
             t_first,
             t_inter,
             self.ui.t_db_open_ms,
@@ -218,6 +311,12 @@ impl ShellApp {
             f(self.ui.t_page_cached_ms),
             f(self.ui.t_page_network_ms),
             f(self.ui.last_list_frame_ms),
+            ui_mean,
+            ui_p95,
+            ui_n,
+            gp.mean_us(),
+            gp.max_us(),
+            gp.frames,
         );
         // Only write to the file (no stderr spam); rewritten each frame so late
         // page/list metrics are captured before auto-close.
@@ -257,7 +356,11 @@ impl ShellApp {
 
 impl eframe::App for ShellApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        self.pump_native(ctx, _frame);
+        let t_ui = Instant::now();
         self.ui.ui(ctx);
+        self.ui_frame_ms.push(t_ui.elapsed().as_secs_f64() * 1000.0);
         self.write_perf_if_ready();
         self.handle_screenshot(ctx);
 
@@ -359,10 +462,33 @@ fn main() -> anyhow::Result<()> {
     }
     let ui = PearlUi::new(boot, process_start);
     let started = Instant::now();
+    // P4-D: size the window from the primary monitor's work area + DPI so
+    // 125–200% displays never get an oversized window/minimum.
+    let (win_size, win_min) = match pearl_platform_win::monitor::primary_monitor() {
+        Some(m) => {
+            use pearl_ui_kit::layout::{initial_window_logical, Size2, DEFAULT_LOGICAL};
+            let work = Size2::new(m.work.w as f32, m.work.h as f32);
+            let (inner, min) = initial_window_logical(DEFAULT_LOGICAL, work, m.scale());
+            log::info!(
+                "primary monitor {} dpi={} scale={:.2} work={}x{} → logical window {}x{} min {}x{}",
+                m.device,
+                m.dpi,
+                m.scale(),
+                m.work.w,
+                m.work.h,
+                inner.w,
+                inner.h,
+                min.w,
+                min.h
+            );
+            ([inner.w, inner.h], [min.w, min.h])
+        }
+        None => (Tokens::WINDOW_DEFAULT, Tokens::WINDOW_MIN),
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size(Tokens::WINDOW_DEFAULT)
-            .with_min_inner_size(Tokens::WINDOW_MIN)
+            .with_inner_size(win_size)
+            .with_min_inner_size(win_min)
             .with_title(t(Key::AppTitle)),
         renderer: eframe::Renderer::Wgpu,
         ..Default::default()
@@ -386,6 +512,7 @@ fn main() -> anyhow::Result<()> {
         demo: args.demo.clone(),
         open_help: args.open_help,
         lang: args.lang.clone(),
+        dpi: args.dpi,
     };
     let res = eframe::run_native(
         t(Key::AppTitle),

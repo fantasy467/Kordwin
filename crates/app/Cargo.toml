@@ -31,5 +31,10 @@ ytm-api = { path = "../ytm-api" }
 pearl-ytm-auth = { path = "../ytm-auth", features = ["login-window"] }
 pearl-engine = { path = "../engine", features = ["bridge"] }
 
+[target.'cfg(windows)'.dependencies]
+# Already in the dependency tree via eframe/winit; used under cfg(windows) to
+# query the main-window HWND for SMTC button-event wiring (P4-D R3).
+raw-window-handle = "0.6"
+
 [dev-dependencies]
 egui_kittest = { version = "0.31", features = ["snapshot", "wgpu"] }

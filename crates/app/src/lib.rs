@@ -7,7 +7,7 @@ pub mod shell;
 pub mod ui;
 
 /// Current development stage shown in the sidebar / About (D23-3①).
-pub const APP_STAGE: &str = "P4-R1";
+pub const APP_STAGE: &str = "P4-R3";
 
 /// Build label: `v0.1.0 · P4-R1 · <short-hash>`.
 pub fn version_label() -> String {

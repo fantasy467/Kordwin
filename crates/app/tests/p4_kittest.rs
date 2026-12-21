@@ -489,7 +489,13 @@ fn d23_3_defects_regressions_home() {
     harness.run();
     // ① 左下角版本/阶段标签：当前阶段 + 构建标识，不再是 P1。
     let ver = pearl_app::version_label();
-    assert!(ver.starts_with("v0.1.0 · P4-R1 · "), "ver={ver}");
+    assert_eq!(pearl_app::APP_STAGE, "P4-R3");
+    assert!(ver.starts_with("v0.1.0 · P4-R3 · "), "ver={ver}");
+    let hash = ver.rsplit(" · ").next().unwrap_or("");
+    assert!(
+        hash.len() >= 7 && hash.chars().all(|c| c.is_ascii_hexdigit()),
+        "build id should be a real short git hash, got `{hash}` (ver={ver})"
+    );
     assert!(
         harness.query_by_label_contains(&ver).is_some(),
         "version label `{ver}` shown in sidebar"

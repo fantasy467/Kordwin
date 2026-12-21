@@ -19,7 +19,59 @@ use eframe::egui;
 use eframe::egui_wgpu::{self, CallbackTrait};
 use eframe::wgpu;
 use pearl_ui_kit::tokens::{resolve_glass, FlatReason, GlassMode, ThemeState};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+// ---- P4-D perf smoke: glass callback CPU timings (nanoseconds) ----
+static PERF_SUM_NS: AtomicU64 = AtomicU64::new(0);
+static PERF_MAX_NS: AtomicU64 = AtomicU64::new(0);
+static PERF_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot of glass-callback CPU timings recorded so far.
+/// On llvmpipe this is a *smoke* number (software rasterizer + CPU submit);
+/// the 0.3ms glass-pass budget is judged on real Windows GPU hardware (G2/G3).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlassPerfSnapshot {
+    /// Number of recorded glass callback invocations (prepare + paint calls).
+    pub frames: u64,
+    pub sum_ns: u64,
+    pub max_ns: u64,
+}
+
+impl GlassPerfSnapshot {
+    pub fn mean_us(&self) -> f64 {
+        if self.frames == 0 {
+            0.0
+        } else {
+            self.sum_ns as f64 / self.frames as f64 / 1000.0
+        }
+    }
+    pub fn max_us(&self) -> f64 {
+        self.max_ns as f64 / 1000.0
+    }
+}
+
+/// Read accumulated glass callback timings.
+pub fn perf_snapshot() -> GlassPerfSnapshot {
+    GlassPerfSnapshot {
+        frames: PERF_CALLS.load(Ordering::Relaxed),
+        sum_ns: PERF_SUM_NS.load(Ordering::Relaxed),
+        max_ns: PERF_MAX_NS.load(Ordering::Relaxed),
+    }
+}
+
+#[cfg(test)]
+fn perf_reset() {
+    PERF_SUM_NS.store(0, Ordering::Relaxed);
+    PERF_MAX_NS.store(0, Ordering::Relaxed);
+    PERF_CALLS.store(0, Ordering::Relaxed);
+}
+
+fn perf_record(ns: u64) {
+    PERF_SUM_NS.fetch_add(ns, Ordering::Relaxed);
+    PERF_CALLS.fetch_add(1, Ordering::Relaxed);
+    PERF_MAX_NS.fetch_max(ns, Ordering::Relaxed);
+}
 
 pub const PANEL_SLOTS: usize = 6;
 const SRC_SIZE: u32 = 512;
@@ -481,6 +533,7 @@ impl CallbackTrait for BackdropCallback {
         encoder: &mut wgpu::CommandEncoder,
         callback_resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
+        let t0 = std::time::Instant::now();
         if let Some(gpu) = callback_resources.get_mut::<GlassGpu>() {
             if gpu.blur_dirty {
                 let _ = device;
@@ -488,6 +541,7 @@ impl CallbackTrait for BackdropCallback {
             }
             queue.write_buffer(&gpu.backdrop_uniform, 0, as_bytes(&self.uniform));
         }
+        perf_record(t0.elapsed().as_nanos() as u64);
         Vec::new()
     }
 
@@ -497,11 +551,13 @@ impl CallbackTrait for BackdropCallback {
         render_pass: &mut wgpu::RenderPass<'static>,
         callback_resources: &egui_wgpu::CallbackResources,
     ) {
+        let t0 = std::time::Instant::now();
         if let Some(gpu) = callback_resources.get::<GlassGpu>() {
             render_pass.set_pipeline(&gpu.backdrop_pipeline);
             render_pass.set_bind_group(0, &gpu.backdrop_bg, &[]);
             render_pass.draw(0..3, 0..1);
         }
+        perf_record(t0.elapsed().as_nanos() as u64);
     }
 }
 
@@ -522,6 +578,7 @@ impl CallbackTrait for PanelCallback {
         encoder: &mut wgpu::CommandEncoder,
         callback_resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
+        let t0 = std::time::Instant::now();
         if let Some(gpu) = callback_resources.get_mut::<GlassGpu>() {
             if gpu.blur_dirty {
                 let _ = device;
@@ -531,6 +588,7 @@ impl CallbackTrait for PanelCallback {
                 queue.write_buffer(u, 0, as_bytes(&self.uniform));
             }
         }
+        perf_record(t0.elapsed().as_nanos() as u64);
         Vec::new()
     }
 
@@ -540,6 +598,7 @@ impl CallbackTrait for PanelCallback {
         render_pass: &mut wgpu::RenderPass<'static>,
         callback_resources: &egui_wgpu::CallbackResources,
     ) {
+        let t0 = std::time::Instant::now();
         if let Some(gpu) = callback_resources.get::<GlassGpu>() {
             if let Some(bg) = gpu.panel_bgs.get(self.slot) {
                 render_pass.set_pipeline(&gpu.panel_pipeline);
@@ -547,6 +606,7 @@ impl CallbackTrait for PanelCallback {
                 render_pass.draw(0..3, 0..1);
             }
         }
+        perf_record(t0.elapsed().as_nanos() as u64);
     }
 }
 
@@ -720,4 +780,28 @@ pub fn panel_shape(
             blur_radius_px: g.blur_radius_px,
         },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn perf_snapshot_accumulates_calls() {
+        perf_reset();
+        perf_record(1_000);
+        perf_record(3_000);
+        perf_record(2_000);
+        let s = perf_snapshot();
+        assert_eq!(s.frames, 3);
+        assert_eq!(s.sum_ns, 6_000);
+        assert_eq!(s.max_ns, 3_000);
+        assert!((s.mean_us() - 2.0).abs() < 1e-9);
+        assert!((s.max_us() - 3.0).abs() < 1e-9);
+        perf_reset();
+        let z = perf_snapshot();
+        assert_eq!(z.frames, 0);
+        assert_eq!(z.mean_us(), 0.0);
+        println!("GLASS_PERF accumulate=PASS mean_us=2.0 max_us=3.0");
+    }
 }

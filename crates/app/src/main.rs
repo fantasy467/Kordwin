@@ -207,6 +207,10 @@ impl ShellApp {
                 ui.show_welcome = false;
                 ui.state.navigate(Route::Settings(SettingsTab::Appearance));
             }
+            Some("about") => {
+                ui.show_welcome = false;
+                ui.state.navigate(Route::Settings(SettingsTab::About));
+            }
             Some("detail") => {
                 ui.show_welcome = false;
                 let kind = match args.detail_kind.as_deref() {

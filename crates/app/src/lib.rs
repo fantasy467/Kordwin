@@ -4,7 +4,6 @@ pub mod boot;
 pub mod crash;
 pub mod diag;
 pub mod form;
-pub mod glass;
 pub mod pear_import;
 pub mod queue_store;
 pub mod shell;

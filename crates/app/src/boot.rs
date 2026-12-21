@@ -11,7 +11,7 @@ pub const ONBOARDED_KEY: &str = "onboarded";
 pub const HOME_CACHE_KEY: &str = "home";
 pub const EXPLORE_CACHE_KEY: &str = "explore";
 pub const LIBRARY_CACHE_KEY: &str = "library";
-/// P4-A: persisted theme tier + reduced-motion / glass overlays (JSON).
+/// Theme tier + reduced-motion overlay persisted as JSON in P6.
 pub const THEME_STATE_KEY: &str = "theme.state";
 /// P4-C: persisted UI language (`zh` / `en`).
 pub const LANG_KEY: &str = "i18n.lang";
@@ -27,9 +27,9 @@ pub struct Boot {
     pub proxy_config_error: Option<String>,
     pub welcome_done: bool,
     /// P4-A theme state loaded from `theme.state` (or system default).
-    pub theme_state: kordwin_ui_kit::tokens::ThemeState,
+    pub theme_state: kordwin_ui_kit::theme::ThemeState,
     /// P4-C UI language loaded from `i18n.lang` (default zh; also applied globally).
-    pub lang: kordwin_ui_kit::tokens::Lang,
+    pub lang: kordwin_ui_kit::i18n::Lang,
     /// P5-D R2: raw persisted queue payload (`player.queue` kv), restored by UI.
     pub queue_raw: Option<String>,
     /// P5-E: user-configured update feed URL (`update.feed_url` kv); env var overrides.
@@ -77,7 +77,7 @@ pub fn boot(data_dir: PathBuf) -> Boot {
             proxy_config_error: None,
             welcome_done: true,
             theme_state: default_theme_state(),
-            lang: kordwin_ui_kit::tokens::Lang::Zh,
+            lang: kordwin_ui_kit::i18n::Lang::Zh,
             queue_raw: None,
             update_feed_url: None,
             update_auto_check: false,
@@ -109,7 +109,7 @@ pub fn boot(data_dir: PathBuf) -> Boot {
     let mut welcome_done = false;
     let mut onboarded = false;
     let mut theme_state = default_theme_state();
-    let mut lang = kordwin_ui_kit::tokens::Lang::Zh;
+    let mut lang = kordwin_ui_kit::i18n::Lang::Zh;
     let mut queue_raw: Option<String> = None;
     let mut update_feed_url: Option<String> = None;
     let mut update_auto_check = false;
@@ -174,12 +174,12 @@ pub fn boot(data_dir: PathBuf) -> Boot {
             .map(|v| v == "1")
             .unwrap_or(false);
         if let Ok(Some(raw)) = s.get(LANG_KEY) {
-            if let Some(l) = kordwin_ui_kit::tokens::Lang::parse(&raw) {
+            if let Some(l) = kordwin_ui_kit::i18n::Lang::parse(&raw) {
                 lang = l;
             }
         }
         if let Ok(Some(raw)) = s.get(THEME_STATE_KEY) {
-            match kordwin_ui_kit::tokens::ThemeState::from_store_json(&raw) {
+            match kordwin_ui_kit::theme::ThemeState::from_store_json(&raw) {
                 Some(st) => theme_state = st,
                 None => log::warn!("theme state parse failed; using default"),
             }
@@ -217,7 +217,7 @@ pub fn boot(data_dir: PathBuf) -> Boot {
         welcome_done = true;
     }
     // Apply the loaded language process-wide before any UI text is rendered.
-    kordwin_ui_kit::tokens::set_lang(lang);
+    kordwin_ui_kit::set_lang(lang);
     Boot {
         data_dir,
         log_path,
@@ -243,19 +243,16 @@ pub fn boot(data_dir: PathBuf) -> Boot {
     }
 }
 
-/// Default theme: DarkGlass + system prefers-reduced-motion detection.
-pub fn default_theme_state() -> kordwin_ui_kit::tokens::ThemeState {
-    let mut st = kordwin_ui_kit::tokens::ThemeState::default();
-    let system = kordwin_platform_win::system_prefers_reduced_motion().unwrap_or(false)
-        || kordwin_ui_kit::tokens::detect_system_reduced_motion();
-    st.reduced_motion = system;
-    st
+/// Default theme: DynamicDark + system prefers-reduced-motion detection.
+pub fn default_theme_state() -> kordwin_ui_kit::theme::ThemeState {
+    let platform = kordwin_platform_win::system_prefers_reduced_motion();
+    kordwin_ui_kit::theme::default_theme_state(platform)
 }
 
 /// Persist the theme state JSON into the Store kv `theme.state`.
 pub fn save_theme_state(
     store: &Store,
-    state: &kordwin_ui_kit::tokens::ThemeState,
+    state: &kordwin_ui_kit::theme::ThemeState,
 ) -> anyhow::Result<()> {
     store.set(THEME_STATE_KEY, &state.to_store_json())?;
     Ok(())

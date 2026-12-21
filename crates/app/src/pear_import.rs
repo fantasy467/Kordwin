@@ -14,7 +14,7 @@
 //!   file names — not mappable to Kordwin tokens). There is no structured
 //!   light/dark/accent/reduced-motion field in the official defaults; the
 //!   importer additionally accepts optional `options.theme` / `darkMode` /
-//!   `reducedMotion` / `glass` keys best-effort (forks / user edits).
+//!   `reducedMotion` / theme keys best-effort (forks / user edits); legacy blur keys are ignored.
 //!
 //! Whitelist only: proxy (mode/url/rules) and mappable appearance are read.
 //! Cookies, login state, accounts, plugins, play history, tokens and anything
@@ -25,7 +25,7 @@
 //! password (Kordwin stores proxy credentials in CredStore, never in JSON).
 
 use kordwin_proxy::{ProxyConfig, ProxyMode, Rule, RuleAction};
-use kordwin_ui_kit::tokens::ThemeId;
+use kordwin_ui_kit::theme::ThemeId;
 use std::path::{Path, PathBuf};
 
 /// Hard cap for the pear config file (config.json is typically a few KB).
@@ -103,12 +103,11 @@ impl ImportedProxy {
 pub struct ImportedAppearance {
     pub theme: Option<ThemeId>,
     pub reduced_motion: Option<bool>,
-    pub glass_disabled: Option<bool>,
 }
 
 impl ImportedAppearance {
     pub fn is_empty(&self) -> bool {
-        self.theme.is_none() && self.reduced_motion.is_none() && self.glass_disabled.is_none()
+        self.theme.is_none() && self.reduced_motion.is_none()
     }
 }
 
@@ -386,10 +385,10 @@ fn map_theme(s: &str) -> Option<ThemeId> {
         return Some(ThemeId::HighContrast);
     }
     if l.contains("light") {
-        return Some(ThemeId::Light);
+        return Some(ThemeId::DynamicLight);
     }
     if l.contains("dark") {
-        return Some(ThemeId::DarkGlass);
+        return Some(ThemeId::DynamicDark);
     }
     None
 }
@@ -412,9 +411,9 @@ fn parse_appearance(
             } else if let Some(b) = v.as_bool() {
                 explicit_theme = true;
                 app.theme = Some(if b {
-                    ThemeId::DarkGlass
+                    ThemeId::DynamicDark
                 } else {
-                    ThemeId::Light
+                    ThemeId::DynamicLight
                 });
             }
         }
@@ -435,9 +434,9 @@ fn parse_appearance(
     }
     if let Some(v) = opts.get("darkMode").and_then(|v| v.as_bool()) {
         app.theme = Some(if v {
-            ThemeId::DarkGlass
+            ThemeId::DynamicDark
         } else {
-            ThemeId::Light
+            ThemeId::DynamicLight
         });
     }
     for key in ["reducedMotion", "reduceMotion"] {
@@ -445,14 +444,7 @@ fn parse_appearance(
             app.reduced_motion = Some(b);
         }
     }
-    for key in ["glass", "transparentGlass"] {
-        if let Some(b) = opts.get(key).and_then(|v| v.as_bool()) {
-            app.glass_disabled = Some(!b);
-        }
-    }
-    if let Some(b) = opts.get("glassDisabled").and_then(|v| v.as_bool()) {
-        app.glass_disabled = Some(b);
-    }
+    // Legacy transparent-panel flags are intentionally ignored in P6.
     // Accent colour is not mappable: Kordwin accent colours are contrast-tested
     // theme tokens; never import arbitrary colours.
     if ["accentColor", "accent", "primaryColor"]
@@ -514,7 +506,6 @@ mod tests {
                 "proxyBypass": "localhost,*.lan,<local>",
                 "theme": "light",
                 "reducedMotion": true,
-                "glass": false
             },
             "plugins": {"synced-lyrics": {"enabled": true}}
         }"#;
@@ -530,14 +521,13 @@ mod tests {
         assert!(plan.notes.contains(&ImportNote::SomeBypassRulesSkipped));
         assert!(plan.notes.contains(&ImportNote::SensitiveFieldsIgnored));
         let a = plan.appearance.as_ref().expect("appearance imported");
-        assert_eq!(a.theme, Some(ThemeId::Light));
+        assert_eq!(a.theme, Some(ThemeId::DynamicLight));
         assert_eq!(a.reduced_motion, Some(true));
-        assert_eq!(a.glass_disabled, Some(true));
         // Result Debug must never contain raw unknown plugin/option payloads.
         let dbg = format!("{plan:?}");
         assert!(!dbg.contains("synced-lyrics"));
         println!(
-            "PEAR_IMPORT normal proxy={} rules=2 theme={:?} reduced=1 glass_disabled=1 notes={} PASS",
+            "PEAR_IMPORT normal proxy={} rules=2 theme={:?} reduced=1 notes={} PASS",
             p.summary(),
             a.theme,
             plan.notes.len()

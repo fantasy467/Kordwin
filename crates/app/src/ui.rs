@@ -18,11 +18,12 @@ use kordwin_proxy::{
     DiagnosisReport, Egress, EgressManager, ProxyConfig, ProxyConfigDoc, ProxyMode, RuleAction,
 };
 use kordwin_store::Store;
+use kordwin_ui_kit::i18n::Lang;
 use kordwin_ui_kit::i18n::{state_tip, status_label, t, Key};
+use kordwin_ui_kit::theme::{roles_ctx, ThemeId, ThemeState};
 use kordwin_ui_kit::tokens::{
-    decay, fade_alpha, lang, palette, palette_ctx, resolve_glass, set_lang, ContrastPair,
-    FlatReason, GlassMode, Lang, ThemeId, ThemeState, Tokens, DUR_BAR_MS, DUR_DRAWER_MS,
-    DUR_OVERLAY_MS, DUR_PAGE_MS, DUR_TOAST_MS,
+    decay, fade_alpha, lang, palette, palette_ctx, set_lang, ContrastPair, Tokens, DUR_BAR_MS,
+    DUR_DRAWER_MS, DUR_OVERLAY_MS, DUR_PAGE_MS, DUR_TOAST_MS,
 };
 use kordwin_ui_kit::widgets::{loading_block, status_capsule, surface_frame, StateBlock, Tone};
 use std::path::PathBuf;
@@ -219,19 +220,9 @@ pub struct KordwinUi {
     page_from_cache: bool,
     last_route: Route,
     process_start: Instant,
-    // ---------------- P4-A: theme & glass ----------------
-    /// Active theme (tier + reduced-motion + glass-disabled), persisted in Store.
+    // ---------------- P6: M3E theme ----------------
+    /// Active theme (tier + reduced-motion overlay), persisted in Store.
     pub theme: ThemeState,
-    /// Glass override mode (auto / forced on / forced flat).
-    pub glass_mode: GlassMode,
-    /// GPU glass runtime created by the eframe shell (None in headless/kittest).
-    pub glass: Option<crate::glass::GlassRuntime>,
-    /// Adapter is software (no GPU) — true when no wgpu render state exists.
-    pub glass_adapter_software: bool,
-    /// GPU glass resources installed and usable.
-    pub glass_ready: bool,
-    /// wgpu adapter description recorded by the shell (shown in system info).
-    pub glass_adapter_desc: Option<String>,
     // ---------------- P5-C: local diagnostics bundle export ----------------
     /// Background export in progress.
     pub diag_exporting: bool,
@@ -239,10 +230,6 @@ pub struct KordwinUi {
     pub diag_export_status: Option<String>,
     /// Whether the last export succeeded (colors the status line).
     pub diag_export_ok: bool,
-    glass_slot: usize,
-    /// Last decoded 544 cover raw pixels (for GPU blur upload outside frames).
-    last_cover_raw: Option<(String, u32, u32, Arc<Vec<u8>>)>,
-    last_cover_uploaded: Option<String>,
     // ---------------- P4-B: keyboard & overlays ----------------
     /// Shortcut help overlay (`?` or top-bar "?" button).
     pub help_open: bool,
@@ -497,18 +484,10 @@ impl KordwinUi {
             page_from_cache: false,
             last_route: Route::Home,
             process_start,
-            theme: boot.theme_state.clone(),
-            glass_mode: GlassMode::Auto,
-            glass: None,
-            glass_adapter_software: true,
-            glass_ready: false,
-            glass_adapter_desc: None,
+            theme: boot.theme_state,
             diag_exporting: false,
             diag_export_status: None,
             diag_export_ok: false,
-            glass_slot: 0,
-            last_cover_raw: None,
-            last_cover_uploaded: None,
             help_open: false,
             frame_now: 0.0,
             route_anim_at: None,
@@ -752,45 +731,15 @@ impl KordwinUi {
         }
     }
 
-    // ---------------- P4-A: theme / glass plumbing ----------------
+    // ---------------- P6: theme plumbing ----------------
 
     /// Push the UI theme into egui memory + visuals whenever it changed.
     pub fn sync_theme(&self, ctx: &egui::Context) {
-        let current = ctx.data(|m| m.get_temp::<ThemeState>(egui::Id::new("kordwin_theme")));
+        let current =
+            ctx.data(|m| m.get_temp::<ThemeState>(egui::Id::new("kordwin_theme_state_cache")));
         if current.as_ref() != Some(&self.theme) {
-            kordwin_ui_kit::tokens::set_theme(ctx, self.theme.clone());
-        }
-    }
-
-    /// Effective glass decision for this frame (degradation chain).
-    pub fn flat_reason(&self) -> FlatReason {
-        let r = resolve_glass(&self.theme, self.glass_adapter_software, self.glass_mode);
-        if r.is_flat() {
-            return r;
-        }
-        if !self.glass_ready {
-            return FlatReason::SoftwareAdapter;
-        }
-        FlatReason::None
-    }
-
-    pub fn glass_active(&self) -> bool {
-        self.flat_reason() == FlatReason::None
-    }
-
-    pub fn flat_reason_text(&self) -> String {
-        match self.flat_reason() {
-            FlatReason::None => String::new(),
-            FlatReason::HighContrast => t(Key::GlassReasonHighContrast).to_string(),
-            FlatReason::UserOff => t(Key::GlassReasonUserOff).to_string(),
-            FlatReason::ForcedFlat => t(Key::GlassReasonForcedFlat).to_string(),
-            FlatReason::SoftwareAdapter => {
-                if self.glass_adapter_software {
-                    t(Key::GlassReasonSoftwareAdapter).to_string()
-                } else {
-                    t(Key::GlassReasonForcedFlat).to_string()
-                }
-            }
+            kordwin_ui_kit::theme::set_theme(ctx, self.theme);
+            ctx.data_mut(|m| m.insert_temp(egui::Id::new("kordwin_theme_state_cache"), self.theme));
         }
     }
 
@@ -800,7 +749,8 @@ impl KordwinUi {
             return;
         }
         self.theme = st;
-        kordwin_ui_kit::tokens::set_theme(ctx, self.theme.clone());
+        kordwin_ui_kit::theme::set_theme(ctx, self.theme);
+        ctx.data_mut(|m| m.insert_temp(egui::Id::new("kordwin_theme_state_cache"), self.theme));
         self.persist_theme();
     }
 
@@ -808,7 +758,7 @@ impl KordwinUi {
         let (Some(store), Some(handle)) = (self.store.clone(), self.handle.clone()) else {
             return;
         };
-        let st = self.theme.clone();
+        let st = self.theme;
         handle.spawn_blocking(move || {
             if let Err(e) = crate::boot::save_theme_state(&store, &st) {
                 log::warn!("theme state persist failed: {e}");
@@ -826,39 +776,6 @@ impl KordwinUi {
                 log::warn!("lang persist failed: {e}");
             }
         });
-    }
-
-    /// Cache key of the current track's 544 cover (for the glass backdrop).
-    fn current_cover_key(&self) -> Option<String> {
-        let core = self.player.core();
-        let track = core.queue.current()?;
-        let base = track.thumb_url.as_deref()?;
-        let cache = self.image_cache.as_ref()?;
-        let url = cache.tiered(base, ThumbSize::W544);
-        Some(ytm_api::image_cache::cache_key(&url))
-    }
-
-    /// Upload the current 544 cover into the glass blur source (event-driven).
-    fn maybe_upload_glass_cover(&mut self) {
-        if !self.glass_active() {
-            return;
-        }
-        let Some(key) = self.current_cover_key() else {
-            return;
-        };
-        if self.last_cover_uploaded.as_deref() == Some(key.as_str()) {
-            return;
-        }
-        let Some((raw_key, w, h, rgba)) = &self.last_cover_raw else {
-            return;
-        };
-        if *raw_key != key {
-            return;
-        }
-        if let Some(g) = &self.glass {
-            g.upload_cover(*w, *h, rgba);
-            self.last_cover_uploaded = Some(key);
-        }
     }
 
     pub fn handle(&self) -> Option<tokio::runtime::Handle> {
@@ -1768,13 +1685,6 @@ impl KordwinUi {
                 BgMsg::Image { key, result } => {
                     self.texture_requests.remove(&key);
                     if let Ok(img) = result {
-                        // Keep raw pixels of the 544 cover so the glass blur source
-                        // can be updated without re-reading/re-decoding (UI thread
-                        // does no decode; this is the already-decoded RGBA).
-                        if self.current_cover_key().as_deref() == Some(key.as_str()) {
-                            self.last_cover_raw =
-                                Some((key.clone(), img.width, img.height, img.rgba.clone()));
-                        }
                         // Build the GPU texture on the UI thread; no IO or decode here.
                         let color = egui::ColorImage::from_rgba_unmultiplied(
                             [img.width as usize, img.height as usize],
@@ -1799,7 +1709,6 @@ impl KordwinUi {
                         }
                         self.texture_bytes += bytes;
                         self.evict_textures();
-                        self.maybe_upload_glass_cover();
                         ctx.request_repaint();
                     }
                 }
@@ -1813,7 +1722,6 @@ impl KordwinUi {
         self.frame_now = ctx.input(|i| i.time);
         self.ui_ctx = Some(ctx.clone());
         self.sync_theme(ctx);
-        self.glass_slot = 0;
         self.poll_background(ctx);
         // P5-E: opt-in auto check (once per launch; only with a configured feed).
         if !self.update_auto_checked && self.update_auto_check {
@@ -1824,7 +1732,6 @@ impl KordwinUi {
                 self.start_update_check();
             }
         }
-        self.maybe_upload_glass_cover();
         if self.t_first_frame_ms.is_none() {
             self.t_first_frame_ms = Some(self.process_start.elapsed().as_secs_f64() * 1000.0);
         }
@@ -2497,8 +2404,8 @@ impl KordwinUi {
         let mut parts: Vec<String> = Vec::new();
         if let Some(id) = a.theme {
             let key = match id {
-                ThemeId::DarkGlass => Key::ThemeDarkGlass,
-                ThemeId::Light => Key::ThemeLight,
+                ThemeId::DynamicDark => Key::ThemeDarkGlass,
+                ThemeId::DynamicLight => Key::ThemeLight,
                 ThemeId::HighContrast => Key::ThemeHighContrast,
             };
             parts.push(t(key).to_string());
@@ -2513,16 +2420,6 @@ impl KordwinUi {
                     t(Key::OnboardNo)
                 }
             ));
-        }
-        if let Some(gd) = a.glass_disabled {
-            parts.push(
-                if gd {
-                    t(Key::PearAppearanceGlassOff)
-                } else {
-                    t(Key::PearAppearanceGlassOn)
-                }
-                .to_string(),
-            );
         }
         parts.join(" · ")
     }
@@ -2580,16 +2477,10 @@ impl KordwinUi {
                 if let Some(rm) = app.reduced_motion {
                     st.reduced_motion = rm;
                 }
-                if let Some(gd) = app.glass_disabled {
-                    st.glass_disabled = gd;
-                }
                 if st != self.theme {
                     self.set_theme_state(ctx, st);
                 }
-                if app.theme.is_some()
-                    || app.reduced_motion.is_some()
-                    || app.glass_disabled.is_some()
-                {
+                if app.theme.is_some() || app.reduced_motion.is_some() {
                     status.imported_appearance = true;
                 }
             }
@@ -3446,7 +3337,7 @@ impl KordwinUi {
         self.diag_exporting = true;
         let data_dir = self.data_dir.clone();
         let out = crate::diag::default_export_path(&data_dir);
-        let gpu = self.glass_adapter_desc.clone();
+        let gpu: Option<String> = None;
         let tx = self.tx.clone();
         std::thread::Builder::new()
             .name("kordwin-diag-export".into())
@@ -3458,8 +3349,7 @@ impl KordwinUi {
             .ok();
     }
 
-    /// P4-A Appearance tab: four theme tiers (3 palettes + ReducedMotion overlay),
-    /// glass switch + live degrade status, WCAG contrast numbers, live preview.
+    /// P6 Appearance tab: three tonal theme tiers + ReducedMotion overlay, WCAG contrast numbers, live preview.
     fn appearance_page(&mut self, ui: &mut egui::Ui) {
         // --- Language (P4-C i18n): instant switch, persisted, no restart/state loss ---
         surface_frame(ui.ctx()).show(ui, |ui| {
@@ -3502,8 +3392,8 @@ impl KordwinUi {
             ui.horizontal(|ui| {
                 for id in ThemeId::ALL {
                     let key = match id {
-                        ThemeId::DarkGlass => Key::ThemeDarkGlass,
-                        ThemeId::Light => Key::ThemeLight,
+                        ThemeId::DynamicDark => Key::ThemeDarkGlass,
+                        ThemeId::DynamicLight => Key::ThemeLight,
                         ThemeId::HighContrast => Key::ThemeHighContrast,
                     };
                     if ui.selectable_label(self.theme.id == id, t(key)).clicked()
@@ -3533,58 +3423,6 @@ impl KordwinUi {
         });
 
         ui.add_space(8.0);
-        // --- Glass ---
-        surface_frame(ui.ctx()).show(ui, |ui| {
-            ui.label(
-                egui::RichText::new(t(Key::AppearanceGlassTitle))
-                    .strong()
-                    .size(16.0),
-            );
-            ui.add_space(6.0);
-            let mut on = !self.theme.glass_disabled;
-            let hc = self.theme.id == ThemeId::HighContrast;
-            let cb = ui.add_enabled(
-                !hc,
-                egui::Checkbox::new(&mut on, t(Key::AppearanceGlassToggle)),
-            );
-            if cb.changed() {
-                let mut st = self.theme.clone();
-                st.glass_disabled = !on;
-                self.set_theme_state(ui.ctx(), st);
-            }
-            ui.label(
-                egui::RichText::new(t(Key::AppearanceGlassHint))
-                    .size(12.0)
-                    .color(palette(ui).text_secondary),
-            );
-            ui.add_space(4.0);
-            let pal = self.theme.palette();
-            let g = self.theme.glass_params();
-            if self.glass_active() {
-                let blur_s = format!("{}", g.blur_radius_px);
-                let op_s = format!("{:.0}", g.opacity * 100.0);
-                ui.label(
-                    egui::RichText::new(fmt_n(
-                        t(Key::GlassParamsFmt),
-                        &[t(Key::AppearanceGlassOn), &blur_s, &op_s],
-                    ))
-                    .size(12.0)
-                    .color(pal.success),
-                );
-            } else {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{}{}",
-                        t(Key::AppearanceGlassOffPrefix),
-                        self.flat_reason_text()
-                    ))
-                    .size(12.0)
-                    .color(pal.warning),
-                );
-            }
-        });
-
-        ui.add_space(8.0);
         // --- Contrast (色值计算) ---
         surface_frame(ui.ctx()).show(ui, |ui| {
             ui.label(
@@ -3593,17 +3431,13 @@ impl KordwinUi {
                     .size(16.0),
             );
             ui.add_space(4.0);
-            for (pair, ratio) in kordwin_ui_kit::tokens::contrast_pairs(&self.theme.palette()) {
-                let name = match pair {
-                    ContrastPair::TextOnBg => t(Key::ContrastTextBg),
-                    ContrastPair::TextOnSurface => t(Key::ContrastTextSurface),
-                    ContrastPair::SecondaryOnBg => t(Key::ContrastSecondaryBg),
-                    ContrastPair::SecondaryOnSurface => t(Key::ContrastSecondarySurface),
-                };
+            let roles = roles_ctx(ui.ctx());
+            let pairs = kordwin_ui_kit::theme::contrast_pairs(&roles);
+            for (name, ratio) in pairs {
                 ui.label(
                     egui::RichText::new(format!("{name}  {ratio:.2}:1"))
                         .size(12.0)
-                        .color(palette(ui).text_secondary),
+                        .color(roles.on_surface_variant),
                 );
             }
         });
@@ -3617,36 +3451,26 @@ impl KordwinUi {
                     .size(16.0),
             );
             ui.add_space(6.0);
-            let pal = palette(ui);
+            let roles = roles_ctx(ui.ctx());
             let (rect, _) = ui.allocate_exact_size(
                 egui::vec2(ui.available_width().min(520.0), 96.0),
                 egui::Sense::hover(),
             );
             let p = ui.painter();
-            p.rect_filled(rect, 10.0, pal.background);
-            p.rect_stroke(
-                rect,
-                10.0,
-                egui::Stroke::new(1.0_f32, pal.glass_stroke),
-                egui::StrokeKind::Inside,
-            );
+            p.rect_filled(rect, 16.0, roles.surface_container);
+            p.rect_stroke(rect, 16.0, egui::Stroke::NONE, egui::StrokeKind::Inside);
             let card = egui::Rect::from_min_size(
                 rect.min + egui::vec2(12.0, 12.0),
                 egui::vec2(rect.width() - 24.0, 72.0),
             );
-            p.rect_filled(card, 8.0, pal.surface);
-            p.rect_stroke(
-                card,
-                8.0,
-                egui::Stroke::new(1.0_f32, pal.glass_stroke),
-                egui::StrokeKind::Inside,
-            );
+            p.rect_filled(card, 22.0, roles.surface_container_low);
+            p.rect_stroke(card, 22.0, egui::Stroke::NONE, egui::StrokeKind::Inside);
             p.text(
                 card.min + egui::vec2(12.0, 12.0),
                 egui::Align2::LEFT_TOP,
                 t(Key::PreviewHeadline),
                 egui::FontId::proportional(14.0),
-                pal.text,
+                roles.on_surface,
             );
             p.text(
                 card.min + egui::vec2(12.0, 34.0),
@@ -4558,44 +4382,25 @@ impl KordwinUi {
         });
     }
 
-    /// Rounded card: GPU glass panel when glass is active, flat token surface otherwise.
+    /// Tonal card: pure surface-container elevation (no blur, no shadow, no border).
     fn themed_card<R>(
         &mut self,
         ui: &mut egui::Ui,
         width: Option<f32>,
         add: impl FnOnce(&mut Self, &mut egui::Ui) -> R,
     ) -> R {
-        let glass = self.glass_active();
-        let theme = self.theme.clone();
-        let slot = self.glass_slot;
-        if glass {
-            self.glass_slot = (self.glass_slot + 1) % crate::glass::PANEL_SLOTS;
-        }
-        let pal = theme.palette();
-        let idx = if glass {
-            Some(ui.painter().add(egui::Shape::Noop))
-        } else {
-            None
-        };
+        let roles = roles_ctx(ui.ctx());
         let frame = egui::Frame::new()
-            .fill(if glass {
-                egui::Color32::TRANSPARENT
-            } else {
-                pal.surface
-            })
-            .stroke(egui::Stroke::new(1.0_f32, pal.glass_stroke))
-            .corner_radius(14)
-            .inner_margin(16.0);
+            .fill(roles.surface_container_low)
+            .stroke(egui::Stroke::NONE)
+            .corner_radius(26)
+            .inner_margin(18.0);
         let res = frame.show(ui, |ui| {
             if let Some(w) = width {
                 ui.set_width(w);
             }
             add(self, ui)
         });
-        if let (true, Some(i)) = (glass, idx) {
-            let shape = crate::glass::panel_shape(ui, res.response.rect, &theme, slot);
-            ui.painter().set(i, shape);
-        }
         res.inner
     }
 
@@ -4691,15 +4496,6 @@ impl KordwinUi {
     }
 
     fn render_now_playing(&mut self, ui: &mut egui::Ui) {
-        let glass = self.glass_active();
-        let theme = self.theme.clone();
-        let page_rect = ui.max_rect();
-        if glass {
-            // Blurred cover backdrop painted first (behind the page content).
-            let idx = ui.painter().add(egui::Shape::Noop);
-            let shape = crate::glass::backdrop_shape(ui, page_rect, &theme, 1.0);
-            ui.painter().set(idx, shape);
-        }
         ui.horizontal(|ui| {
             if ui.button(t(Key::NowPlayingBack)).clicked() && !self.state.back() {
                 self.state.navigate(Route::Home);

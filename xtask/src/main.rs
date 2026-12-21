@@ -23,17 +23,140 @@ use pearl_core::zip::{read_entries, ZipWriter};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const README: &str = "\
+/// Portable-edition README (title kept distinct from the installer edition).
+pub const README_PORTABLE: &str = "\
 Pearl 便携版（Windows x64）
 1. 解压整个文件夹到任意目录（不要只复制 pearl.exe）。
-2. 双击 run-pearl.bat 或 pearl.exe 启动；首次启动会自动创建数据目录。
-3. 数据与日志默认位于 %LOCALAPPDATA%\\Pearl（logs\\ 下为滚动日志与崩溃记录）。
+2. 双击 run-pearl.bat 或 pearl.exe 启动；首次启动会显示引导，可随时跳过。
+3. 数据与日志默认位于 %LOCALAPPDATA%\\Pearl（logs\\ 下为滚动日志与崩溃记录），不写入程序文件夹。
 4. 网络与代理在「设置 · 网络与代理」配置，诊断结果可一键复制。
 5. 排查问题：在「设置 · 关于 → 导出诊断包」生成 zip（本地生成，不含 Cookie、密码或数据库）。
 6. 系统需已安装 WebView2 运行时（Windows 11 已内置）；未签名程序如出现 SmartScreen 提示请选择「仍要运行」。
-7. 卸载：安装版卸载默认保留用户数据 %LOCALAPPDATA%\\Pearl（可在卸载确认中显式选择一并删除）；便携版手动删除程序文件夹与 %LOCALAPPDATA%\\Pearl。
+7. 卸载：退出程序后手动删除程序文件夹；用户数据在 %LOCALAPPDATA%\\Pearl，如需清除请手动删除（安装版卸载默认保留数据）。
+8. 本程序无遥测、不自动上传任何数据；更新在「设置 · 关于 → 软件更新」手动检查（自动检查默认关），更新源用环境变量 PEARL_UPDATE_FEED_URL 或配置 update.feed_url。
+";
+
+/// Installer-edition README (per-user install, update, data-preserving uninstall).
+pub const README_INSTALLER: &str = "\
+Pearl 安装版（Windows x64）
+1. 双击安装包（如 pearl-p5-setup-0.1.0.exe），按向导安装到当前用户目录 %LOCALAPPDATA%\\Programs\\Pearl，无需管理员权限；未签名程序如出现 SmartScreen 提示请选择「更多信息 → 仍要运行」。
+2. 安装完成后从开始菜单（或可选桌面快捷方式）启动 Pearl；首次启动会显示引导，可随时跳过。
+3. 网络与代理在「设置 · 网络与代理」配置（直连 / 跟随系统 / 手动），保存后可测试；诊断结果可一键复制。
+4. 卸载默认保留用户数据 %LOCALAPPDATA%\\Pearl（数据库、登录态、队列、日志）；可在卸载确认中显式选择一并删除，静默卸载 /S 始终保留。
+5. 覆盖安装即升级：只替换程序文件，不修改或删除 %LOCALAPPDATA%\\Pearl 中的数据库、登录态与播放队列。
+6. 日志、诊断与崩溃记录位于 %LOCALAPPDATA%\\Pearl\\logs；「设置 · 关于 → 导出诊断包」生成本地 zip（不含 Cookie、密码或数据库）。
+7. 更新：在「设置 · 关于 → 软件更新」手动检查更新（自动检查默认关）；更新源通过环境变量 PEARL_UPDATE_FEED_URL 或配置项 update.feed_url 指定。
 8. 本程序无遥测、不自动上传任何数据；性能与稳定性以真机 G3/beta 验收为准。
 ";
+
+/// G3 candidate checklist README bundled in `out/pearl-p5-g3-win.zip` (<=8 lines).
+pub const G3_README: &str = "\
+Pearl P5 G3 候选包（Windows x64）
+1. 安装：运行 pearl-p5-setup-0.1.0.exe（无需管理员）；若出现 SmartScreen 未签名提示属预期，点「更多信息 → 仍要运行」，按向导装到 %LOCALAPPDATA%\\Programs\\Pearl。
+2. 启动：从开始菜单打开 Pearl，确认主窗口出现；首次引导可用键盘操作或跳过，设置·关于显示版本与构建哈希。
+3. 联网：在「设置 · 网络与代理」配置代理（或直连/跟随系统），保存并测试后搜索/播放一首歌（能听声更好）。
+4. 重启保留：关闭并重新启动 Pearl，确认代理、主题、语言设置与播放队列仍在。
+5. 覆盖安装：再运行一次安装包覆盖升级，确认登录态（%LOCALAPPDATA%\\Pearl\\auth）与队列、设置仍在。
+6. 卸载：用系统卸载或运行 run-g3.ps1 -Uninstall（/S 静默卸载），确认默认保留 %LOCALAPPDATA%\\Pearl（数据库、auth、队列、日志）。
+7. 收集证据：运行 powershell -ExecutionPolicy Bypass -File run-g3.ps1（可选 -SilentInstall / -Launch），输出与日志、perf 报告会复制到 .\\pearl-g3-out\\。
+8. 可选更新：设置环境变量 PEARL_UPDATE_FEED_URL 指向有效更新源，在「设置 · 关于 → 软件更新」点检查更新→下载→安装（自动检查默认关），并记录结果。
+";
+
+/// PS 5.1-compatible, non-admin helper for G3 testers (ASCII only so it parses
+/// identically without BOM on Windows PowerShell 5.1). Collects only logs and
+/// perf reports (never auth/, pearl.db or cookies) into a local out dir.
+pub const RUN_G3_PS1: &str = r#"# Pearl P5 G3 helper (Windows PowerShell 5.1 compatible, no admin required).
+# Usage: powershell -ExecutionPolicy Bypass -File .\run-g3.ps1 [-SilentInstall] [-Launch] [-Uninstall]
+param(
+  [switch]$SilentInstall,
+  [switch]$Launch,
+  [switch]$Uninstall,
+  [string]$Installer = (Join-Path $PSScriptRoot 'pearl-p5-setup-0.1.0.exe'),
+  [string]$OutDir = (Join-Path $PSScriptRoot 'pearl-g3-out')
+)
+$ErrorActionPreference = 'Continue'
+$dataDir = Join-Path $env:LOCALAPPDATA 'Pearl'
+$installDir = Join-Path $env:LOCALAPPDATA 'Programs\Pearl'
+$logDir = Join-Path $dataDir 'logs'
+if (-not (Test-Path $OutDir)) { New-Item -ItemType Directory -Path $OutDir | Out-Null }
+$transcript = Join-Path $OutDir 'run-g3.log'
+try { Start-Transcript -Path $transcript -Append | Out-Null } catch {}
+function Write-Step([string]$msg) {
+  $line = '[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $msg
+  Write-Host $line
+  Add-Content -Path (Join-Path $OutDir 'summary.txt') -Value $line -Encoding UTF8
+}
+function Copy-Logs([string]$tag) {
+  $dst = Join-Path $OutDir ('logs-' + $tag)
+  if (Test-Path $logDir) {
+    if (-not (Test-Path $dst)) { New-Item -ItemType Directory -Path $dst | Out-Null }
+    foreach ($pat in @('pearl.log*', 'perf-report.txt', 'crash-*.txt')) {
+      Get-ChildItem -Path $logDir -Filter $pat -ErrorAction SilentlyContinue | ForEach-Object {
+        Copy-Item -Path $_.FullName -Destination (Join-Path $dst $_.Name) -Force -ErrorAction SilentlyContinue
+      }
+    }
+    # perf reports may also be written next to the exe by --perf-report; copy only perf-report*.txt.
+    Get-ChildItem -Path $dataDir -Filter 'perf-report*.txt' -ErrorAction SilentlyContinue | ForEach-Object {
+      Copy-Item -Path $_.FullName -Destination (Join-Path $dst $_.Name) -Force -ErrorAction SilentlyContinue
+    }
+    Write-Step ("collected logs tag={0} dir={1}" -f $tag, $dst)
+  } else {
+    Write-Step ("logs dir not found: {0}" -f $logDir)
+  }
+}
+function Snapshot-Process {
+  $p = Get-Process -Name 'pearl' -ErrorAction SilentlyContinue
+  if ($p) {
+    foreach ($x in $p) {
+      Write-Step ("pearl process pid={0} working_set_mb={1:N1} private_mb={2:N1} cpu_s={3:N1}" -f $x.Id, ($x.WorkingSet64 / 1MB), ($x.PrivateMemorySize64 / 1MB), $x.CPU)
+    }
+    $p | Select-Object Id, WorkingSet64, PrivateMemorySize64, CPU | Format-Table -AutoSize | Out-String | Add-Content -Path (Join-Path $OutDir 'process-info.txt') -Encoding UTF8
+  } else {
+    Write-Step 'pearl process not running'
+  }
+}
+Write-Step ("G3 helper start user={0} os={1} out={2}" -f $env:USERNAME, [System.Environment]::OSVersion.VersionString, $OutDir)
+Write-Step ("data_dir_exists={0} install_dir_exists={1}" -f (Test-Path $dataDir), (Test-Path $installDir))
+Copy-Logs 'before'
+Snapshot-Process
+if ($SilentInstall) {
+  if (-not (Test-Path $Installer)) {
+    Write-Step ("installer not found: {0}" -f $Installer)
+  } else {
+    Write-Step ("silent install start: {0} /S" -f $Installer)
+    $proc = Start-Process -FilePath $Installer -ArgumentList '/S' -PassThru -Wait
+    Write-Step ("silent install exit_code={0}" -f $proc.ExitCode)
+    Write-Step ("installed_exe_exists={0}" -f (Test-Path (Join-Path $installDir 'pearl.exe')))
+  }
+}
+if ($Launch) {
+  $exe = Join-Path $installDir 'pearl.exe'
+  if (-not (Test-Path $exe)) { $exe = Join-Path $PSScriptRoot 'pearl.exe' }
+  if (Test-Path $exe) {
+    Write-Step ("launching {0}" -f $exe)
+    Start-Process -FilePath $exe | Out-Null
+    Start-Sleep -Seconds 12
+    Snapshot-Process
+  } else {
+    Write-Step 'pearl.exe not found for -Launch'
+  }
+}
+if ($Uninstall) {
+  $uninst = Join-Path $installDir 'uninstall.exe'
+  if (Test-Path $uninst) {
+    Write-Step 'silent uninstall start: uninstall.exe /S'
+    $proc = Start-Process -FilePath $uninst -ArgumentList '/S' -PassThru -Wait
+    Write-Step ("silent uninstall exit_code={0}" -f $proc.ExitCode)
+  } else {
+    Write-Step ("uninstaller not found: {0}" -f $uninst)
+  }
+  Write-Step ("after_uninstall data_dir_preserved={0} (default policy: keep user data)" -f (Test-Path $dataDir))
+}
+Copy-Logs 'after'
+Snapshot-Process
+Write-Step 'G3 helper done. Collected files are local only; nothing is uploaded.'
+try { Stop-Transcript | Out-Null } catch {}
+"#;
 
 pub const RUN_BAT: &str = "@echo off\r\n\
 rem Pearl portable launcher. Logs: %LOCALAPPDATA%\\Pearl\\logs\r\n\
@@ -88,7 +211,7 @@ pub fn build_portable_zip(
     w.add_dir("Pearl");
     w.add_file("Pearl/pearl.exe", exe_bytes);
     w.add_file("Pearl/WebView2Loader.dll", webview2_bytes);
-    w.add_file("Pearl/README.txt", README.as_bytes());
+    w.add_file("Pearl/README.txt", README_PORTABLE.as_bytes());
     w.add_file("Pearl/run-pearl.bat", RUN_BAT.as_bytes());
     w.add_dir("Pearl/logs");
     let entries = vec![
@@ -97,7 +220,7 @@ pub fn build_portable_zip(
             "Pearl/WebView2Loader.dll".to_string(),
             webview2_bytes.len() as u64,
         ),
-        ("Pearl/README.txt".to_string(), README.len() as u64),
+        ("Pearl/README.txt".to_string(), README_PORTABLE.len() as u64),
         ("Pearl/run-pearl.bat".to_string(), RUN_BAT.len() as u64),
         ("Pearl/logs/".to_string(), 0),
     ];
@@ -197,9 +320,14 @@ enum Cmd {
         file: PathBuf,
         pubkey: String,
     },
+    G3Win {
+        setup: Option<PathBuf>,
+        portable: Option<PathBuf>,
+        out: Option<PathBuf>,
+    },
 }
 
-const USAGE: &str = "usage: xtask <portable-win|setup-win|update-keygen|update-sign|update-verify> [options]\n  portable-win [--exe <path>] [--webview2-dll <path>] [--out <zip>]\n  setup-win [--exe <path>] [--webview2-dll <path>] [--out <exe>]\n  update-keygen [--key <path>] [--force]\n  update-sign --file <unsigned.json> [--key <path>] --out <signed.json>\n  update-verify --file <manifest.json> --pubkey <hex>";
+const USAGE: &str = "usage: xtask <portable-win|setup-win|update-keygen|update-sign|update-verify> [options]\n  portable-win [--exe <path>] [--webview2-dll <path>] [--out <zip>]\n  setup-win [--exe <path>] [--webview2-dll <path>] [--out <exe>]\n  update-keygen [--key <path>] [--force]\n  update-sign --file <unsigned.json> [--key <path>] --out <signed.json>\n  update-verify --file <manifest.json> --pubkey <hex>\n  g3-win [--setup <exe>] [--portable <zip>] [--out <zip>]";
 
 fn default_signing_key() -> PathBuf {
     let home = std::env::var("HOME")
@@ -291,6 +419,29 @@ fn parse_args() -> Result<Cmd, String> {
             Ok(Cmd::UpdateVerify {
                 file: file.ok_or("--file is required")?,
                 pubkey: pubkey.ok_or("--pubkey is required")?,
+            })
+        }
+        "g3-win" => {
+            let mut setup = None;
+            let mut portable = None;
+            let mut out = None;
+            while let Some(flag) = it.next() {
+                let mut val = || {
+                    it.next()
+                        .map(PathBuf::from)
+                        .ok_or_else(|| format!("{flag} needs a value"))
+                };
+                match flag.as_str() {
+                    "--setup" => setup = Some(val()?),
+                    "--portable" => portable = Some(val()?),
+                    "--out" => out = Some(val()?),
+                    other => return Err(format!("unknown flag `{other}`")),
+                }
+            }
+            Ok(Cmd::G3Win {
+                setup,
+                portable,
+                out,
             })
         }
         other => Err(format!("unknown subcommand `{other}`\n{USAGE}")),
@@ -391,7 +542,7 @@ fn run_portable_win(wa: &WinArgs) -> Result<(), String> {
         "PORTABLE_WIN zip={} bytes={} readme_lines={} webview2_dll={}({} bytes)",
         out.display(),
         built.bytes.len(),
-        readme_numbered_lines(README),
+        readme_numbered_lines(README_PORTABLE),
         dll_path.display(),
         dll_bytes.len()
     );
@@ -414,7 +565,8 @@ fn run_setup_win(wa: &WinArgs) -> Result<(), String> {
     std::fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
     std::fs::write(stage.join("pearl.exe"), &exe_bytes).map_err(|e| e.to_string())?;
     std::fs::write(stage.join("WebView2Loader.dll"), &dll_bytes).map_err(|e| e.to_string())?;
-    std::fs::write(stage.join("README.txt"), README.as_bytes()).map_err(|e| e.to_string())?;
+    std::fs::write(stage.join("README.txt"), README_INSTALLER.as_bytes())
+        .map_err(|e| e.to_string())?;
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let stage_abs = cwd.join(&stage);
     let out_abs = if out.is_absolute() {
@@ -562,6 +714,82 @@ fn run_update_verify(file: &Path, pubkey_hex: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Build the G3 candidate bundle: setup exe + portable zip + G3 checklist
+/// README (<=8 numbered Chinese lines) + run-g3.ps1 helper (PS5.1, no admin).
+pub fn build_g3_bundle(
+    setup_bytes: &[u8],
+    portable_bytes: &[u8],
+    unix_time: u64,
+) -> Result<Vec<u8>, String> {
+    let info = pe::parse_pe(setup_bytes)?;
+    if info.machine != 0x8664 && info.machine != 0x014c {
+        return Err(format!("unexpected installer machine {:#x}", info.machine));
+    }
+    if !setup_bytes.starts_with(b"MZ") {
+        return Err("installer is not a PE file (missing MZ)".into());
+    }
+    if !portable_bytes.starts_with(b"PK") {
+        return Err("portable archive is not a zip (missing PK)".into());
+    }
+    let mut w = ZipWriter::new(unix_time);
+    w.add_file("pearl-p5-setup-0.1.0.exe", setup_bytes);
+    w.add_file("pearl-p5-portable-win.zip", portable_bytes);
+    w.add_file("README.txt", G3_README.as_bytes());
+    w.add_file("run-g3.ps1", RUN_G3_PS1.as_bytes());
+    Ok(w.finish())
+}
+
+fn run_g3_win(
+    setup: Option<PathBuf>,
+    portable: Option<PathBuf>,
+    out: Option<PathBuf>,
+) -> Result<(), String> {
+    let version = env!("CARGO_PKG_VERSION");
+    let setup = setup.unwrap_or_else(|| PathBuf::from(format!("out/pearl-p5-setup-{version}.exe")));
+    let portable = portable.unwrap_or_else(|| PathBuf::from("out/pearl-p5-portable-win.zip"));
+    let out = out.unwrap_or_else(|| PathBuf::from("out/pearl-p5-g3-win.zip"));
+    let setup_bytes =
+        std::fs::read(&setup).map_err(|e| format!("read {}: {e}", setup.display()))?;
+    let portable_bytes =
+        std::fs::read(&portable).map_err(|e| format!("read {}: {e}", portable.display()))?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let bytes = build_g3_bundle(&setup_bytes, &portable_bytes, now)?;
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    std::fs::write(&out, &bytes).map_err(|e| e.to_string())?;
+    let entries = read_entries(&bytes)?;
+    let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    let expected = [
+        "pearl-p5-setup-0.1.0.exe",
+        "pearl-p5-portable-win.zip",
+        "README.txt",
+        "run-g3.ps1",
+    ];
+    if names != expected {
+        return Err(format!("g3 bundle entries mismatch: {names:?}"));
+    }
+    println!(
+        "G3_WIN out={} bytes={} entries={} setup_bytes={} portable_bytes={} g3_readme_lines={} run_g3_ps1_bytes={}",
+        out.display(),
+        bytes.len(),
+        names.len(),
+        setup_bytes.len(),
+        portable_bytes.len(),
+        readme_numbered_lines(G3_README),
+        RUN_G3_PS1.len()
+    );
+    for e in &entries {
+        println!("  entry {} {} bytes", e.name, e.data.len());
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     match parse_args()? {
         Cmd::PortableWin(wa) => run_portable_win(&wa),
@@ -569,6 +797,11 @@ fn run() -> Result<(), String> {
         Cmd::UpdateKeygen { key, force } => run_update_keygen(&key, force),
         Cmd::UpdateSign { file, key, out } => run_update_sign(&file, &key, &out),
         Cmd::UpdateVerify { file, pubkey } => run_update_verify(&file, &pubkey),
+        Cmd::G3Win {
+            setup,
+            portable,
+            out,
+        } => run_g3_win(setup, portable, out),
     }
 }
 
@@ -593,13 +826,31 @@ mod tests {
 
     #[test]
     fn readme_has_at_most_8_numbered_chinese_lines() {
-        let n = readme_numbered_lines(README);
-        assert!((6..=8).contains(&n), "README numbered lines = {n}");
-        assert!(README.contains("run-pearl.bat"));
-        assert!(README.contains("诊断包"));
-        assert!(README.contains("WebView2"));
-        assert!(README.lines().count() <= 9, "title + <=8 items");
-        println!("XTASK readme numbered_lines={n} (<=8) PASS");
+        let n = readme_numbered_lines(README_PORTABLE);
+        assert!((6..=8).contains(&n), "portable README numbered lines = {n}");
+        assert!(README_PORTABLE.starts_with("Pearl 便携版（Windows x64）"));
+        assert!(README_PORTABLE.contains("run-pearl.bat"));
+        assert!(README_PORTABLE.contains("诊断包"));
+        assert!(README_PORTABLE.contains("WebView2"));
+        assert!(README_PORTABLE.lines().count() <= 9, "title + <=8 items");
+        let m = readme_numbered_lines(README_INSTALLER);
+        assert!(
+            (6..=8).contains(&m),
+            "installer README numbered lines = {m}"
+        );
+        assert!(README_INSTALLER.starts_with("Pearl 安装版（Windows x64）"));
+        assert_ne!(README_INSTALLER, README_PORTABLE);
+        assert!(README_INSTALLER.contains("SmartScreen"));
+        assert!(README_INSTALLER.contains("卸载默认保留用户数据"));
+        assert!(README_INSTALLER.contains("PEARL_UPDATE_FEED_URL"));
+        assert!(README_INSTALLER.lines().count() <= 9, "title + <=8 items");
+        let g = readme_numbered_lines(G3_README);
+        assert!((6..=8).contains(&g), "G3 README numbered lines = {g}");
+        assert!(G3_README.contains("SmartScreen") && G3_README.contains("run-g3.ps1"));
+        assert!(G3_README.lines().count() <= 9);
+        println!(
+            "XTASK readme portable_lines={n} installer_lines={m} g3_lines={g} titles_split=PASS"
+        );
     }
 
     #[test]
@@ -625,8 +876,9 @@ mod tests {
             .iter()
             .find(|e| e.name == "Pearl/README.txt")
             .unwrap();
-        assert_eq!(readme.data, README.as_bytes());
+        assert_eq!(readme.data, README_PORTABLE.as_bytes());
         assert!(String::from_utf8_lossy(&readme.data).contains("8. 本程序无遥测"));
+        assert!(String::from_utf8_lossy(&readme.data).starts_with("Pearl 便携版（Windows x64）"));
         let bat = entries
             .iter()
             .find(|e| e.name == "Pearl/run-pearl.bat")
@@ -688,9 +940,63 @@ mod tests {
 
     #[test]
     fn readme_mentions_uninstall_keeps_user_data() {
-        assert!(README.contains("安装版卸载默认保留用户数据"));
-        assert!(README.contains("显式选择一并删除"));
-        println!("XTASK readme uninstall_keeps_data=PASS");
+        // Installer README documents the uninstall policy; portable README points to it.
+        assert!(README_INSTALLER.contains("卸载默认保留用户数据"));
+        assert!(README_INSTALLER.contains("显式选择一并删除"));
+        assert!(README_PORTABLE.contains("安装版卸载默认保留数据"));
+        assert!(!README_PORTABLE.contains("Pearl 安装版（Windows x64）"));
+        println!("XTASK readme uninstall_keeps_data=installer_documented portable_ref=PASS");
+    }
+
+    #[test]
+    fn g3_bundle_contains_setup_portable_checklist_and_ps1() {
+        let setup = synth_gui_pe();
+        let portable = b"PK\x03\x04 fake portable zip".to_vec();
+        let bytes = build_g3_bundle(&setup, &portable, 1_797_868_800).unwrap();
+        let entries = read_entries(&bytes).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "pearl-p5-setup-0.1.0.exe",
+                "pearl-p5-portable-win.zip",
+                "README.txt",
+                "run-g3.ps1"
+            ]
+        );
+        let readme = entries.iter().find(|e| e.name == "README.txt").unwrap();
+        let text = String::from_utf8_lossy(&readme.data);
+        assert_eq!(text, G3_README);
+        assert!(readme_numbered_lines(&text) <= 8);
+        let ps1 = entries.iter().find(|e| e.name == "run-g3.ps1").unwrap();
+        let script = String::from_utf8_lossy(&ps1.data);
+        assert!(
+            RUN_G3_PS1.is_ascii(),
+            "run-g3.ps1 must be ASCII-safe for PS5.1"
+        );
+        for needle in [
+            "param(",
+            "[switch]$SilentInstall",
+            "[switch]$Launch",
+            "[switch]$Uninstall",
+            "'/S'",
+            "LOCALAPPDATA",
+            "pearl.log",
+            "perf-report",
+            "Get-Process",
+            "Start-Transcript",
+        ] {
+            assert!(script.contains(needle), "run-g3.ps1 missing {needle}");
+        }
+        assert!(!script.contains("RunAs") && !script.contains("Administrator"));
+        // Bad inputs rejected.
+        assert!(build_g3_bundle(b"not pe", &portable, 1).is_err());
+        assert!(build_g3_bundle(&setup, b"not a zip", 1).is_err());
+        println!(
+            "XTASK g3_bundle entries=4 bytes={} ps1_ascii=1 no_admin=1 checklist_lines={} PASS",
+            bytes.len(),
+            readme_numbered_lines(&text)
+        );
     }
 
     #[test]

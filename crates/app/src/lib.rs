@@ -5,11 +5,13 @@ pub mod crash;
 pub mod diag;
 pub mod form;
 pub mod glass;
+pub mod queue_store;
 pub mod shell;
 pub mod ui;
+pub mod update;
 
 /// Current development stage shown in the sidebar / About (D23-3①).
-pub const APP_STAGE: &str = "P5-R1";
+pub const APP_STAGE: &str = "P5-R2";
 
 /// Real build identifier baked in by `build.rs` (short git hash or
 /// `PEARL_BUILD_ID` override at build time; never the snapshot pin).
@@ -17,7 +19,7 @@ pub fn build_id() -> String {
     env!("PEARL_BUILD_ID").to_string()
 }
 
-/// Build label: `v0.1.0 · P5-R1 · <short-hash>`.
+/// Build label: `v0.1.0 · P5-R2 · <short-hash>`.
 ///
 /// The short hash is baked in by `build.rs` (reruns on every commit via the
 /// branch ref watch). `PEARL_SNAPSHOT_BUILD_ID` is a test-only override used

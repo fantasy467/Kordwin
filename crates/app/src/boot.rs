@@ -28,6 +28,12 @@ pub struct Boot {
     pub theme_state: pearl_ui_kit::tokens::ThemeState,
     /// P4-C UI language loaded from `i18n.lang` (default zh; also applied globally).
     pub lang: pearl_ui_kit::tokens::Lang,
+    /// P5-D R2: raw persisted queue payload (`player.queue` kv), restored by UI.
+    pub queue_raw: Option<String>,
+    /// P5-E: user-configured update feed URL (`update.feed_url` kv); env var overrides.
+    pub update_feed_url: Option<String>,
+    /// P5-E: "auto check for updates on startup" switch (default off).
+    pub update_auto_check: bool,
     pub t_db_open_ms: f64,
     pub cached_home: Option<(ytm_api::HomePage, i64)>,
     pub visitor_data: Option<String>,
@@ -66,6 +72,9 @@ pub fn boot(data_dir: PathBuf) -> Boot {
             welcome_done: true,
             theme_state: default_theme_state(),
             lang: pearl_ui_kit::tokens::Lang::Zh,
+            queue_raw: None,
+            update_feed_url: None,
+            update_auto_check: false,
             t_db_open_ms: 0.0,
             cached_home: None,
             visitor_data: None,
@@ -92,6 +101,9 @@ pub fn boot(data_dir: PathBuf) -> Boot {
     let mut welcome_done = false;
     let mut theme_state = default_theme_state();
     let mut lang = pearl_ui_kit::tokens::Lang::Zh;
+    let mut queue_raw: Option<String> = None;
+    let mut update_feed_url: Option<String> = None;
+    let mut update_auto_check = false;
     let mut cached_home = None;
     let mut visitor_data = None;
     let mut session_cookie_header = None;
@@ -163,6 +175,14 @@ pub fn boot(data_dir: PathBuf) -> Boot {
             }
         }
         visitor_data = s.get_meta("visitor_data").ok().flatten();
+        queue_raw = s.get(crate::queue_store::QUEUE_KEY).ok().flatten();
+        update_feed_url = s.get(crate::update::KV_FEED_URL).ok().flatten();
+        update_auto_check = s
+            .get(crate::update::KV_AUTO_CHECK)
+            .ok()
+            .flatten()
+            .map(|v| v == "1")
+            .unwrap_or(false);
     }
 
     // Apply the loaded language process-wide before any UI text is rendered.
@@ -178,6 +198,9 @@ pub fn boot(data_dir: PathBuf) -> Boot {
         welcome_done,
         theme_state,
         lang,
+        queue_raw,
+        update_feed_url,
+        update_auto_check,
         t_db_open_ms,
         cached_home,
         visitor_data,

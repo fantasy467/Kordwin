@@ -112,6 +112,10 @@ enum BgMsg {
     },
     /// P5-C diagnostics bundle export finished (background thread).
     DiagExported(Result<crate::diag::DiagSummary, String>),
+    /// P5-E verified feed check finished (signature + version compare).
+    UpdateChecked(Result<crate::update::UpdateCheckOutcome, crate::update::UpdateFailure>),
+    /// P5-E verified download finished (SHA-256 checked).
+    UpdateDownloaded(Result<(String, std::path::PathBuf), crate::update::UpdateFailure>),
 }
 
 /// All UI state and drawing for Pearl (P1 Round 2). Used by the eframe shell and by
@@ -242,6 +246,28 @@ pub struct PearlUi {
     pub native_quit_requests: u32,
     /// Pixels-per-point observed in the latest frame (DPI / zoom smoke + tests).
     pub last_ppp: f32,
+    // ---------------- P5-D R2: queue persistence ----------------
+    /// Playback position (seconds) restored from Store at boot.
+    pub restored_position_secs: f64,
+    /// One-shot seek to apply once the restored track actually starts playing.
+    pub pending_restore_seek: Option<(String, f64)>,
+    last_queue_persist_at: Option<Instant>,
+    last_queue_sig: Option<String>,
+    last_persisted_position: f64,
+    // ---------------- P5-E: verified auto update ----------------
+    /// Feed URL from Store kv `update.feed_url` (env `PEARL_UPDATE_FEED_URL` overrides).
+    pub update_feed_url: Option<String>,
+    /// "Auto check for updates on startup" switch (kv `update.auto_check`, default off).
+    pub update_auto_check: bool,
+    /// Whether the startup auto-check already ran in this launch.
+    pub update_auto_checked: bool,
+    /// About · Software Update state machine (check → download → install).
+    pub update_state: crate::update::UpdateUiState,
+    /// Update trust anchor (defaults to embedded [`crate::update::UPDATE_PUBLIC_KEY_HEX`];
+    /// injectable in tests with ephemeral key pairs).
+    pub update_pubkey_hex: String,
+    /// Latest egui context (repaint wake-up from background update tasks).
+    ui_ctx: Option<egui::Context>,
 }
 
 /// Retry target for unified error state blocks.
@@ -357,7 +383,7 @@ impl PearlUi {
             None => (None, None),
         };
         let visitor_data = boot.visitor_data.clone();
-        Self {
+        let mut ui = Self {
             state: ShellState::default(),
             network: NetworkState::local(StatusReason::NotProbed),
             form,
@@ -460,7 +486,134 @@ impl PearlUi {
             native_show_requests: 0,
             native_quit_requests: 0,
             last_ppp: 1.0,
+            restored_position_secs: 0.0,
+            pending_restore_seek: None,
+            last_queue_persist_at: None,
+            last_queue_sig: None,
+            last_persisted_position: 0.0,
+            update_feed_url: boot.update_feed_url.clone(),
+            update_auto_check: boot.update_auto_check,
+            update_auto_checked: false,
+            update_state: if crate::update::resolve_feed_url(boot.update_feed_url.as_deref())
+                .is_some()
+            {
+                crate::update::UpdateUiState::Idle
+            } else {
+                crate::update::UpdateUiState::NotConfigured
+            },
+            update_pubkey_hex: crate::update::UPDATE_PUBLIC_KEY_HEX.to_string(),
+            ui_ctx: None,
+        };
+        // P5-D R2: restore persisted queue (items + current index + position).
+        if let Some(raw) = boot.queue_raw.as_deref() {
+            ui.restore_persisted_queue(raw);
         }
+        if ui.last_queue_sig.is_none() {
+            ui.last_queue_sig = Some(Self::queue_signature(ui.player.core()));
+        }
+        ui
+    }
+
+    /// Stable signature of the queue content/order/mode (for change detection).
+    fn queue_signature(core: &pearl_engine::queue::QueueCore) -> String {
+        let ids: Vec<&str> = core
+            .queue
+            .items
+            .iter()
+            .map(|t| t.video_id.as_str())
+            .collect();
+        format!(
+            "{}|{:?}|{}|{:?}|{:.3}",
+            ids.join(","),
+            core.queue.pos,
+            core.queue.shuffle,
+            core.queue.repeat,
+            core.volume
+        )
+    }
+
+    /// Restore queue items + current index + playback position from Store JSON.
+    fn restore_persisted_queue(&mut self, raw: &str) {
+        let Some(pq) = crate::queue_store::PersistedQueue::decode(raw) else {
+            log::warn!("persisted queue payload unreadable; ignoring");
+            return;
+        };
+        if pq.is_empty() {
+            self.last_queue_sig = Some(Self::queue_signature(self.player.core()));
+            return;
+        }
+        crate::queue_store::apply_to_core(self.player.core_mut(), &pq);
+        self.restored_position_secs = pq.position_secs;
+        self.last_persisted_position = pq.position_secs;
+        if pq.position_secs > 0.0 {
+            if let Some(cur) = self.player.core().queue.current() {
+                self.pending_restore_seek = Some((cur.video_id.clone(), pq.position_secs));
+            }
+        }
+        self.last_queue_sig = Some(Self::queue_signature(self.player.core()));
+        log::info!(
+            "player queue restored items={} current={:?} position={:.1}s",
+            pq.items.len(),
+            pq.current_index,
+            pq.position_secs
+        );
+    }
+
+    /// Persist queue + current index + playback position to Store kv
+    /// (`player.queue`). Saves immediately on queue/mode changes and throttled
+    /// (~2s / ≥1s position delta) while playing. Stores structural data only.
+    fn maybe_persist_queue(&mut self) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let state = self.player.state();
+        let backend_pos = self.player.backend_position();
+        let core = self.player.core().clone();
+        let sig = Self::queue_signature(&core);
+        let position = match backend_pos {
+            Some(p)
+                if matches!(
+                    state,
+                    QueueState::Playing | QueueState::Paused | QueueState::Buffering
+                ) =>
+            {
+                p
+            }
+            _ if self.restored_position_secs > 0.0 && state == QueueState::Idle => {
+                self.restored_position_secs
+            }
+            _ => self.last_persisted_position,
+        };
+        let changed = self.last_queue_sig.as_deref() != Some(sig.as_str());
+        let now = Instant::now();
+        let pos_due = state == QueueState::Playing
+            && (position - self.last_persisted_position).abs() >= 1.0
+            && self
+                .last_queue_persist_at
+                .map(|t| now.duration_since(t).as_millis() >= 2000)
+                .unwrap_or(true);
+        if !changed && !pos_due {
+            return;
+        }
+        let unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let pq = crate::queue_store::PersistedQueue::capture(&core, position, unix);
+        let json = pq.encode();
+        let key = crate::queue_store::QUEUE_KEY;
+        if let Some(h) = self.handle.clone() {
+            h.spawn_blocking(move || {
+                if let Err(e) = store.set(key, &json) {
+                    log::warn!("queue persist failed: {e}");
+                }
+            });
+        } else if let Err(e) = store.set(key, &json) {
+            log::warn!("queue persist failed: {e}");
+        }
+        self.last_queue_sig = Some(sig);
+        self.last_queue_persist_at = Some(now);
+        self.last_persisted_position = position;
     }
 
     // ---------------- P4-C: motion progress (all × ThemeState::motion_scale()) ----------------
@@ -1507,6 +1660,8 @@ impl PearlUi {
                         self.library_error = Some(msg);
                     }
                 }
+                BgMsg::UpdateChecked(res) => self.apply_update_checked(res),
+                BgMsg::UpdateDownloaded(res) => self.apply_update_downloaded(res),
                 BgMsg::DiagExported(res) => {
                     self.diag_exporting = false;
                     match res {
@@ -1588,9 +1743,19 @@ impl PearlUi {
         self.frames += 1;
         self.last_ppp = ctx.pixels_per_point();
         self.frame_now = ctx.input(|i| i.time);
+        self.ui_ctx = Some(ctx.clone());
         self.sync_theme(ctx);
         self.glass_slot = 0;
         self.poll_background(ctx);
+        // P5-E: opt-in auto check (once per launch; only with a configured feed).
+        if !self.update_auto_checked && self.update_auto_check {
+            self.update_auto_checked = true;
+            if matches!(self.update_state, crate::update::UpdateUiState::Idle)
+                && self.effective_update_feed().is_some()
+            {
+                self.start_update_check();
+            }
+        }
         self.maybe_upload_glass_cover();
         if self.t_first_frame_ms.is_none() {
             self.t_first_frame_ms = Some(self.process_start.elapsed().as_secs_f64() * 1000.0);
@@ -1605,6 +1770,26 @@ impl PearlUi {
         self.maybe_start_search(ctx);
         self.handle_shortcuts(ctx);
         self.poll_player();
+        // P5-D R2: apply the restored playback position once the restored
+        // track actually starts playing, then persist queue/position changes.
+        if let Some((vid, pos)) = self.pending_restore_seek.clone() {
+            let cur = self
+                .player
+                .core()
+                .queue
+                .current()
+                .map(|t| t.video_id.clone());
+            if cur.as_deref() == Some(vid.as_str())
+                && matches!(
+                    self.player.state(),
+                    QueueState::Playing | QueueState::Paused | QueueState::Buffering
+                )
+            {
+                let _ = self.player.handle_op(QueueOp::Seek(pos));
+                self.pending_restore_seek = None;
+            }
+        }
+        self.maybe_persist_queue();
         self.advance_animations(ctx);
         self.top_bar(ctx);
         self.side_bar(ctx);
@@ -2218,6 +2403,183 @@ impl PearlUi {
                                 .color(palette(ui).text_secondary),
                         );
                     });
+                    ui.add_space(8.0);
+                    // P5-E: verified software update (zero telemetry; manual or opt-in auto check).
+                    surface_frame(ui.ctx()).show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(t(Key::AboutUpdateTitle))
+                                .strong()
+                                .size(16.0),
+                        );
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(t(Key::UpdateHint))
+                                    .size(12.0)
+                                    .color(palette(ui).text_secondary),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(4.0);
+                        let feed_configured = self.effective_update_feed().is_some();
+                        let feed_color = if feed_configured {
+                            palette(ui).text_secondary
+                        } else {
+                            palette(ui).warning
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(if feed_configured {
+                                    t(Key::UpdateFeedConfigured)
+                                } else {
+                                    t(Key::UpdateFeedNotConfigured)
+                                })
+                                .size(12.0)
+                                .color(feed_color),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(6.0);
+                        let busy = matches!(
+                            self.update_state,
+                            crate::update::UpdateUiState::Checking
+                                | crate::update::UpdateUiState::Downloading { .. }
+                        );
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(!busy, egui::Button::new(t(Key::BtnCheckUpdate)))
+                                .clicked()
+                            {
+                                self.start_update_check();
+                            }
+                            let mut auto = self.update_auto_check;
+                            if ui.checkbox(&mut auto, t(Key::UpdateAutoCheck)).changed() {
+                                self.set_update_auto_check(auto);
+                            }
+                        });
+                        ui.add_space(4.0);
+                        let pal = palette(ui);
+                        match self.update_state.clone() {
+                            crate::update::UpdateUiState::Idle => {}
+                            // Feed status line above already shows the "not configured" copy.
+                            crate::update::UpdateUiState::NotConfigured => {}
+                            crate::update::UpdateUiState::Checking => {
+                                ui.label(
+                                    egui::RichText::new(t(Key::UpdateChecking))
+                                        .size(12.0)
+                                        .color(pal.text_secondary),
+                                );
+                            }
+                            crate::update::UpdateUiState::UpToDate { version } => {
+                                ui.label(
+                                    egui::RichText::new(fmt_n(
+                                        t(Key::UpdateUpToDateFmt),
+                                        &[&version],
+                                    ))
+                                    .size(12.0)
+                                    .color(pal.success),
+                                );
+                            }
+                            crate::update::UpdateUiState::Available { manifest } => {
+                                ui.label(
+                                    egui::RichText::new(fmt_n(
+                                        t(Key::UpdateAvailableFmt),
+                                        &[&manifest.version, env!("CARGO_PKG_VERSION")],
+                                    ))
+                                    .strong()
+                                    .size(13.0),
+                                );
+                                if !manifest.notes.trim().is_empty() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(format!(
+                                                "{}{}",
+                                                t(Key::UpdateNotesLabel),
+                                                manifest.notes
+                                            ))
+                                            .size(12.0),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                ui.add_space(4.0);
+                                if ui
+                                    .add(egui::Button::new(t(Key::BtnDownloadUpdate)))
+                                    .clicked()
+                                {
+                                    self.start_update_download();
+                                }
+                            }
+                            crate::update::UpdateUiState::Downloading { version } => {
+                                ui.label(
+                                    egui::RichText::new(fmt_n(
+                                        t(Key::UpdateDownloadingFmt),
+                                        &[&version],
+                                    ))
+                                    .size(12.0)
+                                    .color(pal.text_secondary),
+                                );
+                            }
+                            crate::update::UpdateUiState::Downloaded { path, .. } => {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(fmt_n(
+                                            t(Key::UpdateDownloadedFmt),
+                                            &[&path.display().to_string()],
+                                        ))
+                                        .size(12.0)
+                                        .color(pal.success),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(4.0);
+                                if ui
+                                    .add(egui::Button::new(t(Key::BtnInstallUpdate)))
+                                    .clicked()
+                                {
+                                    self.start_update_install();
+                                }
+                            }
+                            crate::update::UpdateUiState::Installing { version } => {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(fmt_n(
+                                            t(Key::UpdateInstallingFmt),
+                                            &[&version],
+                                        ))
+                                        .size(12.0)
+                                        .color(pal.text_secondary),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                            crate::update::UpdateUiState::Failed { kind, detail } => {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(t(kind.i18n_key()))
+                                            .size(12.0)
+                                            .color(pal.warning),
+                                    )
+                                    .wrap(),
+                                );
+                                if !detail.is_empty() {
+                                    egui::CollapsingHeader::new(t(Key::StateDetailsToggle))
+                                        .id_salt("update-diag-details")
+                                        .default_open(false)
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(detail)
+                                                        .size(11.0)
+                                                        .color(pal.text_secondary),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+                                }
+                            }
+                        }
+                    });
                 } else {
                     surface_frame(ui.ctx()).show(ui, |ui| {
                         ui.label(t(Key::SettingsPlaceholder));
@@ -2225,6 +2587,190 @@ impl PearlUi {
                 }
             });
         });
+    }
+
+    // ---------------- P5-E: verified auto update (check / download / install) ----------------
+
+    /// Effective feed URL: `PEARL_UPDATE_FEED_URL` env overrides `update.feed_url` kv.
+    pub fn effective_update_feed(&self) -> Option<String> {
+        crate::update::resolve_feed_url(self.update_feed_url.as_deref())
+    }
+
+    fn spawn_update_bg<F>(&self, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        if let Some(h) = &self.handle {
+            h.spawn(fut);
+        } else {
+            // Headless/tests without a runtime handle: tiny background runtime.
+            let _ = std::thread::Builder::new()
+                .name("pearl-update-bg".into())
+                .spawn(move || {
+                    if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        rt.block_on(fut);
+                    }
+                });
+        }
+    }
+
+    pub fn apply_update_checked(
+        &mut self,
+        res: Result<crate::update::UpdateCheckOutcome, crate::update::UpdateFailure>,
+    ) {
+        use crate::update::{UpdateCheckOutcome, UpdateUiState};
+        match res {
+            Ok(UpdateCheckOutcome::Available { manifest }) => {
+                log::info!("update check: available version={}", manifest.version);
+                self.update_state = UpdateUiState::Available { manifest };
+            }
+            Ok(UpdateCheckOutcome::UpToDate { latest }) => {
+                log::info!("update check: up to date latest={latest}");
+                self.update_state = UpdateUiState::UpToDate { version: latest };
+            }
+            Ok(UpdateCheckOutcome::RemoteOlder { remote }) => {
+                log::info!("update check: remote older remote={remote}");
+                self.update_state = UpdateUiState::UpToDate { version: remote };
+            }
+            Err(f) => {
+                log::warn!("update check failed: {}", f.detail());
+                self.update_state = UpdateUiState::Failed {
+                    kind: f.kind(),
+                    detail: f.detail(),
+                };
+            }
+        }
+    }
+
+    pub fn apply_update_downloaded(
+        &mut self,
+        res: Result<(String, std::path::PathBuf), crate::update::UpdateFailure>,
+    ) {
+        use crate::update::UpdateUiState;
+        match res {
+            Ok((version, path)) => {
+                log::info!("update downloaded version={version} sha256_verified=1");
+                self.update_state = UpdateUiState::Downloaded { version, path };
+            }
+            Err(f) => {
+                log::warn!("update download failed: {}", f.detail());
+                self.update_state = UpdateUiState::Failed {
+                    kind: f.kind(),
+                    detail: f.detail(),
+                };
+            }
+        }
+    }
+
+    /// User-initiated check (button) or opt-in startup auto check. Network runs
+    /// on the background runtime via `Egress` (never on the UI thread).
+    pub fn start_update_check(&mut self) {
+        use crate::update::UpdateUiState;
+        if matches!(
+            self.update_state,
+            UpdateUiState::Checking
+                | UpdateUiState::Downloading { .. }
+                | UpdateUiState::Installing { .. }
+        ) {
+            return;
+        }
+        let Some(feed) = self.effective_update_feed() else {
+            self.update_state = UpdateUiState::NotConfigured;
+            return;
+        };
+        self.update_state = UpdateUiState::Checking;
+        let egress = self.manager.snapshot();
+        let tx = self.tx.clone();
+        let ctx = self.ui_ctx.clone();
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        let pubkey = self.update_pubkey_hex.clone();
+        let job = async move {
+            let res =
+                crate::update::check_update_feed_with_key(&egress, &feed, &pubkey, &current).await;
+            let _ = tx.send(BgMsg::UpdateChecked(res));
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        };
+        self.spawn_update_bg(job);
+    }
+
+    /// User-confirmed download of the verified manifest's installer.
+    pub fn start_update_download(&mut self) {
+        use crate::update::UpdateUiState;
+        let UpdateUiState::Available { manifest } = self.update_state.clone() else {
+            return;
+        };
+        let version = manifest.version.clone();
+        self.update_state = UpdateUiState::Downloading {
+            version: version.clone(),
+        };
+        let egress = self.manager.snapshot();
+        let tx = self.tx.clone();
+        let ctx = self.ui_ctx.clone();
+        let dir = self.data_dir.join("updates");
+        let job = async move {
+            let res = crate::update::download_update_to(&egress, &manifest, &dir)
+                .await
+                .map(|p| (manifest.version.clone(), p));
+            let _ = tx.send(BgMsg::UpdateDownloaded(res));
+            if let Some(c) = ctx {
+                c.request_repaint();
+            }
+        };
+        self.spawn_update_bg(job);
+    }
+
+    /// Launch the downloaded, SHA-256-verified installer (`/S` silent install).
+    pub fn start_update_install(&mut self) {
+        use crate::update::UpdateUiState;
+        let UpdateUiState::Downloaded { version, path } = self.update_state.clone() else {
+            return;
+        };
+        match crate::update::launch_installer(&path) {
+            Ok(()) => {
+                log::info!("update installer launched version={version}");
+                self.update_state = UpdateUiState::Installing { version };
+            }
+            Err(f) => {
+                log::warn!("update installer launch failed: {}", f.detail());
+                self.update_state = UpdateUiState::Failed {
+                    kind: f.kind(),
+                    detail: f.detail(),
+                };
+            }
+        }
+    }
+
+    /// Toggle "auto check on startup" (persisted in kv `update.auto_check`).
+    pub fn set_update_auto_check(&mut self, on: bool) {
+        use crate::update::UpdateUiState;
+        self.update_auto_check = on;
+        if let Some(store) = self.store.clone() {
+            let v = if on { "1" } else { "0" };
+            if let Some(h) = self.handle.clone() {
+                let v = v.to_string();
+                h.spawn_blocking(move || {
+                    let _ = store.set(crate::update::KV_AUTO_CHECK, &v);
+                });
+            } else {
+                let _ = store.set(crate::update::KV_AUTO_CHECK, v);
+            }
+        }
+        if on
+            && self.effective_update_feed().is_some()
+            && matches!(
+                self.update_state,
+                UpdateUiState::Idle | UpdateUiState::NotConfigured
+            )
+        {
+            self.start_update_check();
+        } else if !on && matches!(self.update_state, UpdateUiState::NotConfigured) {
+            // keep NotConfigured (feed still missing)
+        }
     }
 
     /// Kick off a local diagnostics bundle export on a background thread

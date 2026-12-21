@@ -23,6 +23,7 @@ serde_json.workspace = true
 url.workspace = true
 tokio.workspace = true
 pearl-core = { path = "../core" }
+sha2.workspace = true
 pearl-ui-kit = { path = "../ui-kit" }
 pearl-store = { path = "../store" }
 pearl-proxy = { path = "../proxy" }
@@ -38,3 +39,4 @@ raw-window-handle = "0.6"
 
 [dev-dependencies]
 egui_kittest = { version = "0.31", features = ["snapshot", "wgpu"] }
+ring.workspace = true

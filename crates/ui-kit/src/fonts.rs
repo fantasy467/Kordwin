@@ -144,6 +144,17 @@ pub fn install_fonts(ctx: &egui::Context) -> bool {
     loaded_any
 }
 
+/// Whether the M3E named font families are active in the current egui pass.
+/// `Context::set_fonts` takes effect at the start of the next pass, so callers
+/// that paint inside a pass must wait one frame after installing.
+pub fn fonts_active(ctx: &egui::Context) -> bool {
+    ctx.fonts(|f| {
+        f.families()
+            .into_iter()
+            .any(|fam| matches!(fam, FontFamily::Name(name) if &*name == FAMILY_BOLD))
+    })
+}
+
 /// Backwards-compatible alias used by the app shell and kittest setup.
 pub fn install_cjk_font(ctx: &egui::Context) -> bool {
     install_fonts(ctx)

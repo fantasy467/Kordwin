@@ -50,7 +50,8 @@ pub fn m3e_visuals(roles: &ColorRoles, dark: bool) -> Visuals {
         active: WidgetVisuals {
             bg_fill: roles.primary_container,
             weak_bg_fill: roles.primary_container,
-            bg_stroke: Stroke::NONE,
+            // Keyboard focus ring for built-in widgets: >= 2px visible outline.
+            bg_stroke: Stroke::new(2.0_f32, roles.focus_ring),
             corner_radius: CornerRadius::same(14),
             fg_stroke: Stroke::new(1.0_f32, roles.on_primary_container),
             expansion: 0.0,
@@ -66,7 +67,7 @@ pub fn m3e_visuals(roles: &ColorRoles, dark: bool) -> Visuals {
     };
     v.selection = Selection {
         bg_fill: roles.primary_container,
-        stroke: Stroke::new(1.0_f32, roles.primary),
+        stroke: Stroke::new(2.0_f32, roles.primary),
     };
     v.hyperlink_color = roles.primary;
     v.faint_bg_color = roles.surface_container_low;
@@ -144,6 +145,16 @@ pub fn apply_style(ctx: &Context, roles: &ColorRoles, dark: bool) {
     ctx.set_style(style);
 }
 
+/// Install the app-wide M3E style: registers fonts and applies the current
+/// theme runtime (DynamicDark by default) so egui never leaks default visuals.
+pub fn install_style(ctx: &Context) {
+    crate::fonts::install_fonts(ctx);
+    let state = crate::theme::theme_state(ctx);
+    let seed = crate::theme::current_seed(ctx);
+    let roles = state.roles(seed);
+    apply_style(ctx, &roles, state.id.is_dark());
+}
+
 /// Transparent helper color shared by painted state layers.
 pub fn transparent() -> Color32 {
     Color32::TRANSPARENT
@@ -176,11 +187,15 @@ mod tests {
             &style.visuals.widgets.noninteractive,
             &style.visuals.widgets.inactive,
             &style.visuals.widgets.hovered,
-            &style.visuals.widgets.active,
             &style.visuals.widgets.open,
         ] {
             assert_eq!(w.bg_stroke.width, 0.0, "hard 1px widget border leaked");
         }
+        assert!(
+            style.visuals.widgets.active.bg_stroke.width >= 2.0,
+            "focused/active widgets must keep a >=2px focus ring"
+        );
+        assert!(style.visuals.selection.stroke.width >= 2.0);
         assert_eq!(style.spacing.interact_size, egui::vec2(40.0, 40.0));
         assert_eq!(style.text_styles[&TextStyle::Body].size, 16.0);
         assert_eq!(style.text_styles[&TextStyle::Heading].size, 30.0);

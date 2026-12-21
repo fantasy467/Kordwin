@@ -99,6 +99,12 @@ pub fn button_group(
                 changed = true;
             }
         }
+        {
+            let item_label = (*label).to_owned();
+            resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, item_label.clone())
+            });
+        }
         // Selected button morphs rounded ↔ squared; pressed squishes further.
         let from = ShapeKind::Capsule;
         let to = ShapeKind::RoundedRect(9.0 + 6.0 * (1.0 - press));

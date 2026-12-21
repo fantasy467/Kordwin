@@ -93,6 +93,12 @@ pub fn expressive_button(
     if enabled && (resp.clicked() || keyboard_activate(ui, &resp)) {
         resp.request_focus();
     }
+    {
+        let info_label = label.to_owned();
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, info_label.clone())
+        });
+    }
     let painter = ui.painter_at(rect.expand(4.0));
     let shrink = press.clamp(0.0, 1.0) * 1.5;
     let body = rect.shrink(shrink);

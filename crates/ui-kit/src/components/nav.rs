@@ -149,6 +149,12 @@ pub fn navigation_rail(
         if resp.clicked() {
             resp.request_focus();
         }
+        {
+            let label = item.label.to_owned();
+            resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.clone())
+            });
+        }
         let fg = if is_selected {
             roles.on_secondary_container
         } else {
@@ -285,6 +291,12 @@ pub fn short_navigation_bar(
         }
         if resp.clicked() {
             resp.request_focus();
+        }
+        {
+            let label = item.label.to_owned();
+            resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.clone())
+            });
         }
         let fg = if is_selected {
             roles.on_secondary_container

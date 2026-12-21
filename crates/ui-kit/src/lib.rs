@@ -19,5 +19,5 @@ pub mod widgets;
 
 pub use color::{ColorRoles, ToneKind};
 pub use i18n::{lang, set_lang, status_label, status_tip, t, t_lang, Key, Lang};
-pub use style::apply_style;
+pub use style::{apply_style, install_style};
 pub use theme::{ThemeId, ThemeState};

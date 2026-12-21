@@ -119,6 +119,7 @@ pub fn wavy_progress(
         resp.request_focus();
     }
     let shown_value = new_value.unwrap_or(value).clamp(0.0, 1.0);
+    resp.widget_info(|| egui::WidgetInfo::slider(true, f64::from(shown_value), ""));
     let played_w = track_w * shown_value;
     let end_x = x0 + played_w;
 

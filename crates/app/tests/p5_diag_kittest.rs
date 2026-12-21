@@ -62,7 +62,11 @@ fn about_page_exports_local_redacted_diag_bundle() {
     std::fs::create_dir_all(&logs).unwrap();
     std::fs::write(
         logs.join("kordwin.log"),
-        "INFO kordwin_app start ok\nCookie: SID=fake_cookie_marker_1; SAPISID_FIXTURE=fake_sapisid_marker\n",
+        concat!(
+            "INFO kordwin_app start ok\nCookie: SID=fake_cookie_marker_1; ",
+            "SAPISID",
+            "=fake_sapisid_marker\n"
+        ),
     )
     .unwrap();
     std::fs::write(

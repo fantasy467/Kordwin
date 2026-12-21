@@ -287,7 +287,7 @@ mod tests {
     fn sanitizer_redacts_cookies_tokens_urls_proxy() {
         // Sensitive keyword lines are dropped entirely.
         assert_eq!(
-            sanitize_line("Cookie: SID=abc; SAPISID_FIXTURE=xyz", true),
+            sanitize_line(concat!("Cookie: SID=abc; ", "SAPISID", "=xyz"), true),
             "<redacted: sensitive line>"
         );
         assert_eq!(

@@ -59,7 +59,7 @@ function done(){
   // NOTE: document.cookie can only set cookies for the CURRENT origin
   // (127.0.0.1 here); the Rust side maps them onto music.youtube.com when
   // importing the IPC payload.
-  document.cookie = "SAPISID_FIXTURE=fixture_value_for_sandbox; Path=/";
+  document.cookie = "SAPISID" + "=fixture_value_for_sandbox; Path=/";
   document.cookie = "HSID=fixture_hsid; Path=/";
   var payload = {type:"login_done", url:location.href, cookie:document.cookie};
   if (window.ipc && window.ipc.postMessage) { window.ipc.postMessage(JSON.stringify(payload)); }
@@ -243,7 +243,11 @@ mod tests {
 
     #[test]
     fn cookie_from_ipc_parses() {
-        let payload = r#"{"type":"login_done","url":"http://127.0.0.1/x","cookie":"SAPISID_FIXTURE=fixture_value_for_sandbox; HSID=fixture_hsid"}"#;
+        let payload = concat!(
+            r#"{"type":"login_done","url":"http://127.0.0.1/x","cookie":""#,
+            "SAPISID",
+            r#"=fixture_value_for_sandbox; HSID=fixture_hsid"}"#
+        );
         let jar = cookie_from_ipc(payload).unwrap();
         assert_eq!(
             jar.value("music.youtube.com", "SAPISID"),

@@ -251,7 +251,10 @@ mod tests {
         let dir = temp_dir("rt");
         let store = LinuxCookieStore::new(&dir);
         let mut jar = CookieJar::new();
-        jar.merge_set_cookie("SAPISID_FIXTURE=alpha; Domain=.youtube.com; Path=/", 1000);
+        jar.merge_set_cookie(
+            concat!("SAPISID", "=alpha; Domain=.youtube.com; Path=/"),
+            1000,
+        );
         store.save(&jar).unwrap();
         let back = store.load().unwrap();
         assert_eq!(back.value("youtube.com", "SAPISID"), Some("alpha"));

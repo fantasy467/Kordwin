@@ -98,7 +98,7 @@ mod tests {
 
     #[test]
     fn sapisidhash_fixed_vector() {
-        // ts=1700000000, SAPISID_FIXTURE=test_sapisid_vector, origin=music.youtube.com
+        // ts=1700000000, SAPISID = test_sapisid_vector, origin=music.youtube.com
         // sha1("1700000000 test_sapisid_vector https://music.youtube.com")
         let got = sapisidhash_at("test_sapisid_vector", YTM_ORIGIN, 1_700_000_000).unwrap();
         assert_eq!(got, "1700000000_2d964043ca62109a87de1dc413edbfb4a823c508");

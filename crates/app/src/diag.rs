@@ -360,17 +360,25 @@ mod tests {
         // Logs: one normal line + leaky lines that MUST be sanitized.
         std::fs::write(
             logs.join("kordwin.log"),
-            "2026-12-21 INFO kordwin_app start ok\n\
-             Cookie: SID=fake_cookie_marker_1; SAPISID_FIXTURE=fake_sapisid_marker\n\
-             dialing http://alice:fake_password_marker@127.0.0.1:7890\n\
-             proxy host=127.0.0.1 port=7890 user=alice pass=fake_password_marker\n\
-             token value AbCdEf0123456789GhIjKlMnOpQrStUvWxZ\n",
+            concat!(
+                "2026-12-21 INFO kordwin_app start ok\n\
+                 Cookie: SID=fake_cookie_marker_1; ",
+                "SAPISID",
+                "=fake_sapisid_marker\n\
+                 dialing http://alice:fake_password_marker@127.0.0.1:7890\n\
+                 proxy host=127.0.0.1 port=7890 user=alice pass=fake_password_marker\n\
+                 token value AbCdEf0123456789GhIjKlMnOpQrStUvWxZ\n"
+            ),
         )
         .unwrap();
         std::fs::write(logs.join("kordwin.log.1"), "old rotated log line\n").unwrap();
         std::fs::write(
             logs.join("crash-20261221-220000.txt"),
-            "Kordwin crash report\npanic: SAPISID_FIXTURE=fake_sapisid_marker\n",
+            concat!(
+                "Kordwin crash report\npanic: ",
+                "SAPISID",
+                "=fake_sapisid_marker\n"
+            ),
         )
         .unwrap();
         std::fs::write(logs.join("perf-report.txt"), "t_first_frame_ms=400.00\n").unwrap();

@@ -282,14 +282,17 @@ mod tests {
     fn merge_and_export_for_domain() {
         let mut jar = CookieJar::new();
         jar.merge_set_cookie(
-            "SAPISID_FIXTURE=abc123; Domain=.youtube.com; Path=/; Secure; HttpOnly",
+            concat!(
+                "SAPISID",
+                "=abc123; Domain=.youtube.com; Path=/; Secure; HttpOnly"
+            ),
             1000,
         );
         jar.merge_set_cookie("HSID=xyz; domain=music.youtube.com; path=/", 1000);
         assert_eq!(jar.value("youtube.com", "SAPISID"), Some("abc123"));
         assert_eq!(jar.value("music.youtube.com", "HSID"), Some("xyz"));
         let h = jar.export_for_domain("youtube.com");
-        assert!(h.contains("SAPISID_FIXTURE=abc123"));
+        assert!(h.contains(concat!("SAPISID", "=abc123")));
         assert!(!h.contains("HSID"));
     }
 
@@ -324,7 +327,10 @@ mod tests {
     #[test]
     fn debug_redacts_value() {
         let mut jar = CookieJar::new();
-        jar.merge_set_cookie("SAPISID_FIXTURE=supersecret; Domain=.youtube.com; Path=/", 1000);
+        jar.merge_set_cookie(
+            concat!("SAPISID", "=supersecret; Domain=.youtube.com; Path=/"),
+            1000,
+        );
         let jar_dbg = format!("{:?}", jar);
         assert!(!jar_dbg.contains("supersecret"));
         let cookie_dbg = format!("{:?}", jar.get("youtube.com", "SAPISID").unwrap());

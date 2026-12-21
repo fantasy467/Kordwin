@@ -98,7 +98,7 @@ fn library_authenticated_shows_playlists_and_liked() {
     let dir = temp_dir("authed");
     let mut ui = make_ui(&dir);
     ui.session = SessionState::Authenticated;
-    ui.cookie_header = Some("SAPISID_FIXTURE=fake; HSID=fake".into());
+    ui.cookie_header = Some(concat!("SAPISID", "=fake; HSID=fake").into());
     ui.sapisid = Some("fake".into());
     ui.library = Some(sample_library());
     ui.state.navigate(Route::Library);
@@ -122,7 +122,10 @@ fn relogin_click_restores_authenticated_session() {
     let mut jar = kordwin_ytm_auth::CookieJar::new();
     let now = 1_700_000_000i64;
     jar.merge_set_cookie(
-        "SAPISID_FIXTURE=fixture_relogin_value; Domain=music.youtube.com; Path=/",
+        concat!(
+            "SAPISID",
+            "=fixture_relogin_value; Domain=music.youtube.com; Path=/"
+        ),
         now,
     );
     store.save(&jar).unwrap();

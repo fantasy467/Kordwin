@@ -1,0 +1,52 @@
+# Kordwin
+
+Kordwin 是一个原生 Rust（egui / wgpu）的 Windows 优先桌面音乐播放器：深色玻璃界面、代入感播放页，代理是一等公民，零遥测。
+
+> 状态：早期测试版（v0.1.0 开发中），Windows 真机验证进行中，接口与行为仍可能变化。
+
+## 功能
+
+- **主题与玻璃材质**：深色玻璃（默认）/ 亮色 / 高对比 / 减少动态，可切换并持久化；玻璃模糊走 GPU pass（wgpu / `egui_wgpu::CallbackTrait`），无 GPU、老显卡或用户关闭时自动降级为平面纯色。
+- **沉浸播放页与歌词**：封面、模糊背景、歌词区（纯文本滚动）、队列与播放控制；播放器三态（加载 / 播放中 / 失败）与全站统一的空态 / 错态 / 加载态。
+- **系统集成**：托盘（含原生右键菜单）、Windows SMTC 媒体控件、媒体键（RegisterHotKey）、键盘全链路导航与快捷键帮助浮层。
+- **代理是一等公民**：直连 / 跟随系统 / 手动三种模式，规则路由，本地中继（桥与登录窗页面流量零直连），内置网络诊断。
+- **中英文界面**：中文默认，可在设置 · 外观即时切换（不重启、不丢状态）。
+- **离线缓存与曲库**：封面 LRU 缓存、离线可查看的缓存首页与曲库。
+- **自动更新（验签）**：Ed25519 签名清单 + SHA-256 校验；手动检查更新，自动检查默认关闭。
+- **零遥测**：不包含任何统计/上报；诊断包与崩溃记录只在本机生成，需用户手动导出。
+
+## 下载
+
+暂未发布正式 Release。CI 构建产物可在 GitHub Actions 的 workflow run 页面以 artifact 形式下载（`kordwin-windows-x64`：`kordwin.exe`、便携包、安装器与 G3 包，保留 14 天）。
+
+## 从源码构建
+
+需要 Rust 1.99.1（见 `rust-toolchain.toml`）、`x86_64-pc-windows-gnu` target、mingw-w64、NSIS、p7zip（生成安装器 / G3 包时）以及 Linux 侧桌面依赖（GTK3 / libsoup3 / webkit2gtk-4.1 / libsqlite3 / OpenSSL，可用 `scripts/bootstrap-env.sh` 在 Ubuntu 上准备）。
+
+```bash
+cargo build --release
+cargo run -p xtask -- portable-win   # out/kordwin-portable-win.zip
+cargo run -p xtask -- setup-win      # out/kordwin-setup-0.1.0.exe（需 nsis）
+cargo run -p xtask -- g3-win         # out/kordwin-g3-win.zip（需 setup + portable）
+cargo build --target x86_64-pc-windows-gnu --release -p kordwin-app
+```
+
+Linux 上无显示器环境可用 Xvfb 跑测试：`xvfb-run -a cargo test --workspace`。
+
+## 隐私与 Cookie
+
+- 登录 Cookie 只保存在本机（Windows 使用当前用户 DPAPI 加密，位于 `%LOCALAPPDATA%\Kordwin\auth`），**永不上传**。
+- 导出诊断包只收录白名单内的本地日志、性能报告与系统信息，**不含 Cookie、数据库、凭据、代理地址或更新私钥**。
+- 更新检查只向配置的更新源 `GET` 清单，不携带任何用户标识或设备 ID。
+
+## 免责声明
+
+本项目与 YouTube、Google 或 Pear Desktop 官方无任何关联，仅供个人学习与自用。使用第三方服务时请遵守其服务条款。
+
+## 致谢
+
+inspired by pear-desktop (MIT)：本项目在行为与协议知识上参考了开源项目 pear-desktop，但代码为独立原生 Rust 重写。
+
+## License
+
+MIT（见 `LICENSE`）。

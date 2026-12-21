@@ -1,4 +1,13 @@
 target/
 out/
-spike/target/
 *.log
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+*.exe
+*.zip
+*.key
+*.diff.png
+*.old.png
+*.new.png

@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  KORDWIN_SNAPSHOT_BUILD_ID: "0000000"
+
+jobs:
+  linux-build-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev libsqlite3-dev \
+            libgtk-3-dev libsoup-3.0-dev libx11-dev libxkbcommon-dev \
+            libwebkit2gtk-4.1-dev xvfb x11-utils fonts-noto-cjk \
+            gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 mingw-w64-common \
+            nsis p7zip-full
+
+      - name: Setup Rust toolchain and target
+        run: |
+          rustup show active-toolchain || true
+          rustup target add x86_64-pc-windows-gnu
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: fmt
+        run: cargo fmt --all --check
+
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: test
+        run: xvfb-run -a cargo test --workspace
+
+      - name: snapshot tests
+        run: xvfb-run -a cargo test --workspace -- --ignored
+
+      - name: build windows release
+        run: cargo build --target x86_64-pc-windows-gnu --release -p kordwin-app
+
+      - name: package portable / setup / g3
+        run: |
+          cargo run -q -p xtask -- portable-win
+          cargo run -q -p xtask -- setup-win
+          cargo run -q -p xtask -- g3-win
+          ls -l out/
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kordwin-windows-x64
+          retention-days: 14
+          path: |
+            target/x86_64-pc-windows-gnu/release/kordwin.exe
+            out/kordwin-portable-win.zip
+            out/kordwin-setup-0.1.0.exe
+            out/kordwin-g3-win.zip

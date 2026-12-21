@@ -1,0 +1,114 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+    env:
+      HAS_SIGNING_KEY: ${{ secrets.KORDWIN_UPDATE_SIGNING_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev libsqlite3-dev \
+            libgtk-3-dev libsoup-3.0-dev libx11-dev libxkbcommon-dev \
+            libwebkit2gtk-4.1-dev xvfb x11-utils fonts-noto-cjk \
+            gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 mingw-w64-common \
+            nsis p7zip-full
+
+      - name: Setup Rust toolchain and target
+        run: |
+          rustup show active-toolchain || true
+          rustup target add x86_64-pc-windows-gnu
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: fmt
+        run: cargo fmt --all --check
+
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: test
+        run: xvfb-run -a cargo test --workspace
+
+      - name: build windows release
+        run: cargo build --target x86_64-pc-windows-gnu --release -p kordwin-app
+
+      - name: package portable / setup / g3
+        run: |
+          cargo run -q -p xtask -- portable-win
+          cargo run -q -p xtask -- setup-win
+          cargo run -q -p xtask -- g3-win
+
+      - name: Resolve release tag
+        id: tag
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="v0.1.0-dev.${{ github.run_number }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: SHA256SUMS
+        run: |
+          cd out
+          sha256sum kordwin-setup-0.1.0.exe kordwin-portable-win.zip kordwin-g3-win.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create prerelease and upload assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.tag.outputs.tag }}"
+          EXTRA=""
+          case "$TAG" in *-*) EXTRA="--prerelease" ;; esac
+          gh release create "$TAG" --target "$GITHUB_SHA" $EXTRA \
+            --title "Kordwin $TAG" \
+            --notes "Automated build for $TAG (manual/tag release). Signing: see update-manifest.json if configured." \
+            out/kordwin-setup-0.1.0.exe \
+            out/kordwin-portable-win.zip \
+            out/kordwin-g3-win.zip \
+            out/SHA256SUMS.txt
+
+      - name: Sign update manifest (optional)
+        if: env.HAS_SIGNING_KEY == 'true'
+        env:
+          KORDWIN_UPDATE_SIGNING_KEY: ${{ secrets.KORDWIN_UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.tag.outputs.tag }}"
+          KEY_FILE="$RUNNER_TEMP/kordwin-update-signing.key"
+          printf '%s' "$KORDWIN_UPDATE_SIGNING_KEY" > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+          SHA=$(sha256sum out/kordwin-setup-0.1.0.exe | awk '{print $1}')
+          PUBLISHED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          python3 - "$TAG" "$SHA" "$PUBLISHED_AT" > "$RUNNER_TEMP/unsigned.json" <<'PY'
+          import json, sys
+          tag, sha, published = sys.argv[1], sys.argv[2], sys.argv[3]
+          print(json.dumps({
+              "version": "0.1.0",
+              "notes": f"Kordwin {tag}",
+              "url": f"https://github.com/{__import__('os').environ['GITHUB_REPOSITORY']}/releases/download/{tag}/kordwin-setup-0.1.0.exe",
+              "sha256": sha,
+              "published_at": published,
+          }, ensure_ascii=False))
+          PY
+          cargo run -q -p xtask -- update-sign --file "$RUNNER_TEMP/unsigned.json" --key "$KEY_FILE" --out out/update-manifest.json
+          rm -f "$KEY_FILE"
+          gh release upload "$TAG" out/update-manifest.json

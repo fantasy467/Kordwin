@@ -1,15 +1,23 @@
 //! Pearl app library: shell model, boot, network form and UI (testable via kittest).
 
 pub mod boot;
+pub mod crash;
+pub mod diag;
 pub mod form;
 pub mod glass;
 pub mod shell;
 pub mod ui;
 
 /// Current development stage shown in the sidebar / About (D23-3①).
-pub const APP_STAGE: &str = "P4-R3";
+pub const APP_STAGE: &str = "P5-R1";
 
-/// Build label: `v0.1.0 · P4-R3 · <short-hash>`.
+/// Real build identifier baked in by `build.rs` (short git hash or
+/// `PEARL_BUILD_ID` override at build time; never the snapshot pin).
+pub fn build_id() -> String {
+    env!("PEARL_BUILD_ID").to_string()
+}
+
+/// Build label: `v0.1.0 · P5-R1 · <short-hash>`.
 ///
 /// The short hash is baked in by `build.rs` (reruns on every commit via the
 /// branch ref watch). `PEARL_SNAPSHOT_BUILD_ID` is a test-only override used

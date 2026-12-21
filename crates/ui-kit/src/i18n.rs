@@ -236,6 +236,13 @@ pub enum Key {
     DiagSuggestHttpRejected,
     DiagReasonDns,
     DiagSuggestDns,
+    AboutDiagTitle,
+    BtnExportDiag,
+    DiagExportHint,
+    DiagExporting,
+    DiagExportDoneFmt,
+    DiagExportFailedPrefix,
+    CrashHint,
 }
 
 fn zh(key: Key) -> &'static str {
@@ -472,6 +479,13 @@ fn zh(key: Key) -> &'static str {
         Key::DiagSuggestHttpRejected => "稍后重试；若只在当前网络出现，尝试切换连接方式或代理节点。",
         Key::DiagReasonDns => "域名解析失败：无法解析目标主机。",
         Key::DiagSuggestDns => "检查 DNS 设置，或改用「跟随系统」/手动代理后再试。",
+        Key::AboutDiagTitle => "诊断与崩溃记录",
+        Key::BtnExportDiag => "导出诊断包",
+        Key::DiagExportHint => "仅本地生成 zip（日志、性能报告、系统信息）；不含 Cookie、账号、数据库或代理凭据，也不会上传。",
+        Key::DiagExporting => "正在导出诊断包…",
+        Key::DiagExportDoneFmt => "已导出：{}",
+        Key::DiagExportFailedPrefix => "导出失败：",
+        Key::CrashHint => "崩溃记录写入数据目录 logs/crash-*.txt（已脱敏）。",
     }
 }
 
@@ -802,6 +816,13 @@ pub const ALL: &[Key] = &[
     Key::DiagSuggestHttpRejected,
     Key::DiagReasonDns,
     Key::DiagSuggestDns,
+    Key::AboutDiagTitle,
+    Key::BtnExportDiag,
+    Key::DiagExportHint,
+    Key::DiagExporting,
+    Key::DiagExportDoneFmt,
+    Key::DiagExportFailedPrefix,
+    Key::CrashHint,
 ];
 
 #[cfg(test)]

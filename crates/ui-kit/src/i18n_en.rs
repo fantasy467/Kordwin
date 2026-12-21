@@ -234,6 +234,13 @@ pub(crate) fn lookup(key: Key) -> Option<&'static str> {
         DiagSuggestHttpRejected => "Retry later; if it only happens on this network, try another connection mode or proxy node.",
         DiagReasonDns => "DNS lookup failed: could not resolve the target host.",
         DiagSuggestDns => "Check DNS settings, or switch to Follow system / manual proxy and try again.",
+        AboutDiagTitle => "Diagnostics & crash reports",
+        BtnExportDiag => "Export diagnostics bundle",
+        DiagExportHint => "Builds a local zip only (logs, perf report, system info). Never includes cookies, accounts, the database or proxy credentials, and is never uploaded.",
+        DiagExporting => "Exporting diagnostics bundle…",
+        DiagExportDoneFmt => "Exported: {}",
+        DiagExportFailedPrefix => "Export failed: ",
+        CrashHint => "Crash reports are written to logs/crash-*.txt in the data directory (redacted).",
         _ => return None,
     };
     Some(s)

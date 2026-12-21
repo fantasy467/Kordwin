@@ -7,3 +7,4 @@ pub mod logging;
 pub mod paths;
 pub mod redact;
 pub mod state;
+pub mod zip;

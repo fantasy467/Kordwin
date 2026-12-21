@@ -11,6 +11,7 @@ members = [
     "crates/ytm-auth",
     "crates/engine",
     "crates/audio",
+    "xtask",
 ]
 exclude = ["spike"]
 
@@ -34,12 +35,22 @@ rustls-native-certs = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "socks", "json"] }
 eframe = { version = "0.31", default-features = false, features = ["wgpu", "default_fonts", "x11", "accesskit"] }
 egui = "0.31"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 sha2 = "0.10"
 sha1 = "0.10"
 symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4", "ogg", "wav", "flac", "pcm"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 fs2 = "0.4"
+flate2 = "1"
 wry = "0.58"
 tao = "0.38"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_System_Memory"] }
+
+# P5-A: release size budget (D22-4 allowed list only: LTO fat + panic=abort +
+# opt-level=s + codegen-units=1 + strip). No TLS convergence, no renderer swap.
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

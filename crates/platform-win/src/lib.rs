@@ -51,3 +51,37 @@ pub fn system_prefers_reduced_motion() -> Option<bool> {
         None
     }
 }
+
+/// Total physical memory in MB. Windows: `GlobalMemoryStatusEx`; other hosts:
+/// `None` (callers may read `/proc/meminfo` as a fallback for diagnostics).
+pub fn memory_total_mb() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut st: MEMORYSTATUSEX = unsafe { core::mem::zeroed() };
+        st.dwLength = core::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        let ok = unsafe { GlobalMemoryStatusEx(&mut st) };
+        if ok != 0 {
+            Some(st.ullTotalPhys / (1024 * 1024))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+
+    #[test]
+    fn memory_total_is_none_on_dev_hosts() {
+        #[cfg(not(windows))]
+        assert!(memory_total_mb().is_none());
+        #[cfg(windows)]
+        assert!(memory_total_mb().is_some());
+    }
+}

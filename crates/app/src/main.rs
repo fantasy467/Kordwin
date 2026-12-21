@@ -1,4 +1,9 @@
 //! Pearl desktop entry point (P1 Round 2: shell + network settings + welcome + perf hooks).
+//!
+//! P5-B: release builds on Windows use the GUI subsystem (no console window);
+//! debug/test builds stay console for diagnostics. File logging, `--shot`,
+//! `--perf-report`, `--export-diag` and UI "copy diagnostics" keep working.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use eframe::egui;
 use pearl_app::boot;
@@ -39,6 +44,12 @@ struct Args {
     lang: Option<String>,
     /// P4-D: DPI scale override for screenshots/smoke (`1.0`–`2.0`, not persisted).
     dpi: Option<f32>,
+    /// P5-C: export a local diagnostics bundle and exit (no UI / no DB).
+    export_diag: bool,
+    /// P5-C: explicit output path for `--export-diag`.
+    diag_out: Option<PathBuf>,
+    /// P5-C: deliberate panic to smoke-test the crash hook, then exit.
+    crash_smoke: bool,
 }
 
 fn parse_args() -> Args {
@@ -65,6 +76,9 @@ fn parse_args() -> Args {
             "--open-help" => args.open_help = true,
             "--lang" => args.lang = it.next(),
             "--dpi" => args.dpi = it.next().and_then(|v| v.parse::<f32>().ok()),
+            "--export-diag" => args.export_diag = true,
+            "--diag-out" => args.diag_out = it.next().map(PathBuf::from),
+            "--crash-smoke" => args.crash_smoke = true,
             _ => {}
         }
     }
@@ -82,6 +96,8 @@ struct ShellApp {
     auto_close: Option<Duration>,
     perf_path: Option<PathBuf>,
     perf_written: bool,
+    /// P5-C: throttle for `logs/perf-report.txt` (bundled by diagnostics export).
+    last_disk_perf: Option<Instant>,
     /// P4-D perf smoke: per-frame UI-thread CPU samples (ms).
     ui_frame_ms: Vec<f64>,
     /// Native tray/hotkey pump events (Windows only).
@@ -129,6 +145,7 @@ impl ShellApp {
         let glass_rt = pearl_app::glass::GlassRuntime::init(cc, &ui.theme, ui.glass_mode);
         ui.glass_adapter_software = glass_rt.adapter_software;
         ui.glass_ready = glass_rt.ready();
+        ui.glass_adapter_desc = Some(glass_rt.adapter_desc.clone());
         log::info!(
             "p4 theme={:?} reduced_motion={} glass_mode={} glass_ready={} decision={:?} adapter={}",
             ui.theme.id,
@@ -216,6 +233,7 @@ impl ShellApp {
             auto_close: args.auto_close_ms.map(Duration::from_millis),
             perf_path: args.perf_report.clone(),
             perf_written: false,
+            last_disk_perf: None,
             ui_frame_ms: Vec::new(),
             #[cfg(windows)]
             native_rx: {
@@ -324,11 +342,23 @@ impl ShellApp {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let _ = std::fs::write(path, text);
+            let _ = std::fs::write(path, &text);
             self.perf_written = true;
         } else if std::env::var("PEARL_PERF").ok().as_deref() == Some("1") && !self.perf_written {
             eprint!("{text}");
             self.perf_written = true;
+        }
+        // P5-C: keep a throttled copy at <data_dir>/logs/perf-report.txt so the
+        // diagnostics bundle always carries the latest perf smoke numbers.
+        let due = self
+            .last_disk_perf
+            .map(|t| t.elapsed() >= Duration::from_millis(900))
+            .unwrap_or(true);
+        if due {
+            let dir = self.ui.data_dir.join("logs");
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join("perf-report.txt"), &text);
+            self.last_disk_perf = Some(Instant::now());
         }
     }
 
@@ -432,6 +462,41 @@ fn main() -> anyhow::Result<()> {
         std::env::set_var("PEARL_DATA_DIR", dir);
     }
     let data_dir = pearl_core::paths::data_dir();
+    // P5-C: install the panic hook first so every later panic is recorded to
+    // <data_dir>/logs/crash-<ts>.txt (redacted, local only).
+    pearl_app::crash::install(&data_dir);
+    if args.crash_smoke {
+        panic!("deliberate crash smoke test (--crash-smoke)");
+    }
+    // P5-C: headless local diagnostics bundle export (no UI, no DB, no lock).
+    if args.export_diag {
+        let out = args
+            .diag_out
+            .clone()
+            .unwrap_or_else(|| pearl_app::diag::default_export_path(&data_dir));
+        match pearl_app::diag::export_diagnostics(&data_dir, &out, None) {
+            Ok(sum) => {
+                log::info!(
+                    "diagnostics bundle exported path={} bytes={} files={}",
+                    sum.zip_path.display(),
+                    sum.bytes,
+                    sum.files.len()
+                );
+                println!(
+                    "DIAG_EXPORT=OK path={} bytes={} files={}",
+                    sum.zip_path.display(),
+                    sum.bytes,
+                    sum.files.len()
+                );
+                return Ok(());
+            }
+            Err(e) => {
+                log::error!("diagnostics bundle export failed: {e}");
+                eprintln!("DIAG_EXPORT=FAIL {e}");
+                std::process::exit(1);
+            }
+        }
+    }
     // Standalone login window child-process mode: no instance lock, no DB, no
     // egui loop (avoids tao/eframe event-loop conflicts in the same process).
     if args.login_window {
@@ -513,6 +578,9 @@ fn main() -> anyhow::Result<()> {
         open_help: args.open_help,
         lang: args.lang.clone(),
         dpi: args.dpi,
+        export_diag: args.export_diag,
+        diag_out: args.diag_out.clone(),
+        crash_smoke: args.crash_smoke,
     };
     let res = eframe::run_native(
         t(Key::AppTitle),

@@ -110,6 +110,8 @@ enum BgMsg {
         key: String,
         result: Result<DecodedImage, ()>,
     },
+    /// P5-C diagnostics bundle export finished (background thread).
+    DiagExported(Result<crate::diag::DiagSummary, String>),
 }
 
 /// All UI state and drawing for Pearl (P1 Round 2). Used by the eframe shell and by
@@ -201,6 +203,15 @@ pub struct PearlUi {
     pub glass_adapter_software: bool,
     /// GPU glass resources installed and usable.
     pub glass_ready: bool,
+    /// wgpu adapter description recorded by the shell (shown in system info).
+    pub glass_adapter_desc: Option<String>,
+    // ---------------- P5-C: local diagnostics bundle export ----------------
+    /// Background export in progress.
+    pub diag_exporting: bool,
+    /// Last export status line (done path or error), None before first export.
+    pub diag_export_status: Option<String>,
+    /// Whether the last export succeeded (colors the status line).
+    pub diag_export_ok: bool,
     glass_slot: usize,
     /// Last decoded 544 cover raw pixels (for GPU blur upload outside frames).
     last_cover_raw: Option<(String, u32, u32, Arc<Vec<u8>>)>,
@@ -430,6 +441,10 @@ impl PearlUi {
             glass: None,
             glass_adapter_software: true,
             glass_ready: false,
+            glass_adapter_desc: None,
+            diag_exporting: false,
+            diag_export_status: None,
+            diag_export_ok: false,
             glass_slot: 0,
             last_cover_raw: None,
             last_cover_uploaded: None,
@@ -1492,6 +1507,30 @@ impl PearlUi {
                         self.library_error = Some(msg);
                     }
                 }
+                BgMsg::DiagExported(res) => {
+                    self.diag_exporting = false;
+                    match res {
+                        Ok(sum) => {
+                            log::info!(
+                                "diagnostics bundle exported bytes={} files={}",
+                                sum.bytes,
+                                sum.files.len()
+                            );
+                            self.diag_export_status = Some(fmt_n(
+                                t(Key::DiagExportDoneFmt),
+                                &[&sum.zip_path.display().to_string()],
+                            ));
+                            self.diag_export_ok = true;
+                            self.status_anim_at = Some(ctx.input(|i| i.time));
+                        }
+                        Err(e) => {
+                            log::warn!("diagnostics export failed: {e}");
+                            self.diag_export_status =
+                                Some(format!("{}{}", t(Key::DiagExportFailedPrefix), e));
+                            self.diag_export_ok = false;
+                        }
+                    }
+                }
                 BgMsg::LyricsDone { video_id, result } => {
                     self.lyrics_loading = false;
                     self.lyrics_requested = Some(video_id);
@@ -2131,6 +2170,54 @@ impl PearlUi {
                             .color(palette(ui).text_secondary),
                         );
                     });
+                    ui.add_space(8.0);
+                    // P5-C: local diagnostics bundle export (zero telemetry).
+                    surface_frame(ui.ctx()).show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(t(Key::AboutDiagTitle))
+                                .strong()
+                                .size(16.0),
+                        );
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(t(Key::DiagExportHint))
+                                    .size(12.0)
+                                    .color(palette(ui).text_secondary),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(6.0);
+                        let btn = ui.add_enabled(
+                            !self.diag_exporting,
+                            egui::Button::new(t(Key::BtnExportDiag)),
+                        );
+                        if btn.clicked() {
+                            self.start_diag_export();
+                        }
+                        if self.diag_exporting {
+                            ui.label(
+                                egui::RichText::new(t(Key::DiagExporting))
+                                    .size(12.0)
+                                    .color(palette(ui).text_secondary),
+                            );
+                        } else if let Some(st) = &self.diag_export_status {
+                            let color = if self.diag_export_ok {
+                                palette(ui).success
+                            } else {
+                                palette(ui).warning
+                            };
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(st).size(12.0).color(color))
+                                    .wrap(),
+                            );
+                        }
+                        ui.label(
+                            egui::RichText::new(t(Key::CrashHint))
+                                .size(12.0)
+                                .color(palette(ui).text_secondary),
+                        );
+                    });
                 } else {
                     surface_frame(ui.ctx()).show(ui, |ui| {
                         ui.label(t(Key::SettingsPlaceholder));
@@ -2138,6 +2225,28 @@ impl PearlUi {
                 }
             });
         });
+    }
+
+    /// Kick off a local diagnostics bundle export on a background thread
+    /// (UI thread never does the zip/disk work). Result arrives as
+    /// `BgMsg::DiagExported` and is drained in `poll_background`.
+    pub fn start_diag_export(&mut self) {
+        if self.diag_exporting {
+            return;
+        }
+        self.diag_exporting = true;
+        let data_dir = self.data_dir.clone();
+        let out = crate::diag::default_export_path(&data_dir);
+        let gpu = self.glass_adapter_desc.clone();
+        let tx = self.tx.clone();
+        std::thread::Builder::new()
+            .name("pearl-diag-export".into())
+            .spawn(move || {
+                let res = crate::diag::export_diagnostics(&data_dir, &out, gpu.as_deref())
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(BgMsg::DiagExported(res));
+            })
+            .ok();
     }
 
     /// P4-A Appearance tab: four theme tiers (3 palettes + ReducedMotion overlay),

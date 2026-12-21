@@ -1,13 +1,15 @@
 # Kordwin
 
-Kordwin 是一个**第三方、非官方的 YouTube Music 桌面客户端**（原生 Rust / egui / wgpu 重写，Windows 优先）：深色玻璃界面、沉浸播放页，代理是一等公民，零遥测。
+Kordwin 是一个**第三方、非官方的 YouTube Music 桌面客户端**（原生 Rust / egui / wgpu 重写，Windows 优先）：Material 3 Expressive 设计语言、沉浸播放页，代理是一等公民，零遥测。
 
 > 状态：早期测试版（v0.1.0 开发中），Windows 真机验证进行中，接口与行为仍可能变化。
 
 ## 功能
 
-- **主题与玻璃材质**：深色玻璃（默认）/ 亮色 / 高对比 / 减少动态，可切换并持久化；玻璃模糊走 GPU pass（wgpu / `egui_wgpu::CallbackTrait`），无 GPU、老显卡或用户关闭时自动降级为平面纯色。
-- **沉浸播放页与歌词**：封面、模糊背景、歌词区（纯文本滚动）、队列与播放控制；播放器三态（加载 / 播放中 / 失败）与全站统一的空态 / 错态 / 加载态。
+- **Material 3 Expressive 设计语言（重构进行中）**：纯 tonal 分层（仅靠 surface container 明度阶梯区分区域，无半透明磨砂叠加）、封面动态取色（从当前播放封面提取主色并生成 HCT 调色板，切歌时全部色彩角色经 Effect Spring 平滑过渡）、动态暗色（默认）/ 动态亮色 / tonal 高对比 + 减少动态叠加，可切换并持久化。
+- **M3E 动效与组件**：自建帧驱动弹簧物理引擎（Spatial 自然回弹 / Effect 临界衰减，减少动态下瞬时到终态）；Wavy Progress 波浪进度条、多形态变形加载指示器、ButtonGroup、Split Button、Floating Toolbar、FAB Menu 与 Expressive Button / IconButton / Card 均已落地。当前已迁移页面：自适应导航（Wide Navigation Rail / Short Navigation Bar）、首页、探索、搜索、悬浮播放栏；曲库 / 详情 / 正在播放 / 歌词 / 设置 / 引导 / 关于沿用既有数据逻辑，组件迁移留后续轮次。
+- **排版与形状**：常规 + Emphasized 双字阶（Display / Headline / Title / Body / Label），运行时加载多字重无衬线并回退系统中文字体；胶囊、圆角矩形、Squircle、多边形徽章与非对称圆角组成的形状库。
+- **沉浸播放页与歌词**：封面、歌词区（纯文本滚动，不做逐字高亮）、队列与播放控制；播放器三态（加载 / 播放中 / 失败）与统一的空态 / 错态 / 加载态组件。
 - **系统集成**：托盘（含原生右键菜单）、Windows SMTC 媒体控件、媒体键（RegisterHotKey）、键盘全链路导航与快捷键帮助浮层。
 - **代理是一等公民**：直连 / 跟随系统 / 手动三种模式，规则路由，本地中继（桥与登录窗页面流量零直连），内置网络诊断。
 - **中英文界面**：中文默认，可在设置 · 外观即时切换（不重启、不丢状态）。

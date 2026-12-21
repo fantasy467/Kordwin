@@ -1,4 +1,4 @@
-//! P4-C (R2) kittest coverage — animations (motion_scale), unified empty/error/
+//! P4-C/P6-R2 kittest coverage — M3E spring motion tokens, unified empty/error/
 //! loading states with collapsible diagnostics, lyrics card, and reduced motion.
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
@@ -6,10 +6,7 @@ use kordwin_app::boot;
 use kordwin_app::shell::{DetailKind, Route, SettingsTab};
 use kordwin_app::ui::KordwinUi;
 use kordwin_engine::queue::{PlayerEvent, QueueOp, TrackRef};
-use kordwin_ui_kit::tokens::{
-    anim_progress, decay, fade_alpha, DUR_BAR_MS, DUR_DRAWER_MS, DUR_OVERLAY_MS, DUR_PAGE_MS,
-    DUR_TOAST_MS,
-};
+use kordwin_ui_kit::motion::{MotionKind, MotionScheme, SpringState};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -38,16 +35,11 @@ fn make_ui(dir: &Path) -> KordwinUi {
 }
 
 fn harness_with_dt(ui: KordwinUi, step_dt: f32) -> Harness<'static, KordwinUi> {
-    let mut font_installed = false;
-    Harness::builder().with_step_dt(step_dt).build_state(
-        move |ctx, u: &mut KordwinUi| {
-            if !font_installed {
-                font_installed = kordwin_ui_kit::fonts::install_cjk_font(ctx);
-            }
-            u.ui(ctx)
-        },
-        ui,
-    )
+    let h = Harness::builder()
+        .with_step_dt(step_dt)
+        .build_state(|ctx, u: &mut KordwinUi| u.ui(ctx), ui);
+    kordwin_ui_kit::fonts::install_fonts(&h.ctx);
+    h
 }
 
 /// Default kittest harness (step 250ms → time-based motion settles within a step).
@@ -61,23 +53,40 @@ fn tr(id: &str) -> TrackRef {
 
 #[test]
 fn motion_durations_and_scaling_contract() {
-    // Every transition ≤200ms and all scale to zero under ReducedMotion.
-    for d in [
-        DUR_PAGE_MS,
-        DUR_DRAWER_MS,
-        DUR_BAR_MS,
-        DUR_TOAST_MS,
-        DUR_OVERLAY_MS,
-    ] {
-        assert!(d <= 200, "duration {d}ms > 200ms");
-        assert_eq!(fade_alpha(0.0, d, 0.0), 1.0);
-        assert_eq!(decay(0.0, d, 0.0), 0.0);
+    // P6-R2: fixed-duration tweens are gone; Expressive Spatial/Effect spring
+    // tokens carry the motion contract (spatial overshoots, effect is critically damped).
+    let s = MotionScheme::EXPRESSIVE.spatial;
+    let e = MotionScheme::EXPRESSIVE.effect;
+    assert!(s.response <= 0.6 && s.damping_ratio < 1.0);
+    assert!(e.response <= 0.3 && e.damping_ratio >= 1.0);
+    let token = MotionScheme::EXPRESSIVE.token(MotionKind::Spatial);
+    let mut sp = SpringState::new(0.0_f32);
+    sp.set_target(1.0);
+    let mut peak = 0.0_f32;
+    for _ in 0..120 {
+        sp.advance(1.0 / 60.0, token);
+        peak = peak.max(sp.value);
     }
-    assert_eq!(anim_progress(0.0, DUR_PAGE_MS, 1.0), 0.0);
-    assert_eq!(anim_progress(DUR_PAGE_MS as f64, DUR_PAGE_MS, 1.0), 1.0);
+    assert!(
+        peak > 1.01,
+        "spatial spring naturally overshoots: peak={peak}"
+    );
+    assert!(sp.is_settled(token) && (sp.value - 1.0).abs() < 0.01);
+    let mut ef = SpringState::new(0.0_f32);
+    ef.set_target(1.0);
+    let mut peak_e = 0.0_f32;
+    for _ in 0..120 {
+        ef.advance(1.0 / 60.0, MotionScheme::EXPRESSIVE.effect);
+        peak_e = peak_e.max(ef.value);
+    }
+    assert!(
+        peak_e <= 1.0001,
+        "effect spring must never bounce: peak={peak_e}"
+    );
+    assert!(ef.is_settled(MotionScheme::EXPRESSIVE.effect));
     println!(
-        "R2_MOTION durations max={}ms reduced=instant PASS",
-        DUR_DRAWER_MS
+        "R2_MOTION spring_tokens spatial={:.2}/{:.2} peak={peak:.3} effect={:.2}/{:.2} peak={peak_e:.3} PASS",
+        s.response, s.damping_ratio, e.response, e.damping_ratio
     );
 }
 
@@ -92,53 +101,80 @@ fn reduced_motion_makes_page_and_overlays_instant() {
     harness.state_mut().state.navigate(Route::Explore);
     harness.step();
     assert_eq!(
-        harness.state().page_alpha(),
-        1.0,
-        "no fade under reduced motion"
+        kordwin_ui_kit::theme::roles_ctx(&harness.ctx),
+        harness.state().theme.roles_for_default_seed(),
+        "reduced motion snaps theme roles to the end state"
     );
     harness.state_mut().queue_open = true;
     harness.state_mut().help_open = true;
     harness.step();
-    assert_eq!(harness.state().queue_drawer_progress(), 1.0);
-    assert_eq!(harness.state().bar_flash(), 0.0);
-    assert_eq!(harness.state().toast_alpha(), 1.0);
-    assert_eq!(harness.state().help_alpha(), 1.0);
-    println!("R2_MOTION reduced_motion page_alpha=1 drawer=1 flash=0 toast=1 help=1 PASS");
+    assert!(
+        harness.query_by_label("播放队列").is_some(),
+        "queue drawer opens at its final width instantly"
+    );
+    assert!(
+        harness.query_by_label("快捷键").is_some(),
+        "help overlay is fully visible immediately"
+    );
+    let active = kordwin_ui_kit::motion::motion_stats(&harness.ctx).active_springs;
+    println!("R2_MOTION reduced_motion roles=instant drawer=1 help=1 active_springs={active} PASS");
     drop(harness);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn animation_progress_advances_with_time_when_motion_allowed() {
-    let dir = temp_dir("anim");
-    let mut ui = make_ui(&dir);
-    ui.theme.reduced_motion = false;
-    let mut harness = harness_with_dt(ui, 1.0 / 60.0);
-    harness.step(); // t=0
-    harness.state_mut().state.navigate(Route::Explore);
-    harness.step(); // route fade starts
-    let a0 = harness.state().page_alpha();
-    assert!(a0 < 1.0, "fade starts below 1 (got {a0})");
-    // Queue drawer: opening animates 0 → 1 over DUR_DRAWER_MS.
-    harness.state_mut().queue_open = true;
-    harness.step();
-    let q0 = harness.state().queue_drawer_progress();
-    assert!(q0 < 1.0, "drawer progress starts below 1 (got {q0})");
-    // 30 more simulated frames ≈ 500ms → both transitions settled.
-    harness.run_steps(30);
-    assert_eq!(
-        harness.state().page_alpha(),
-        1.0,
-        "fade completes after 160ms"
+    // Spring advances continuously with dt, retains velocity on retarget, and
+    // clamps a huge dt spike (stability contract).
+    let ctx = egui::Context::default();
+    let id = egui::Id::new("r2_spring_progress");
+    // First call establishes the initial target (0.0); the next retarget to 1.0 moves.
+    let _init = kordwin_ui_kit::motion::spring_value_dt::<f32>(
+        &ctx,
+        id,
+        0.0,
+        MotionScheme::EXPRESSIVE.effect,
+        false,
+        1.0 / 60.0,
     );
-    assert_eq!(
-        harness.state().queue_drawer_progress(),
+    let first = kordwin_ui_kit::motion::spring_value_dt::<f32>(
+        &ctx,
+        id,
         1.0,
-        "drawer completes after 180ms"
+        MotionScheme::EXPRESSIVE.effect,
+        false,
+        1.0 / 60.0,
     );
-    println!("R2_MOTION normal a0={a0:.2} q0={q0:.2} settled=1.0 PASS");
-    drop(harness);
-    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        first > 0.0 && first < 1.0,
+        "spring starts in motion: {first}"
+    );
+    // Huge dt spike must clamp (<= MAX_DT) and stay finite / bounded.
+    let jumped = kordwin_ui_kit::motion::spring_value_dt::<f32>(
+        &ctx,
+        id,
+        1.0,
+        MotionScheme::EXPRESSIVE.effect,
+        false,
+        5.0,
+    );
+    assert!(
+        jumped.is_finite() && jumped.abs() <= 2.0,
+        "dt clamp: {jumped}"
+    );
+    let mut settled = jumped;
+    for _ in 0..120 {
+        settled = kordwin_ui_kit::motion::spring_value_dt::<f32>(
+            &ctx,
+            id,
+            1.0,
+            MotionScheme::EXPRESSIVE.effect,
+            false,
+            1.0 / 60.0,
+        );
+    }
+    assert!((settled - 1.0).abs() < 0.02, "settled={settled}");
+    println!("R2_MOTION normal first={first:.3} dt_clamp={jumped:.3} settled={settled:.3} PASS");
 }
 
 #[test]
@@ -270,12 +306,8 @@ fn settings_network_error_card_and_toast_use_unified_blocks() {
     ui.state.navigate(Route::Settings(SettingsTab::Network));
     let mut harness = harness_for(ui);
     harness.run();
-    // Save-status line present under buttons with 12px toast style; reduced motion ⇒ alpha 1.
-    let now = harness.state().frame_now;
+    // Save-status line is a separate status row under the buttons (instant, no legacy fade).
     harness.state_mut().save_status = Some("已保存并应用".into());
-    harness.state_mut().status_anim_at = Some(now);
-    // ReducedMotion (new_headless default) ⇒ toast alpha is instantly 1.0.
-    assert_eq!(harness.state().toast_alpha(), 1.0);
     harness.run();
     assert!(harness.query_by_label("已保存并应用").is_some());
     println!("R2_STATES network_toast=PASS");

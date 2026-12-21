@@ -66,7 +66,9 @@ fn now_secs() -> i64 {
 }
 
 fn harness_for(ui: KordwinUi) -> Harness<'static, KordwinUi> {
-    Harness::new_state(|ctx, ui: &mut KordwinUi| ui.ui(ctx), ui)
+    let h = Harness::new_state(|ctx, ui: &mut KordwinUi| ui.ui(ctx), ui);
+    kordwin_ui_kit::fonts::install_fonts(&h.ctx);
+    h
 }
 
 fn wait_home(harness: &mut Harness<'static, KordwinUi>, max_steps: usize) -> usize {

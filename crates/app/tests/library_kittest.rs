@@ -45,16 +45,9 @@ fn sample_library() -> ytm_api::LibraryPage {
 fn harness_for(ui: KordwinUi) -> Harness<'static, KordwinUi> {
     // Install the CJK font on the first frame so snapshot PNGs render
     // Chinese text (the standalone TestRenderer has no CJK default font).
-    let mut font_installed = false;
-    Harness::new_state(
-        move |ctx, u: &mut KordwinUi| {
-            if !font_installed {
-                font_installed = kordwin_ui_kit::fonts::install_cjk_font(ctx);
-            }
-            u.ui(ctx)
-        },
-        ui,
-    )
+    let h = Harness::new_state(|ctx, u: &mut KordwinUi| u.ui(ctx), ui);
+    kordwin_ui_kit::fonts::install_fonts(&h.ctx);
+    h
 }
 
 #[test]

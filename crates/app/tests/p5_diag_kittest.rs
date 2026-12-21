@@ -35,16 +35,9 @@ fn make_ui(dir: &Path) -> KordwinUi {
 }
 
 fn harness_for(ui: KordwinUi) -> Harness<'static, KordwinUi> {
-    let mut font_installed = false;
-    Harness::new_state(
-        move |ctx, u: &mut KordwinUi| {
-            if !font_installed {
-                font_installed = kordwin_ui_kit::fonts::install_cjk_font(ctx);
-            }
-            u.ui(ctx)
-        },
-        ui,
-    )
+    let h = Harness::new_state(|ctx, u: &mut KordwinUi| u.ui(ctx), ui);
+    kordwin_ui_kit::fonts::install_fonts(&h.ctx);
+    h
 }
 
 #[test]
@@ -76,7 +69,7 @@ fn about_page_exports_local_redacted_diag_bundle() {
     .unwrap();
 
     let mut ui = make_ui(&dir);
-    ui.glass_adapter_desc = Some("llvmpipe test adapter".into());
+    ui.gpu_adapter_desc = Some("llvmpipe test adapter".into());
     ui.state.navigate(Route::Settings(SettingsTab::About));
     let mut harness = harness_for(ui);
     harness.run();

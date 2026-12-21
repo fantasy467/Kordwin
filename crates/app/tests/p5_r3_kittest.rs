@@ -7,7 +7,7 @@ use kordwin_app::pear_import::{read_config_file, PearReadResult};
 use kordwin_app::shell::{Route, SettingsTab};
 use kordwin_app::ui::{KordwinUi, OnboardStep};
 use kordwin_proxy::ProxyMode;
-use kordwin_ui_kit::tokens::{lang, set_lang, Lang, ThemeId};
+use kordwin_ui_kit::{lang, set_lang, Lang, ThemeId};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -28,16 +28,9 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 fn harness_for(ui: KordwinUi) -> Harness<'static, KordwinUi> {
-    let mut font_installed = false;
-    Harness::new_state(
-        move |ctx, u: &mut KordwinUi| {
-            if !font_installed {
-                font_installed = kordwin_ui_kit::fonts::install_cjk_font(ctx);
-            }
-            u.ui(ctx)
-        },
-        ui,
-    )
+    let h = Harness::new_state(|ctx, u: &mut KordwinUi| u.ui(ctx), ui);
+    kordwin_ui_kit::fonts::install_fonts(&h.ctx);
+    h
 }
 
 /// Fresh profile: no `welcome.done` / `onboarded` → onboarding is shown.
@@ -196,7 +189,7 @@ fn onboarding_full_flow_language_proxy_test_import_finish() {
     assert!(h
         .query_by_label_contains("代理：手动 socks5://127.0.0.1:1080")
         .is_some());
-    assert!(h.query_by_label_contains("外观：亮色").is_some());
+    assert!(h.query_by_label_contains("外观：动态亮色").is_some());
     assert!(
         !h.state().pear_import_enabled,
         "import checkbox default off"
@@ -210,7 +203,7 @@ fn onboarding_full_flow_language_proxy_test_import_finish() {
     h.step();
     assert!(!h.state().show_welcome);
     assert_eq!(h.state().state.route(), Route::Home);
-    assert_eq!(h.state().theme.id, ThemeId::Light);
+    assert_eq!(h.state().theme.id, ThemeId::DynamicLight);
     let theme_json = wait_kv(&mut h, THEME_STATE_KEY, "theme imported");
     assert!(theme_json.contains("Light"), "theme_json={theme_json}");
     let onboarded = wait_kv(&mut h, ONBOARDED_KEY, "onboarded flag");
@@ -230,7 +223,7 @@ fn onboarding_full_flow_language_proxy_test_import_finish() {
     assert!(b2.welcome_done, "onboarded=1 => boot.welcome_done=true");
     let ui2 = KordwinUi::new_headless(b2, Instant::now());
     assert!(!ui2.show_welcome, "onboarded=1 → restart skips onboarding");
-    assert_eq!(ui2.theme.id, ThemeId::Light);
+    assert_eq!(ui2.theme.id, ThemeId::DynamicLight);
     assert_eq!(ui2.current_config.mode, ProxyMode::Manual);
     println!("ONBOARD_KT language_toggle=1 proxy_test_degraded=1 import_default_off=1 finish_import_theme=Light proxy_kept=1 onboarded_persisted=1 restart_skips=1 PASS");
     let _ = std::fs::remove_dir_all(&dir);
@@ -334,7 +327,7 @@ fn about_pear_import_readonly_default_and_idempotent() {
         .query_by_label_contains("代理：手动 http://127.0.0.1:7890 · 分流规则 2 条")
         .is_some());
     assert!(h
-        .query_by_label_contains("外观：亮色 · 减少动态: 开")
+        .query_by_label_contains("外观：动态亮色 · 减少动态: 开")
         .is_some());
     assert!(h
         .query_by_label_contains("pear 代理地址包含用户名/密码：凭据未导入")
@@ -356,7 +349,7 @@ fn about_pear_import_readonly_default_and_idempotent() {
     );
     assert!(s.current_config.auth.is_none());
     assert_eq!(s.current_config.rules.len(), 2);
-    assert_eq!(s.theme.id, ThemeId::Light);
+    assert_eq!(s.theme.id, ThemeId::DynamicLight);
     assert!(s.theme.reduced_motion, "reducedMotion mapped");
     wait_probe_done(&mut h);
     let proxy_kv = wait_kv(&mut h, PROXY_CONFIG_KEY, "proxy imported");
@@ -396,7 +389,7 @@ fn about_pear_import_readonly_default_and_idempotent() {
         h.state().current_config.url.as_deref(),
         Some("http://127.0.0.1:7890")
     );
-    assert_eq!(h.state().theme.id, ThemeId::Light);
+    assert_eq!(h.state().theme.id, ThemeId::DynamicLight);
     let proxy_kv2 = kordwin_store::Store::open(&dir.join("kordwin.db"))
         .unwrap()
         .get(PROXY_CONFIG_KEY)

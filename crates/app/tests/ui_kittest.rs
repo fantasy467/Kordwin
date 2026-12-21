@@ -28,7 +28,9 @@ fn make_ui(dir: &std::path::Path) -> KordwinUi {
 }
 
 fn harness_for(ui: KordwinUi) -> Harness<'static, KordwinUi> {
-    Harness::new_state(|ctx, ui: &mut KordwinUi| ui.ui(ctx), ui)
+    let h = Harness::new_state(|ctx, ui: &mut KordwinUi| ui.ui(ctx), ui);
+    kordwin_ui_kit::fonts::install_fonts(&h.ctx);
+    h
 }
 
 fn set_field(harness: &mut Harness<'static, KordwinUi>, label: &str, text: &str) {

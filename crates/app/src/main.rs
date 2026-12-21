@@ -114,7 +114,14 @@ impl ShellApp {
         args: &Args,
         started: Instant,
     ) -> Self {
-        kordwin_ui_kit::fonts::install_fonts(&cc.egui_ctx);
+        kordwin_ui_kit::install_style(&cc.egui_ctx);
+        if let Some(rs) = &cc.wgpu_render_state {
+            let info = rs.adapter.get_info();
+            ui.gpu_adapter_desc = Some(format!(
+                "{} | {:?} | {:?}",
+                info.name, info.backend, info.device_type
+            ));
+        }
         // P4-A CLI overrides for screenshots/smoke (not persisted to Store).
         if let Some(th) = args.theme.as_deref() {
             use kordwin_ui_kit::theme::{ThemeId, ThemeState};
@@ -544,7 +551,7 @@ fn main() -> anyhow::Result<()> {
             );
             ([inner.w, inner.h], [min.w, min.h])
         }
-        None => (Tokens::WINDOW_DEFAULT, Tokens::WINDOW_MIN),
+        None => ([1280.0, 800.0], [960.0, 600.0]),
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

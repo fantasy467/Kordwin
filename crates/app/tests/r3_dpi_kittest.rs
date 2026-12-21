@@ -40,19 +40,12 @@ fn make_ui(dir: &Path) -> KordwinUi {
 /// Build a harness whose *physical* viewport is `phys_w × phys_h` at `ppp`
 /// (egui logical size = physical / ppp, pixels_per_point = ppp).
 fn dpi_harness(ui: KordwinUi, phys_w: f32, phys_h: f32, ppp: f32) -> Harness<'static, KordwinUi> {
-    let mut font_installed = false;
-    Harness::builder()
+    let h = Harness::builder()
         .with_size(egui::vec2(phys_w / ppp, phys_h / ppp))
         .with_pixels_per_point(ppp)
-        .build_state(
-            move |ctx, u: &mut KordwinUi| {
-                if !font_installed {
-                    font_installed = kordwin_ui_kit::fonts::install_cjk_font(ctx);
-                }
-                u.ui(ctx)
-            },
-            ui,
-        )
+        .build_state(|ctx, u: &mut KordwinUi| u.ui(ctx), ui);
+    kordwin_ui_kit::fonts::install_fonts(&h.ctx);
+    h
 }
 
 fn node_rect(node: &Node<'_>) -> [f32; 4] {

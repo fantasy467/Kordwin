@@ -18,13 +18,14 @@ use kordwin_proxy::{
     DiagnosisReport, Egress, EgressManager, ProxyConfig, ProxyConfigDoc, ProxyMode, RuleAction,
 };
 use kordwin_store::Store;
-use kordwin_ui_kit::i18n::Lang;
-use kordwin_ui_kit::i18n::{state_tip, status_label, t, Key};
-use kordwin_ui_kit::theme::{roles_ctx, ThemeId, ThemeState};
-use kordwin_ui_kit::tokens::{
-    decay, fade_alpha, lang, palette, palette_ctx, set_lang, ContrastPair, Tokens, DUR_BAR_MS,
-    DUR_DRAWER_MS, DUR_OVERLAY_MS, DUR_PAGE_MS, DUR_TOAST_MS,
+use kordwin_ui_kit::components::{
+    button_group, card, expressive_button, floating_toolbar_in, icon_button, wavy_progress,
+    ButtonKind, Icon, NavItem,
 };
+use kordwin_ui_kit::i18n::Lang;
+use kordwin_ui_kit::i18n::{lang, set_lang, state_tip, status_label, t, Key};
+use kordwin_ui_kit::theme::{roles_ctx, ThemeId, ThemeState};
+use kordwin_ui_kit::typography::{font_id, TypeRole};
 use kordwin_ui_kit::widgets::{loading_block, status_capsule, surface_frame, StateBlock, Tone};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -35,6 +36,9 @@ use ytm_api::{ClientConfig, HomePage, TrackItem, YtmClient};
 use kordwin_ytm_auth::SessionState;
 use ytm_api::image_cache::{DecodedImage, ThumbSize};
 use ytm_api::{AlbumDetail, ArtistDetail, LibraryPage, PlaylistDetail, SearchResults};
+
+/// Layout constants for the M3E adaptive navigation.
+const SIDEBAR_WIDTH: f32 = 112.0;
 
 /// Successful home load: (page, fetched_at_unix_secs, visitor_data).
 type HomeLoadOk = (HomePage, i64, Option<String>);
@@ -185,6 +189,8 @@ pub struct KordwinUi {
     pub visitor_data: Option<String>,
     // P2-R2 pages & cover cache
     pub explore: ExploreState,
+    /// M3E Explore ButtonGroup filter: 0 = all, 1 = moods/grid, 2 = featured shelves.
+    pub explore_filter: usize,
     pub search: SearchState,
     pub detail: DetailState,
     /// P3-A player core (queue state machine + backend on a channel).
@@ -223,6 +229,10 @@ pub struct KordwinUi {
     // ---------------- P6: M3E theme ----------------
     /// Active theme (tier + reduced-motion overlay), persisted in Store.
     pub theme: ThemeState,
+    /// Decoded-cover seed colours keyed by cover cache key (RGB8).
+    cover_seeds: std::collections::HashMap<String, [u8; 3]>,
+    /// Last key whose seed was applied to the theme runtime (or default marker).
+    last_seed_key: Option<String>,
     // ---------------- P5-C: local diagnostics bundle export ----------------
     /// Background export in progress.
     pub diag_exporting: bool,
@@ -230,25 +240,11 @@ pub struct KordwinUi {
     pub diag_export_status: Option<String>,
     /// Whether the last export succeeded (colors the status line).
     pub diag_export_ok: bool,
+    /// Wgpu adapter description (name | backend | device type), for local diagnostics.
+    pub gpu_adapter_desc: Option<String>,
     // ---------------- P4-B: keyboard & overlays ----------------
     /// Shortcut help overlay (`?` or top-bar "?" button).
     pub help_open: bool,
-    // ---------------- P4-C: motion (single 0..1 progress × motion_scale) ----------------
-    /// Timestamp of the last route change (page fade-in progress).
-    /// Egui clock (seconds) of the current frame; drives all time-based motion.
-    pub frame_now: f64,
-    /// Egui clock (seconds) of the last route change (page fade-in progress).
-    pub route_anim_at: Option<f64>,
-    /// Queue drawer open progress 0..1 (animated; snaps when ReducedMotion).
-    pub queue_t: f32,
-    last_frame_at: f64,
-    /// Egui clock (seconds) of the last playback-state change (bar flash decay).
-    pub bar_state_at: Option<f64>,
-    last_bar_state: QueueState,
-    /// Egui clock (seconds) when a toast/status line appeared (fade-in alpha).
-    pub status_anim_at: Option<f64>,
-    /// Egui clock (seconds) when the shortcut help overlay opened.
-    pub help_anim_at: Option<f64>,
     // ---------------- P4-D: native shell (tray / hotkeys / SMTC) wiring ----------------
     /// Number of "show main window" requests handled from the tray.
     pub native_show_requests: u32,
@@ -445,6 +441,7 @@ impl KordwinUi {
             home_error: None,
             visitor_data,
             explore: ExploreState::default(),
+            explore_filter: 0,
             search: SearchState::default(),
             detail: DetailState::default(),
             session: if boot.session_sapisid.is_some() {
@@ -485,18 +482,13 @@ impl KordwinUi {
             last_route: Route::Home,
             process_start,
             theme: boot.theme_state,
+            cover_seeds: std::collections::HashMap::new(),
+            last_seed_key: None,
             diag_exporting: false,
             diag_export_status: None,
             diag_export_ok: false,
+            gpu_adapter_desc: None,
             help_open: false,
-            frame_now: 0.0,
-            route_anim_at: None,
-            queue_t: 0.0,
-            last_frame_at: 0.0,
-            bar_state_at: None,
-            last_bar_state: QueueState::Idle,
-            status_anim_at: None,
-            help_anim_at: None,
             native_show_requests: 0,
             native_quit_requests: 0,
             last_ppp: 1.0,
@@ -635,100 +627,77 @@ impl KordwinUi {
         self.last_persisted_position = position;
     }
 
-    // ---------------- P4-C: motion progress (all × ThemeState::motion_scale()) ----------------
+    // ---------------- P6: album-cover dynamic color (HCT seed → Effect Spring) ----------------
 
-    fn scale(&self) -> f32 {
-        self.theme.motion_scale()
+    /// Cache key of the 544px cover for the currently playing track, if any.
+    pub fn current_cover_key(&self) -> Option<String> {
+        let track = self.player.core().queue.current()?;
+        let base = track
+            .thumb_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())?;
+        let cache = self.image_cache.as_ref()?;
+        let url = cache.tiered(base, ThumbSize::W544);
+        Some(ytm_api::image_cache::cache_key(&url))
     }
 
-    /// Page-switch fade-in alpha (1.0 = fully visible; ReducedMotion ⇒ 1.0).
-    pub fn page_alpha(&self) -> f32 {
-        match self.route_anim_at {
-            Some(t0) => fade_alpha(
-                (self.frame_now - t0).max(0.0) * 1000.0,
-                DUR_PAGE_MS,
-                self.scale(),
-            ),
-            None => 1.0,
-        }
+    /// Extract and remember a seed colour from decoded RGBA cover pixels.
+    /// Called from the image pipeline after background decode; never does IO.
+    pub fn ingest_cover_pixels(&mut self, key: &str, width: u32, height: u32, rgba: &[u8]) {
+        let rgb =
+            kordwin_ui_kit::color::extract_seed_from_rgba(rgba, width as usize, height as usize);
+        self.cover_seeds
+            .insert(key.to_owned(), [rgb.red, rgb.green, rgb.blue]);
     }
 
-    /// Playback-bar state transition flash 1→0 (ReducedMotion ⇒ 0.0).
-    pub fn bar_flash(&self) -> f32 {
-        match self.bar_state_at {
-            Some(t0) => decay(
-                (self.frame_now - t0).max(0.0) * 1000.0,
-                DUR_BAR_MS,
-                self.scale(),
-            ),
-            None => 0.0,
-        }
-    }
-
-    /// Toast / status-line fade-in alpha (ReducedMotion ⇒ 1.0).
-    pub fn toast_alpha(&self) -> f32 {
-        match self.status_anim_at {
-            Some(t0) => fade_alpha(
-                (self.frame_now - t0).max(0.0) * 1000.0,
-                DUR_TOAST_MS,
-                self.scale(),
-            ),
-            None => 1.0,
-        }
-    }
-
-    /// Help overlay fade-in alpha (ReducedMotion / closed ⇒ 1.0).
-    pub fn help_alpha(&self) -> f32 {
-        if !self.help_open {
-            return 1.0;
-        }
-        match self.help_anim_at {
-            Some(t0) => fade_alpha(
-                (self.frame_now - t0).max(0.0) * 1000.0,
-                DUR_OVERLAY_MS,
-                self.scale(),
-            ),
-            None => 1.0,
-        }
-    }
-
-    /// Queue drawer progress 0..1.
-    pub fn queue_drawer_progress(&self) -> f32 {
-        self.queue_t
-    }
-
-    /// Advance time-based animations once per frame (no timers / no IO).
-    fn advance_animations(&mut self, ctx: &egui::Context) {
-        // Egui clock (seconds): real frame time in the app, simulated dt in kittest.
-        let now = ctx.input(|i| i.time);
-        self.frame_now = now;
-        let dt_ms = (now - self.last_frame_at).max(0.0) * 1000.0;
-        self.last_frame_at = now;
-        let scale = self.scale();
-        let target = if self.queue_open { 1.0 } else { 0.0 };
-        if scale <= 0.0 {
-            self.queue_t = target;
-        } else if self.queue_t != target {
-            let step = (dt_ms / (DUR_DRAWER_MS as f64 * scale as f64)) as f32;
-            if self.queue_t < target {
-                self.queue_t = (self.queue_t + step).min(target);
-            } else {
-                self.queue_t = (self.queue_t - step).max(target);
+    /// Apply the current track's cover seed to the theme (or default seed when
+    /// no cover exists / loading failed). Switching tracks goes through the
+    /// theme runtime's Effect Spring over all color roles.
+    pub fn sync_dynamic_seed(&mut self, ctx: &egui::Context) {
+        let Some(key) = self.current_cover_key() else {
+            if self.last_seed_key.as_deref() != Some("__default__") {
+                self.last_seed_key = Some("__default__".to_owned());
+                kordwin_ui_kit::theme::set_seed_color(
+                    ctx,
+                    kordwin_ui_kit::color::tokens::default_seed(),
+                );
             }
+            return;
+        };
+        if let Some(rgb) = self.cover_seeds.get(&key).copied() {
+            if self.last_seed_key.as_deref() != Some(key.as_str()) {
+                self.last_seed_key = Some(key);
+                kordwin_ui_kit::theme::set_seed_color(
+                    ctx,
+                    kordwin_ui_kit::color::tokens::seed_rgb(rgb),
+                );
+            }
+            return;
         }
-        let st = self.player.state();
-        if st != self.last_bar_state {
-            self.last_bar_state = st;
-            self.bar_state_at = Some(now);
+        // Already failed once for this cover → default seed stays until track changes.
+        if self.last_seed_key.as_deref() == Some(key.as_str()) {
+            return;
         }
-        if self.queue_t != target
-            || self.page_alpha() < 1.0
-            || self.bar_flash() > 0.001
-            || (self.status_anim_at.is_some() && self.toast_alpha() < 1.0)
-            || (self.help_open && self.help_alpha() < 1.0)
+        if let Some(base) = self
+            .player
+            .core()
+            .queue
+            .current()
+            .and_then(|t| t.thumb_url.clone())
+            .filter(|s| !s.is_empty())
         {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            self.request_cover(&base, ThumbSize::W544);
         }
+    }
+
+    /// Default seed is active when no cover is available (offline / no artwork).
+    pub fn using_default_seed(&self) -> bool {
+        self.current_cover_key().is_none()
+            || self
+                .last_seed_key
+                .as_deref()
+                .map(|k| k == "__default__")
+                .unwrap_or(true)
     }
 
     // ---------------- P6: theme plumbing ----------------
@@ -1521,7 +1490,6 @@ impl KordwinUi {
                     }
                     self.form.errors.clear();
                     self.save_status = Some(t(Key::SaveOk).to_string());
-                    self.status_anim_at = Some(ctx.input(|i| i.time));
                     self.network = self.manager.state();
                 }
                 BgMsg::Saved(Err(e)) => {
@@ -1530,7 +1498,6 @@ impl KordwinUi {
                     let msg = format!("{}{}", t(Key::SaveFailedPrefix), e);
                     self.form.errors = vec![FieldError::new(FormField::General, msg.clone())];
                     self.save_status = Some(msg);
-                    self.status_anim_at = Some(ctx.input(|i| i.time));
                     self.network = self.manager.state();
                 }
                 BgMsg::Diagnostics(rep) => {
@@ -1661,7 +1628,6 @@ impl KordwinUi {
                                 &[&sum.zip_path.display().to_string()],
                             ));
                             self.diag_export_ok = true;
-                            self.status_anim_at = Some(ctx.input(|i| i.time));
                         }
                         Err(e) => {
                             log::warn!("diagnostics export failed: {e}");
@@ -1684,32 +1650,59 @@ impl KordwinUi {
                 }
                 BgMsg::Image { key, result } => {
                     self.texture_requests.remove(&key);
-                    if let Ok(img) = result {
-                        // Build the GPU texture on the UI thread; no IO or decode here.
-                        let color = egui::ColorImage::from_rgba_unmultiplied(
-                            [img.width as usize, img.height as usize],
-                            &img.rgba,
-                        );
-                        let tex = ctx.load_texture(
-                            format!("cover_{key}"),
-                            color,
-                            egui::TextureOptions::LINEAR,
-                        );
-                        self.texture_seq += 1;
-                        let bytes = img.rgba.len();
-                        if let Some(old) = self.textures.insert(
-                            key.clone(),
-                            TextureEntry {
-                                handle: tex,
-                                bytes,
-                                last_used: self.texture_seq,
-                            },
-                        ) {
-                            self.texture_bytes = self.texture_bytes.saturating_sub(old.bytes);
+                    match result {
+                        Ok(img) => {
+                            // Seed extraction is pure over decoded pixels (no IO on UI thread).
+                            self.ingest_cover_pixels(&key, img.width, img.height, &img.rgba);
+                            if self.current_cover_key().as_deref() == Some(key.as_str())
+                                && self.last_seed_key.as_deref() != Some(key.as_str())
+                            {
+                                if let Some(rgb) = self.cover_seeds.get(&key).copied() {
+                                    self.last_seed_key = Some(key.clone());
+                                    kordwin_ui_kit::theme::set_seed_color(
+                                        ctx,
+                                        kordwin_ui_kit::color::tokens::seed_rgb(rgb),
+                                    );
+                                }
+                            }
+                            // Build the GPU texture on the UI thread; no IO or decode here.
+                            let color = egui::ColorImage::from_rgba_unmultiplied(
+                                [img.width as usize, img.height as usize],
+                                &img.rgba,
+                            );
+                            let tex = ctx.load_texture(
+                                format!("cover_{key}"),
+                                color,
+                                egui::TextureOptions::LINEAR,
+                            );
+                            self.texture_seq += 1;
+                            let bytes = img.rgba.len();
+                            if let Some(old) = self.textures.insert(
+                                key.clone(),
+                                TextureEntry {
+                                    handle: tex,
+                                    bytes,
+                                    last_used: self.texture_seq,
+                                },
+                            ) {
+                                self.texture_bytes = self.texture_bytes.saturating_sub(old.bytes);
+                            }
+                            self.texture_bytes += bytes;
+                            self.evict_textures();
+                            ctx.request_repaint();
                         }
-                        self.texture_bytes += bytes;
-                        self.evict_textures();
-                        ctx.request_repaint();
+                        Err(()) => {
+                            // Current cover failed (offline / missing artwork) → default seed.
+                            if self.current_cover_key().as_deref() == Some(key.as_str())
+                                && self.last_seed_key.as_deref() != Some(key.as_str())
+                            {
+                                self.last_seed_key = Some(key);
+                                kordwin_ui_kit::theme::set_seed_color(
+                                    ctx,
+                                    kordwin_ui_kit::color::tokens::default_seed(),
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -1717,9 +1710,15 @@ impl KordwinUi {
     }
 
     pub fn ui(&mut self, ctx: &egui::Context) {
+        // Font registration becomes active on the next egui pass; skip painting
+        // one frame instead of painting an unbound named font family.
+        if !kordwin_ui_kit::fonts::fonts_active(ctx) {
+            kordwin_ui_kit::fonts::install_fonts(ctx);
+            ctx.request_repaint();
+            return;
+        }
         self.frames += 1;
         self.last_ppp = ctx.pixels_per_point();
-        self.frame_now = ctx.input(|i| i.time);
         self.ui_ctx = Some(ctx.clone());
         self.sync_theme(ctx);
         self.poll_background(ctx);
@@ -1740,11 +1739,11 @@ impl KordwinUi {
         if route != self.last_route {
             self.on_route_enter(&route);
             self.last_route = route;
-            self.route_anim_at = Some(self.frame_now);
         }
         self.maybe_start_search(ctx);
         self.handle_shortcuts(ctx);
         self.poll_player();
+        self.sync_dynamic_seed(ctx);
         // P5-D R2: apply the restored playback position once the restored
         // track actually starts playing, then persist queue/position changes.
         if let Some((vid, pos)) = self.pending_restore_seek.clone() {
@@ -1765,7 +1764,6 @@ impl KordwinUi {
             }
         }
         self.maybe_persist_queue();
-        self.advance_animations(ctx);
         self.top_bar(ctx);
         self.side_bar(ctx);
         self.render_queue_drawer(ctx);
@@ -1901,9 +1899,7 @@ impl KordwinUi {
         }
         if help {
             self.help_open = !self.help_open;
-            if self.help_open {
-                self.help_anim_at = Some(ctx.input(|i| i.time));
-            }
+            if self.help_open {}
         }
     }
 
@@ -1931,14 +1927,17 @@ impl KordwinUi {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .frame(kordwin_ui_kit::widgets::surface_frame(ctx))
             .show(ctx, |ui| {
-                ui.multiply_opacity(self.help_alpha());
                 ui.set_min_width(380.0);
                 egui::Grid::new("kordwin_shortcuts_grid")
                     .num_columns(2)
                     .spacing([18.0, 8.0])
                     .show(ui, |ui| {
                         for (desc, keys) in rows {
-                            ui.label(egui::RichText::new(keys).strong().color(palette(ui).accent));
+                            ui.label(
+                                egui::RichText::new(keys)
+                                    .strong()
+                                    .color(roles_ctx(ui.ctx()).primary),
+                            );
                             ui.label(desc);
                             ui.end_row();
                         }
@@ -1953,35 +1952,88 @@ impl KordwinUi {
         }
     }
 
+    fn activated(ui: &egui::Ui, resp: &egui::Response) -> bool {
+        resp.clicked() || kordwin_ui_kit::components::common::keyboard_activate(ui, resp)
+    }
+
+    fn nav_labeled(_ui: &egui::Ui, resp: &egui::Response, label: &str, enabled: bool) {
+        let label = label.to_owned();
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label.clone())
+        });
+    }
+
+    fn navigate_nav(&mut self, idx: usize) {
+        match idx {
+            0 => self.state.navigate(Route::Home),
+            1 => self.state.navigate(Route::Explore),
+            2 => self.state.navigate(Route::Library),
+            3 => self.state.navigate(Route::Settings(SettingsTab::Network)),
+            _ => {}
+        }
+    }
+
+    fn nav_selection(&self) -> usize {
+        match self.state.route() {
+            Route::Explore => 1,
+            Route::Library => 2,
+            Route::Settings(_) => 3,
+            _ => 0,
+        }
+    }
+
     fn top_bar(&mut self, ctx: &egui::Context) {
+        let roles = roles_ctx(ctx);
         egui::TopBottomPanel::top("kordwin_top")
-            .exact_height(56.0)
+            .exact_height(64.0)
             .frame(
                 egui::Frame::new()
-                    .fill(palette_ctx(ctx).surface)
-                    .inner_margin(egui::Margin::symmetric(16, 10)),
+                    .fill(roles.surface)
+                    .inner_margin(egui::Margin::symmetric(20, 10)),
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.label(
                         egui::RichText::new(t(Key::AppTitle))
-                            .size(20.0)
-                            .strong()
-                            .color(palette_ctx(ctx).text),
+                            .font(font_id(TypeRole::TitleLarge, true))
+                            .color(roles.on_surface),
                     );
-                    ui.add_space(16.0);
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.search_text)
-                            .id(egui::Id::new("kordwin_search_box"))
-                            .hint_text(t(Key::SearchPlaceholder))
-                            .desired_width(380.0),
-                    );
+                    ui.add_space(20.0);
+                    // M3E capsule quick-search field (Ctrl+K focuses; Enter opens Search).
+                    let search_resp = egui::Frame::new()
+                        .fill(roles.surface_container_high)
+                        .corner_radius(24)
+                        .inner_margin(egui::Margin::symmetric(16, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal_centered(|ui| {
+                                let (ir, _) = ui.allocate_exact_size(
+                                    egui::vec2(18.0, 18.0),
+                                    egui::Sense::hover(),
+                                );
+                                kordwin_ui_kit::components::paint_icon(
+                                    ui.painter(),
+                                    ir,
+                                    Icon::Search,
+                                    roles.on_surface_variant,
+                                    2.0,
+                                );
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.search_text)
+                                        .id(egui::Id::new("kordwin_search_box"))
+                                        .frame(false)
+                                        .hint_text(t(Key::SearchPlaceholder))
+                                        .font(font_id(TypeRole::BodyMedium, false))
+                                        .desired_width(330.0),
+                                )
+                            })
+                        })
+                        .inner
+                        .inner;
                     if self.state.take_search_focus() {
-                        resp.request_focus();
+                        search_resp.request_focus();
                     }
-                    // D23-3⑦: 顶栏是唯一的快速搜索入口（Ctrl+K 聚焦，Enter 进入搜索页并查询）；
-                    // 侧栏不再重复放置「搜索」导航项。
-                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    // D23-3⑦: 顶栏是唯一的快速搜索入口（Ctrl+K 聚焦，Enter 进入搜索页并查询）。
+                    if search_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         let q = self.search_text.trim().to_string();
                         if !q.is_empty() {
                             self.search.input = q;
@@ -1990,19 +2042,24 @@ impl KordwinUi {
                         self.state.navigate(Route::Search);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let reduced = self.theme.reduced_motion;
+                        let help = expressive_button(
+                            ui,
+                            egui::Id::new("top_help"),
+                            "?",
+                            None,
+                            ButtonKind::Text,
+                            self.help_open,
+                            true,
+                            reduced,
+                        );
+                        Self::nav_labeled(ui, &help, "?", true);
+                        if Self::activated(ui, &help) {
+                            self.help_open = !self.help_open;
+                        }
                         let capsule = status_capsule(ui, &self.network);
                         if capsule.clicked() {
                             self.state.on_status_capsule_click();
-                        }
-                        if ui
-                            .button("?")
-                            .on_hover_text(t(Key::ShortcutsOpen))
-                            .clicked()
-                        {
-                            self.help_open = !self.help_open;
-                            if self.help_open {
-                                self.help_anim_at = Some(self.frame_now);
-                            }
                         }
                     });
                 });
@@ -2010,123 +2067,155 @@ impl KordwinUi {
     }
 
     fn side_bar(&mut self, ctx: &egui::Context) {
-        let width = if self.state.sidebar_collapsed {
-            Tokens::SIDEBAR_COLLAPSED
-        } else {
-            Tokens::SIDEBAR_WIDTH
-        };
-        egui::SidePanel::left("kordwin_nav")
-            .resizable(false)
-            .exact_width(width)
-            .frame(
-                egui::Frame::new()
-                    .fill(palette_ctx(ctx).surface)
-                    .inner_margin(egui::Margin::symmetric(10, 12)),
-            )
-            .show(ctx, |ui| {
-                ui.vertical(|ui| {
-                    if self.state.sidebar_collapsed {
-                        ui.label(
-                            egui::RichText::new("P")
-                                .size(20.0)
-                                .strong()
-                                .color(palette_ctx(ctx).accent),
-                        );
-                    } else {
-                        ui.label(
-                            egui::RichText::new(t(Key::AppTitle))
-                                .size(18.0)
-                                .strong()
-                                .color(palette_ctx(ctx).text),
-                        );
-                        ui.add_space(6.0);
+        let roles = roles_ctx(ctx);
+        let reduced = self.theme.reduced_motion;
+        let screen_w = ctx.screen_rect().width();
+        let wide = !self.state.sidebar_collapsed && screen_w >= 720.0;
+        let items = [
+            NavItem {
+                icon: Icon::Home,
+                label: t(Key::NavHome),
+            },
+            NavItem {
+                icon: Icon::Explore,
+                label: t(Key::NavExplore),
+            },
+            NavItem {
+                icon: Icon::Library,
+                label: t(Key::NavLibrary),
+            },
+            NavItem {
+                icon: Icon::Settings,
+                label: t(Key::NavSettings),
+            },
+        ];
+        let selected = self.nav_selection();
+        if wide {
+            egui::SidePanel::left("kordwin_nav")
+                .resizable(false)
+                .exact_width(SIDEBAR_WIDTH)
+                .frame(
+                    egui::Frame::new()
+                        .fill(roles.surface)
+                        .inner_margin(egui::Margin::symmetric(8, 12)),
+                )
+                .show(ctx, |ui| {
+                    let mut sel = selected;
+                    if kordwin_ui_kit::components::navigation_rail(
+                        ui,
+                        egui::Id::new("kordwin_nav_rail"),
+                        &mut sel,
+                        &items,
+                        96.0,
+                        reduced,
+                    ) {
+                        self.navigate_nav(sel);
                     }
-                    // D23-3⑦: 信息架构确认——顶栏搜索框即搜索入口，侧栏不再重复「搜索」。
-                    let routes = [
-                        Route::Home,
-                        Route::Explore,
-                        Route::Library,
-                        Route::Settings(SettingsTab::Account),
-                    ];
-                    for r in routes {
-                        let selected = match (&self.state.route(), &r) {
-                            (Route::Settings(_), Route::Settings(_)) => true,
-                            (a, b) => a == b,
-                        };
-                        let label = if self.state.sidebar_collapsed {
-                            t(r.nav_label_key())
-                                .chars()
-                                .next()
-                                .unwrap_or('?')
-                                .to_string()
-                        } else {
-                            t(r.nav_label_key()).to_string()
-                        };
-                        let resp = ui.add_sized(
-                            [ui.available_width(), 32.0],
-                            egui::Button::new(egui::RichText::new(label).color(if selected {
-                                palette_ctx(ctx).text
-                            } else {
-                                palette_ctx(ctx).text_secondary
-                            }))
-                            .fill(if selected {
-                                palette_ctx(ctx).overlay
-                            } else {
-                                palette_ctx(ctx).surface
-                            })
-                            .corner_radius(10),
-                        );
-                        if resp.clicked() {
-                            match r {
-                                Route::Settings(_) => {
-                                    self.state.navigate(Route::Settings(SettingsTab::Network))
-                                }
-                                other => self.state.navigate(other),
+                    ui.add_space(8.0);
+                    let avail = ui.available_size();
+                    ui.allocate_ui_with_layout(
+                        avail,
+                        egui::Layout::bottom_up(egui::Align::Center),
+                        |ui| {
+                            // Keep the rail footer clear of the floating playback toolbar.
+                            ui.add_space(86.0);
+                            let toggle = t(Key::SidebarCollapse);
+                            let resp = expressive_button(
+                                ui,
+                                egui::Id::new("nav_collapse"),
+                                toggle,
+                                None,
+                                ButtonKind::Text,
+                                false,
+                                true,
+                                reduced,
+                            );
+                            Self::nav_labeled(ui, &resp, toggle, true);
+                            if Self::activated(ui, &resp) {
+                                self.state.toggle_sidebar();
                             }
-                        }
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new(crate::version_label())
+                                    .font(font_id(TypeRole::LabelSmall, false))
+                                    .color(roles.on_surface_variant),
+                            );
+                        },
+                    );
+                });
+        } else {
+            egui::TopBottomPanel::top("kordwin_short_nav")
+                .frame(
+                    egui::Frame::new()
+                        .fill(roles.surface)
+                        .inner_margin(egui::Margin::symmetric(16, 6)),
+                )
+                .show(ctx, |ui| {
+                    let mut sel = selected;
+                    if kordwin_ui_kit::components::short_navigation_bar(
+                        ui,
+                        egui::Id::new("kordwin_short_nav_bar"),
+                        &mut sel,
+                        &items,
+                        reduced,
+                    ) {
+                        self.navigate_nav(sel);
                     }
-                    ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                        let toggle = if self.state.sidebar_collapsed {
-                            t(Key::SidebarExpand)
+                    ui.horizontal(|ui| {
+                        let toggle_key = if self.state.sidebar_collapsed {
+                            Key::SidebarExpand
                         } else {
-                            t(Key::SidebarCollapse)
+                            Key::SidebarCollapse
                         };
-                        if ui.button(toggle).clicked() {
+                        let toggle = t(toggle_key);
+                        let resp = expressive_button(
+                            ui,
+                            egui::Id::new("nav_collapse"),
+                            toggle,
+                            None,
+                            ButtonKind::Text,
+                            false,
+                            true,
+                            reduced,
+                        );
+                        Self::nav_labeled(ui, &resp, toggle, true);
+                        if Self::activated(ui, &resp) {
                             self.state.toggle_sidebar();
                         }
-                        ui.label(
-                            egui::RichText::new(crate::version_label())
-                                .size(11.0)
-                                .color(palette_ctx(ctx).text_secondary),
-                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(crate::version_label())
+                                    .font(font_id(TypeRole::LabelSmall, false))
+                                    .color(roles.on_surface_variant),
+                            );
+                        });
                     });
                 });
-            });
+        }
     }
 
     fn central(&mut self, ctx: &egui::Context) {
+        let roles = roles_ctx(ctx);
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(palette_ctx(ctx).background)
+                    .fill(roles.surface_container)
                     .inner_margin(egui::Margin::symmetric(24, 20)),
             )
             .show(ctx, |ui| {
                 if self.store_error.is_some() {
                     egui::Frame::new()
-                        .fill(palette_ctx(ctx).warning.linear_multiply(0.15))
-                        .corner_radius(10)
-                        .inner_margin(10.0)
+                        .fill(roles.warning_container)
+                        .corner_radius(16)
+                        .inner_margin(12.0)
                         .show(ui, |ui| {
                             ui.label(
                                 egui::RichText::new(t(Key::StoreErrorBanner))
-                                    .color(palette_ctx(ctx).warning),
+                                    .color(roles.on_warning_container),
                             );
                         });
                     ui.add_space(8.0);
                 }
-                // P4-C page-switch fade-in (progress × motion_scale; ReducedMotion ⇒ 1.0).
-                ui.multiply_opacity(self.page_alpha());
                 if self.state.route() == Route::Home && self.show_welcome {
                     self.welcome_page(ui);
                 } else {
@@ -2143,33 +2232,166 @@ impl KordwinUi {
             });
     }
 
+    /// Interactive card title with visible ellipsized text and the full title
+    /// as the accessible label (kittest / screen readers keep the real name).
+    fn card_title_button(
+        ui: &mut egui::Ui,
+        id: egui::Id,
+        full_label: &str,
+        display: &str,
+        width: f32,
+        reduced_motion: bool,
+    ) -> egui::Response {
+        let roles = roles_ctx(ui.ctx());
+        let ppp = ui.ctx().pixels_per_point();
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(width.max(48.0), 30.0), egui::Sense::hover());
+        let resp = ui.interact(rect, id, egui::Sense::click());
+        let hover = kordwin_ui_kit::components::common::spring01(
+            ui,
+            id.with("hover"),
+            resp.hovered(),
+            kordwin_ui_kit::motion::MotionKind::Effect,
+            reduced_motion,
+        );
+        let painter = ui.painter_at(rect.expand(1.0));
+        if hover > 0.01 {
+            painter.rect_filled(
+                rect.shrink(1.0),
+                10.0,
+                kordwin_ui_kit::components::common::with_alpha(roles.on_surface, 0.08 * hover),
+            );
+        }
+        let galley = painter.layout_no_wrap(
+            display.to_owned(),
+            font_id(TypeRole::LabelLarge, true),
+            roles.on_surface,
+        );
+        let text_x = rect.min.x + (rect.width() - galley.size().x).max(0.0) * 0.5;
+        painter.galley(
+            egui::pos2(text_x, rect.center().y - galley.size().y * 0.5),
+            galley,
+            roles.on_surface,
+        );
+        if resp.has_focus() {
+            kordwin_ui_kit::components::common::paint_focus(
+                &painter,
+                rect,
+                kordwin_ui_kit::shape::ShapeKind::RoundedRect(12.0),
+                &roles,
+                ppp,
+            );
+        }
+        if resp.clicked() {
+            resp.request_focus();
+        }
+        let full = full_label.to_owned();
+        resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, full.clone())
+        });
+        resp
+    }
+
+    /// M3E tonal media card (Home / Explore): cover + title + subtitle.
+    #[allow(clippy::too_many_arguments)]
+    fn media_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: egui::Id,
+        item: &TrackItem,
+        size: egui::Vec2,
+        cover: f32,
+        title_chars: usize,
+        show_subtitle: bool,
+        reduced_motion: bool,
+    ) -> bool {
+        let roles = roles_ctx(ui.ctx());
+        let mut open = false;
+        let resp = card(ui, id, size, false, reduced_motion, |ui| {
+            self.cover_ui(
+                ui,
+                item.thumbnails.first().map(|t| t.url.as_str()),
+                ThumbSize::W226,
+                cover,
+            );
+            ui.add_space(2.0);
+            let w = ui.available_width();
+            let display = truncate_chars(&item.title, title_chars);
+            let tb = Self::card_title_button(
+                ui,
+                id.with("title"),
+                &item.title,
+                &display,
+                w,
+                reduced_motion,
+            );
+            if Self::activated(ui, &tb) {
+                open = true;
+            }
+            if show_subtitle {
+                let sub = truncate_chars(&item.subtitle_text(), 14);
+                if !sub.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(sub)
+                                .font(font_id(TypeRole::LabelSmall, false))
+                                .color(roles.on_surface_variant),
+                        )
+                        .truncate(),
+                    );
+                }
+            }
+        });
+        open || resp.clicked()
+    }
+
     fn render_home(&mut self, ui: &mut egui::Ui) {
+        let roles = roles_ctx(ui.ctx());
+        let reduced = self.theme.reduced_motion;
         let now = now_secs();
         let notice = self.home_notice_text(now);
         ui.horizontal(|ui| {
-            ui.heading(t(Key::PageHomeTitle));
+            ui.label(
+                egui::RichText::new(t(Key::PageHomeTitle))
+                    .font(font_id(TypeRole::HeadlineMedium, true))
+                    .color(roles.on_surface),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(t(Key::HomeRetry)).clicked() && !self.home_loading {
+                let retry = expressive_button(
+                    ui,
+                    egui::Id::new("home_retry"),
+                    t(Key::HomeRetry),
+                    Some(Icon::Repeat),
+                    ButtonKind::Tonal,
+                    false,
+                    !self.home_loading,
+                    reduced,
+                );
+                if Self::activated(ui, &retry) && !self.home_loading {
                     self.start_home_load();
                 }
                 if let Some(n) = &notice {
                     let color = if self.home_offline {
-                        palette(ui).warning
+                        roles.warning
                     } else {
-                        palette(ui).text_secondary
+                        roles.on_surface_variant
                     };
-                    ui.label(egui::RichText::new(n).color(color).size(12.0));
+                    ui.label(
+                        egui::RichText::new(n)
+                            .font(font_id(TypeRole::LabelMedium, self.home_offline))
+                            .color(color),
+                    );
                 }
                 if self.home_loading && self.home_page.is_some() {
                     ui.label(
                         egui::RichText::new(t(Key::HomeLoading))
-                            .size(12.0)
-                            .color(palette(ui).text_secondary),
+                            .font(font_id(TypeRole::LabelSmall, false))
+                            .color(roles.on_surface_variant),
                     );
                 }
             });
         });
-        ui.add_space(10.0);
+        ui.add_space(12.0);
 
         if let Some(err) = self.home_error.clone() {
             StateBlock::error(
@@ -2182,8 +2404,8 @@ impl KordwinUi {
                 // Keep the explicit "no cache" footnote (existing behaviour/tests).
                 ui.label(
                     egui::RichText::new(t(Key::HomeEmptyCache))
-                        .size(12.0)
-                        .color(palette(ui).text_secondary),
+                        .font(font_id(TypeRole::LabelSmall, false))
+                        .color(roles.on_surface_variant),
                 );
             });
             ui.add_space(8.0);
@@ -2196,39 +2418,32 @@ impl KordwinUi {
                 } else {
                     sec.title.clone()
                 };
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new(title)
-                        .strong()
-                        .size(16.0)
-                        .color(palette(ui).text),
+                        .font(font_id(TypeRole::TitleLarge, true))
+                        .color(roles.on_surface),
                 );
+                ui.add_space(4.0);
                 let mut clicked_item: Option<TrackItem> = None;
                 egui::ScrollArea::horizontal()
                     .id_salt(("home_shelf", idx))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            for item in &sec.items {
-                                ui.vertical(|ui| {
-                                    ui.set_width(150.0);
-                                    self.cover_ui(
-                                        ui,
-                                        item.thumbnails.first().map(|t| t.url.as_str()),
-                                        ThumbSize::W226,
-                                        130.0,
-                                    );
-                                    if ui.button(truncate_chars(&item.title, 18)).clicked() {
-                                        clicked_item = Some(item.clone());
-                                    }
-                                    ui.label(
-                                        egui::RichText::new(truncate_chars(
-                                            &item.subtitle_text(),
-                                            20,
-                                        ))
-                                        .size(11.0)
-                                        .color(palette(ui).text_secondary),
-                                    );
-                                });
+                            for (j, item) in sec.items.iter().enumerate() {
+                                let id = egui::Id::new(("home_card", idx, j));
+                                if self.media_card(
+                                    ui,
+                                    id,
+                                    item,
+                                    egui::vec2(176.0, 232.0),
+                                    120.0,
+                                    8,
+                                    true,
+                                    reduced,
+                                ) {
+                                    clicked_item = Some(item.clone());
+                                }
                             }
                         });
                     });
@@ -2404,8 +2619,8 @@ impl KordwinUi {
         let mut parts: Vec<String> = Vec::new();
         if let Some(id) = a.theme {
             let key = match id {
-                ThemeId::DynamicDark => Key::ThemeDarkGlass,
-                ThemeId::DynamicLight => Key::ThemeLight,
+                ThemeId::DynamicDark => Key::ThemeDynamicDark,
+                ThemeId::DynamicLight => Key::ThemeDynamicLight,
                 ThemeId::HighContrast => Key::ThemeHighContrast,
             };
             parts.push(t(key).to_string());
@@ -2470,7 +2685,7 @@ impl KordwinUi {
             if theme_saved {
                 status.skipped_saved_appearance = true;
             } else {
-                let mut st = self.theme.clone();
+                let mut st = self.theme;
                 if let Some(id) = app.theme {
                     st.id = id;
                 }
@@ -2501,7 +2716,7 @@ impl KordwinUi {
         ui: &mut egui::Ui,
         status: &crate::pear_import::PearImportStatus,
     ) {
-        let pal = palette(ui);
+        let pal = roles_ctx(ui.ctx());
         let mut parts: Vec<&'static str> = Vec::new();
         if status.imported_proxy {
             parts.push(t(Key::PearImportDoneProxy));
@@ -2527,7 +2742,7 @@ impl KordwinUi {
                 egui::Label::new(
                     egui::RichText::new(Self::pear_note_text(*n))
                         .size(11.0)
-                        .color(pal.text_secondary),
+                        .color(pal.on_surface_variant),
                 )
                 .wrap(),
             );
@@ -2539,7 +2754,7 @@ impl KordwinUi {
         ui: &mut egui::Ui,
         plan: &crate::pear_import::PearImportPlan,
     ) {
-        let pal = palette(ui);
+        let pal = roles_ctx(ui.ctx());
         if let Some(p) = &plan.proxy {
             ui.label(
                 egui::RichText::new(fmt_n(
@@ -2572,7 +2787,7 @@ impl KordwinUi {
                 egui::Label::new(
                     egui::RichText::new(Self::pear_note_text(*n))
                         .size(11.0)
-                        .color(pal.text_secondary),
+                        .color(pal.on_surface_variant),
                 )
                 .wrap(),
             );
@@ -2592,7 +2807,7 @@ impl KordwinUi {
                     &[&step.index().to_string(), &OnboardStep::TOTAL.to_string()],
                 ))
                 .size(12.0)
-                .color(palette(ui).text_secondary),
+                .color(roles_ctx(ui.ctx()).on_surface_variant),
             );
             ui.add_space(2.0);
             match step {
@@ -2602,7 +2817,7 @@ impl KordwinUi {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(t(Key::OnboardWelcomeBody))
-                                .color(palette(ui).text_secondary),
+                                .color(roles_ctx(ui.ctx()).on_surface_variant),
                         )
                         .wrap(),
                     );
@@ -2637,14 +2852,14 @@ impl KordwinUi {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(t(Key::OnboardProxyBody))
-                                .color(palette(ui).text_secondary),
+                                .color(roles_ctx(ui.ctx()).on_surface_variant),
                         )
                         .wrap(),
                     );
                     ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new(self.status_line_text())
-                            .color(palette(ui).text_secondary),
+                            .color(roles_ctx(ui.ctx()).on_surface_variant),
                     );
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
@@ -2691,10 +2906,10 @@ impl KordwinUi {
                             .labelled_by(plab.id);
                         });
                         if let Some(e) = self.error_for(FormField::Address) {
-                            ui.label(egui::RichText::new(e).color(palette(ui).warning));
+                            ui.label(egui::RichText::new(e).color(roles_ctx(ui.ctx()).warning));
                         }
                         if let Some(e) = self.error_for(FormField::Port) {
-                            ui.label(egui::RichText::new(e).color(palette(ui).warning));
+                            ui.label(egui::RichText::new(e).color(roles_ctx(ui.ctx()).warning));
                         }
                     }
                     ui.add_space(4.0);
@@ -2702,7 +2917,7 @@ impl KordwinUi {
                         egui::Label::new(
                             egui::RichText::new(t(Key::OnboardTestHint))
                                 .size(12.0)
-                                .color(palette(ui).text_secondary),
+                                .color(roles_ctx(ui.ctx()).on_surface_variant),
                         )
                         .wrap(),
                     );
@@ -2735,7 +2950,7 @@ impl KordwinUi {
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(t(Key::OnboardImportBody))
-                                .color(palette(ui).text_secondary),
+                                .color(roles_ctx(ui.ctx()).on_surface_variant),
                         )
                         .wrap(),
                     );
@@ -2744,7 +2959,7 @@ impl KordwinUi {
                         crate::pear_import::PearReadResult::NotFound => {
                             ui.label(
                                 egui::RichText::new(t(Key::OnboardImportNone))
-                                    .color(palette(ui).text_secondary),
+                                    .color(roles_ctx(ui.ctx()).on_surface_variant),
                             );
                         }
                         crate::pear_import::PearReadResult::Invalid(note) => {
@@ -2753,7 +2968,7 @@ impl KordwinUi {
                                     t(Key::PearImportInvalidFmt),
                                     &[Self::pear_note_text(note)],
                                 ))
-                                .color(palette(ui).warning),
+                                .color(roles_ctx(ui.ctx()).warning),
                             );
                         }
                         crate::pear_import::PearReadResult::Parsed(plan) => {
@@ -2761,7 +2976,7 @@ impl KordwinUi {
                                 ui.label(
                                     egui::RichText::new(p.display().to_string())
                                         .size(11.0)
-                                        .color(palette(ui).text_secondary),
+                                        .color(roles_ctx(ui.ctx()).on_surface_variant),
                                 );
                             }
                             ui.add_space(4.0);
@@ -2826,319 +3041,336 @@ impl KordwinUi {
             ui.separator();
             ui.vertical(|ui| {
                 ui.set_min_width(600.0_f32.min(ui.available_width()));
-                if tab == SettingsTab::Network {
-                    self.network_page(ui);
-                } else if tab == SettingsTab::Appearance {
-                    self.appearance_page(ui);
-                } else if tab == SettingsTab::About {
-                    surface_frame(ui.ctx()).show(ui, |ui| {
-                        ui.label(format!("{} · MIT", crate::version_label()));
-                        ui.label(
-                            egui::RichText::new(fmt_n(t(Key::StageLabelFmt), &[crate::APP_STAGE]))
-                                .color(palette(ui).text_secondary),
-                        );
-                        ui.label(
-                            egui::RichText::new(fmt_n(
-                                t(Key::DataDirLabelFmt),
-                                &[&self.data_dir.display().to_string()],
-                            ))
-                            .color(palette(ui).text_secondary),
-                        );
-                    });
-                    ui.add_space(8.0);
-                    // P5-C: local diagnostics bundle export (zero telemetry).
-                    surface_frame(ui.ctx()).show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new(t(Key::AboutDiagTitle))
-                                .strong()
-                                .size(16.0),
-                        );
-                        ui.add_space(4.0);
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(t(Key::DiagExportHint))
-                                    .size(12.0)
-                                    .color(palette(ui).text_secondary),
-                            )
-                            .wrap(),
-                        );
-                        ui.add_space(6.0);
-                        let btn = ui.add_enabled(
-                            !self.diag_exporting,
-                            egui::Button::new(t(Key::BtnExportDiag)),
-                        );
-                        if btn.clicked() {
-                            self.start_diag_export();
-                        }
-                        if self.diag_exporting {
-                            ui.label(
-                                egui::RichText::new(t(Key::DiagExporting))
-                                    .size(12.0)
-                                    .color(palette(ui).text_secondary),
-                            );
-                        } else if let Some(st) = &self.diag_export_status {
-                            let color = if self.diag_export_ok {
-                                palette(ui).success
-                            } else {
-                                palette(ui).warning
-                            };
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(st).size(12.0).color(color))
+                egui::ScrollArea::vertical()
+                    .id_salt(("settings_scroll", format!("{tab:?}")))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if tab == SettingsTab::Network {
+                            self.network_page(ui);
+                        } else if tab == SettingsTab::Appearance {
+                            self.appearance_page(ui);
+                        } else if tab == SettingsTab::About {
+                            surface_frame(ui.ctx()).show(ui, |ui| {
+                                ui.label(format!("{} · MIT", crate::version_label()));
+                                ui.label(
+                                    egui::RichText::new(fmt_n(
+                                        t(Key::StageLabelFmt),
+                                        &[crate::APP_STAGE],
+                                    ))
+                                    .color(roles_ctx(ui.ctx()).on_surface_variant),
+                                );
+                                ui.label(
+                                    egui::RichText::new(fmt_n(
+                                        t(Key::DataDirLabelFmt),
+                                        &[&self.data_dir.display().to_string()],
+                                    ))
+                                    .color(roles_ctx(ui.ctx()).on_surface_variant),
+                                );
+                            });
+                            ui.add_space(8.0);
+                            // P5-C: local diagnostics bundle export (zero telemetry).
+                            surface_frame(ui.ctx()).show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(t(Key::AboutDiagTitle))
+                                        .strong()
+                                        .size(16.0),
+                                );
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(t(Key::DiagExportHint))
+                                            .size(12.0)
+                                            .color(roles_ctx(ui.ctx()).on_surface_variant),
+                                    )
                                     .wrap(),
-                            );
-                        }
-                        ui.label(
-                            egui::RichText::new(t(Key::CrashHint))
-                                .size(12.0)
-                                .color(palette(ui).text_secondary),
-                        );
-                    });
-                    ui.add_space(8.0);
-                    // P5-E: verified software update (zero telemetry; manual or opt-in auto check).
-                    surface_frame(ui.ctx()).show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new(t(Key::AboutUpdateTitle))
-                                .strong()
-                                .size(16.0),
-                        );
-                        ui.add_space(4.0);
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(t(Key::UpdateHint))
-                                    .size(12.0)
-                                    .color(palette(ui).text_secondary),
-                            )
-                            .wrap(),
-                        );
-                        ui.add_space(4.0);
-                        let feed_configured = self.effective_update_feed().is_some();
-                        let feed_color = if feed_configured {
-                            palette(ui).text_secondary
-                        } else {
-                            palette(ui).warning
-                        };
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(if feed_configured {
-                                    t(Key::UpdateFeedConfigured)
-                                } else {
-                                    t(Key::UpdateFeedNotConfigured)
-                                })
-                                .size(12.0)
-                                .color(feed_color),
-                            )
-                            .wrap(),
-                        );
-                        ui.add_space(6.0);
-                        let busy = matches!(
-                            self.update_state,
-                            crate::update::UpdateUiState::Checking
-                                | crate::update::UpdateUiState::Downloading { .. }
-                        );
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(!busy, egui::Button::new(t(Key::BtnCheckUpdate)))
-                                .clicked()
-                            {
-                                self.start_update_check();
-                            }
-                            let mut auto = self.update_auto_check;
-                            if ui.checkbox(&mut auto, t(Key::UpdateAutoCheck)).changed() {
-                                self.set_update_auto_check(auto);
-                            }
-                        });
-                        ui.add_space(4.0);
-                        let pal = palette(ui);
-                        match self.update_state.clone() {
-                            crate::update::UpdateUiState::Idle => {}
-                            // Feed status line above already shows the "not configured" copy.
-                            crate::update::UpdateUiState::NotConfigured => {}
-                            crate::update::UpdateUiState::Checking => {
-                                ui.label(
-                                    egui::RichText::new(t(Key::UpdateChecking))
-                                        .size(12.0)
-                                        .color(pal.text_secondary),
                                 );
-                            }
-                            crate::update::UpdateUiState::UpToDate { version } => {
-                                ui.label(
-                                    egui::RichText::new(fmt_n(
-                                        t(Key::UpdateUpToDateFmt),
-                                        &[&version],
-                                    ))
-                                    .size(12.0)
-                                    .color(pal.success),
+                                ui.add_space(6.0);
+                                let btn = ui.add_enabled(
+                                    !self.diag_exporting,
+                                    egui::Button::new(t(Key::BtnExportDiag)),
                                 );
-                            }
-                            crate::update::UpdateUiState::Available { manifest } => {
-                                ui.label(
-                                    egui::RichText::new(fmt_n(
-                                        t(Key::UpdateAvailableFmt),
-                                        &[&manifest.version, env!("CARGO_PKG_VERSION")],
-                                    ))
-                                    .strong()
-                                    .size(13.0),
-                                );
-                                if !manifest.notes.trim().is_empty() {
+                                if btn.clicked() {
+                                    self.start_diag_export();
+                                }
+                                if self.diag_exporting {
+                                    ui.label(
+                                        egui::RichText::new(t(Key::DiagExporting))
+                                            .size(12.0)
+                                            .color(roles_ctx(ui.ctx()).on_surface_variant),
+                                    );
+                                } else if let Some(st) = &self.diag_export_status {
+                                    let color = if self.diag_export_ok {
+                                        roles_ctx(ui.ctx()).success
+                                    } else {
+                                        roles_ctx(ui.ctx()).warning
+                                    };
                                     ui.add(
                                         egui::Label::new(
-                                            egui::RichText::new(format!(
-                                                "{}{}",
-                                                t(Key::UpdateNotesLabel),
-                                                manifest.notes
-                                            ))
-                                            .size(12.0),
+                                            egui::RichText::new(st).size(12.0).color(color),
                                         )
                                         .wrap(),
                                     );
                                 }
-                                ui.add_space(4.0);
-                                if ui
-                                    .add(egui::Button::new(t(Key::BtnDownloadUpdate)))
-                                    .clicked()
-                                {
-                                    self.start_update_download();
-                                }
-                            }
-                            crate::update::UpdateUiState::Downloading { version } => {
                                 ui.label(
-                                    egui::RichText::new(fmt_n(
-                                        t(Key::UpdateDownloadingFmt),
-                                        &[&version],
-                                    ))
-                                    .size(12.0)
-                                    .color(pal.text_secondary),
+                                    egui::RichText::new(t(Key::CrashHint))
+                                        .size(12.0)
+                                        .color(roles_ctx(ui.ctx()).on_surface_variant),
                                 );
-                            }
-                            crate::update::UpdateUiState::Downloaded { path, .. } => {
+                            });
+                            ui.add_space(8.0);
+                            // P5-E: verified software update (zero telemetry; manual or opt-in auto check).
+                            surface_frame(ui.ctx()).show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(t(Key::AboutUpdateTitle))
+                                        .strong()
+                                        .size(16.0),
+                                );
+                                ui.add_space(4.0);
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(fmt_n(
-                                            t(Key::UpdateDownloadedFmt),
-                                            &[&path.display().to_string()],
-                                        ))
-                                        .size(12.0)
-                                        .color(pal.success),
+                                        egui::RichText::new(t(Key::UpdateHint))
+                                            .size(12.0)
+                                            .color(roles_ctx(ui.ctx()).on_surface_variant),
                                     )
                                     .wrap(),
                                 );
                                 ui.add_space(4.0);
-                                if ui
-                                    .add(egui::Button::new(t(Key::BtnInstallUpdate)))
-                                    .clicked()
-                                {
-                                    self.start_update_install();
-                                }
-                            }
-                            crate::update::UpdateUiState::Installing { version } => {
+                                let feed_configured = self.effective_update_feed().is_some();
+                                let feed_color = if feed_configured {
+                                    roles_ctx(ui.ctx()).on_surface_variant
+                                } else {
+                                    roles_ctx(ui.ctx()).warning
+                                };
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(fmt_n(
-                                            t(Key::UpdateInstallingFmt),
-                                            &[&version],
-                                        ))
+                                        egui::RichText::new(if feed_configured {
+                                            t(Key::UpdateFeedConfigured)
+                                        } else {
+                                            t(Key::UpdateFeedNotConfigured)
+                                        })
                                         .size(12.0)
-                                        .color(pal.text_secondary),
+                                        .color(feed_color),
                                     )
                                     .wrap(),
                                 );
-                            }
-                            crate::update::UpdateUiState::Failed { kind, detail } => {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(t(kind.i18n_key()))
+                                ui.add_space(6.0);
+                                let busy = matches!(
+                                    self.update_state,
+                                    crate::update::UpdateUiState::Checking
+                                        | crate::update::UpdateUiState::Downloading { .. }
+                                );
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add_enabled(
+                                            !busy,
+                                            egui::Button::new(t(Key::BtnCheckUpdate)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.start_update_check();
+                                    }
+                                    let mut auto = self.update_auto_check;
+                                    if ui.checkbox(&mut auto, t(Key::UpdateAutoCheck)).changed() {
+                                        self.set_update_auto_check(auto);
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                let pal = roles_ctx(ui.ctx());
+                                match self.update_state.clone() {
+                                    crate::update::UpdateUiState::Idle => {}
+                                    // Feed status line above already shows the "not configured" copy.
+                                    crate::update::UpdateUiState::NotConfigured => {}
+                                    crate::update::UpdateUiState::Checking => {
+                                        ui.label(
+                                            egui::RichText::new(t(Key::UpdateChecking))
+                                                .size(12.0)
+                                                .color(pal.on_surface_variant),
+                                        );
+                                    }
+                                    crate::update::UpdateUiState::UpToDate { version } => {
+                                        ui.label(
+                                            egui::RichText::new(fmt_n(
+                                                t(Key::UpdateUpToDateFmt),
+                                                &[&version],
+                                            ))
                                             .size(12.0)
-                                            .color(pal.warning),
-                                    )
-                                    .wrap(),
-                                );
-                                if !detail.is_empty() {
-                                    egui::CollapsingHeader::new(t(Key::StateDetailsToggle))
-                                        .id_salt("update-diag-details")
-                                        .default_open(false)
-                                        .show(ui, |ui| {
+                                            .color(pal.success),
+                                        );
+                                    }
+                                    crate::update::UpdateUiState::Available { manifest } => {
+                                        ui.label(
+                                            egui::RichText::new(fmt_n(
+                                                t(Key::UpdateAvailableFmt),
+                                                &[&manifest.version, env!("CARGO_PKG_VERSION")],
+                                            ))
+                                            .strong()
+                                            .size(13.0),
+                                        );
+                                        if !manifest.notes.trim().is_empty() {
                                             ui.add(
                                                 egui::Label::new(
-                                                    egui::RichText::new(detail)
-                                                        .size(11.0)
-                                                        .color(pal.text_secondary),
+                                                    egui::RichText::new(format!(
+                                                        "{}{}",
+                                                        t(Key::UpdateNotesLabel),
+                                                        manifest.notes
+                                                    ))
+                                                    .size(12.0),
                                                 )
                                                 .wrap(),
                                             );
-                                        });
+                                        }
+                                        ui.add_space(4.0);
+                                        if ui
+                                            .add(egui::Button::new(t(Key::BtnDownloadUpdate)))
+                                            .clicked()
+                                        {
+                                            self.start_update_download();
+                                        }
+                                    }
+                                    crate::update::UpdateUiState::Downloading { version } => {
+                                        ui.label(
+                                            egui::RichText::new(fmt_n(
+                                                t(Key::UpdateDownloadingFmt),
+                                                &[&version],
+                                            ))
+                                            .size(12.0)
+                                            .color(pal.on_surface_variant),
+                                        );
+                                    }
+                                    crate::update::UpdateUiState::Downloaded { path, .. } => {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(fmt_n(
+                                                    t(Key::UpdateDownloadedFmt),
+                                                    &[&path.display().to_string()],
+                                                ))
+                                                .size(12.0)
+                                                .color(pal.success),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.add_space(4.0);
+                                        if ui
+                                            .add(egui::Button::new(t(Key::BtnInstallUpdate)))
+                                            .clicked()
+                                        {
+                                            self.start_update_install();
+                                        }
+                                    }
+                                    crate::update::UpdateUiState::Installing { version } => {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(fmt_n(
+                                                    t(Key::UpdateInstallingFmt),
+                                                    &[&version],
+                                                ))
+                                                .size(12.0)
+                                                .color(pal.on_surface_variant),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    crate::update::UpdateUiState::Failed { kind, detail } => {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(t(kind.i18n_key()))
+                                                    .size(12.0)
+                                                    .color(pal.warning),
+                                            )
+                                            .wrap(),
+                                        );
+                                        if !detail.is_empty() {
+                                            egui::CollapsingHeader::new(t(Key::StateDetailsToggle))
+                                                .id_salt("update-diag-details")
+                                                .default_open(false)
+                                                .show(ui, |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(detail)
+                                                                .size(11.0)
+                                                                .color(pal.on_surface_variant),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                });
+                                        }
+                                    }
                                 }
-                            }
-                        }
-                    });
-                    ui.add_space(8.0);
-                    // P5-F: read-only pear-desktop import (idempotent; never overwrites saved Kordwin settings).
-                    surface_frame(ui.ctx()).show(ui, |ui| {
-                        let pal = palette(ui);
-                        ui.label(
-                            egui::RichText::new(t(Key::AboutPearTitle))
-                                .strong()
-                                .size(16.0),
-                        );
-                        ui.add_space(4.0);
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(t(Key::PearImportHint))
-                                    .size(12.0)
-                                    .color(pal.text_secondary),
-                            )
-                            .wrap(),
-                        );
-                        ui.add_space(6.0);
-                        let mut can_import = false;
-                        match self.pear_read.clone() {
-                            crate::pear_import::PearReadResult::NotFound => {
+                            });
+                            ui.add_space(8.0);
+                            // P5-F: read-only pear-desktop import (idempotent; never overwrites saved Kordwin settings).
+                            surface_frame(ui.ctx()).show(ui, |ui| {
+                                let pal = roles_ctx(ui.ctx());
                                 ui.label(
-                                    egui::RichText::new(t(Key::PearImportNotFound))
-                                        .size(12.0)
-                                        .color(pal.text_secondary),
+                                    egui::RichText::new(t(Key::AboutPearTitle))
+                                        .strong()
+                                        .size(16.0),
                                 );
-                            }
-                            crate::pear_import::PearReadResult::Invalid(note) => {
+                                ui.add_space(4.0);
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(fmt_n(
-                                            t(Key::PearImportInvalidFmt),
-                                            &[Self::pear_note_text(note)],
-                                        ))
-                                        .size(12.0)
-                                        .color(pal.warning),
+                                        egui::RichText::new(t(Key::PearImportHint))
+                                            .size(12.0)
+                                            .color(pal.on_surface_variant),
                                     )
                                     .wrap(),
                                 );
-                            }
-                            crate::pear_import::PearReadResult::Parsed(plan) => {
-                                can_import = plan.has_importable();
-                                if let Some(p) = &self.pear_config_path {
-                                    ui.label(
-                                        egui::RichText::new(p.display().to_string())
-                                            .size(11.0)
-                                            .color(pal.text_secondary),
-                                    );
+                                ui.add_space(6.0);
+                                let mut can_import = false;
+                                match self.pear_read.clone() {
+                                    crate::pear_import::PearReadResult::NotFound => {
+                                        ui.label(
+                                            egui::RichText::new(t(Key::PearImportNotFound))
+                                                .size(12.0)
+                                                .color(pal.on_surface_variant),
+                                        );
+                                    }
+                                    crate::pear_import::PearReadResult::Invalid(note) => {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(fmt_n(
+                                                    t(Key::PearImportInvalidFmt),
+                                                    &[Self::pear_note_text(note)],
+                                                ))
+                                                .size(12.0)
+                                                .color(pal.warning),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    crate::pear_import::PearReadResult::Parsed(plan) => {
+                                        can_import = plan.has_importable();
+                                        if let Some(p) = &self.pear_config_path {
+                                            ui.label(
+                                                egui::RichText::new(p.display().to_string())
+                                                    .size(11.0)
+                                                    .color(pal.on_surface_variant),
+                                            );
+                                        }
+                                        self.render_pear_plan_summary(ui, &plan);
+                                    }
                                 }
-                                self.render_pear_plan_summary(ui, &plan);
-                            }
+                                ui.add_space(6.0);
+                                if ui
+                                    .add_enabled(
+                                        can_import,
+                                        egui::Button::new(t(Key::BtnPearImport)),
+                                    )
+                                    .clicked()
+                                {
+                                    let _ = self.apply_pear_import(ui.ctx());
+                                }
+                                if let Some(st) = self.pear_import_status.clone() {
+                                    self.render_pear_status_lines(ui, &st);
+                                }
+                            });
+                        } else {
+                            surface_frame(ui.ctx()).show(ui, |ui| {
+                                ui.label(t(Key::SettingsPlaceholder));
+                            });
                         }
-                        ui.add_space(6.0);
-                        if ui
-                            .add_enabled(can_import, egui::Button::new(t(Key::BtnPearImport)))
-                            .clicked()
-                        {
-                            let _ = self.apply_pear_import(ui.ctx());
-                        }
-                        if let Some(st) = self.pear_import_status.clone() {
-                            self.render_pear_status_lines(ui, &st);
-                        }
+                        ui.add_space(96.0);
                     });
-                } else {
-                    surface_frame(ui.ctx()).show(ui, |ui| {
-                        ui.label(t(Key::SettingsPlaceholder));
-                    });
-                }
             });
         });
     }
@@ -3337,7 +3569,7 @@ impl KordwinUi {
         self.diag_exporting = true;
         let data_dir = self.data_dir.clone();
         let out = crate::diag::default_export_path(&data_dir);
-        let gpu: Option<String> = None;
+        let gpu: Option<String> = self.gpu_adapter_desc.clone();
         let tx = self.tx.clone();
         std::thread::Builder::new()
             .name("kordwin-diag-export".into())
@@ -3349,148 +3581,209 @@ impl KordwinUi {
             .ok();
     }
 
-    /// P6 Appearance tab: three tonal theme tiers + ReducedMotion overlay, WCAG contrast numbers, live preview.
+    /// P6 Appearance tab: tonal theme tiers (DynamicDark / DynamicLight /
+    /// HighContrast) + ReducedMotion overlay, language toggle, contrast
+    /// numbers from ColorRoles, cover dynamic-color hint and live preview.
     fn appearance_page(&mut self, ui: &mut egui::Ui) {
+        let reduced = self.theme.reduced_motion;
         // --- Language (P4-C i18n): instant switch, persisted, no restart/state loss ---
         surface_frame(ui.ctx()).show(ui, |ui| {
+            let roles = roles_ctx(ui.ctx());
             ui.label(
                 egui::RichText::new(t(Key::LanguageTitle))
-                    .strong()
-                    .size(16.0),
+                    .font(font_id(TypeRole::TitleLarge, true))
+                    .color(roles.on_surface),
             );
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                for l in [Lang::Zh, Lang::En] {
-                    let lab = match l {
-                        Lang::Zh => t(Key::LanguageZh),
-                        Lang::En => t(Key::LanguageEn),
-                    };
-                    if ui.selectable_label(lang() == l, lab).clicked() && lang() != l {
-                        set_lang(l);
-                        self.persist_lang(l);
-                        ui.ctx().request_repaint();
-                    }
-                }
-            });
+            let opts = [t(Key::LanguageZh), t(Key::LanguageEn)];
+            let mut sel = if lang() == Lang::En { 1 } else { 0 };
+            if button_group(
+                ui,
+                egui::Id::new("appearance_lang_group"),
+                &opts,
+                &mut sel,
+                reduced,
+            ) {
+                let l = if sel == 0 { Lang::Zh } else { Lang::En };
+                set_lang(l);
+                self.persist_lang(l);
+                ui.ctx().request_repaint();
+            }
+            ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(t(Key::LanguageHint))
-                    .size(12.0)
-                    .color(palette(ui).text_secondary),
+                    .font(font_id(TypeRole::BodySmall, false))
+                    .color(roles.on_surface_variant),
             );
         });
 
         ui.add_space(8.0);
-        // --- Theme tier ---
+        // --- Theme tier (three M3E dynamic/tonal tiers) + ReducedMotion overlay ---
         surface_frame(ui.ctx()).show(ui, |ui| {
+            let roles = roles_ctx(ui.ctx());
             ui.label(
                 egui::RichText::new(t(Key::AppearanceThemeTitle))
-                    .strong()
-                    .size(16.0),
+                    .font(font_id(TypeRole::TitleLarge, true))
+                    .color(roles.on_surface),
             );
             ui.add_space(6.0);
-            let mut next: Option<ThemeId> = None;
-            ui.horizontal(|ui| {
-                for id in ThemeId::ALL {
-                    let key = match id {
-                        ThemeId::DynamicDark => Key::ThemeDarkGlass,
-                        ThemeId::DynamicLight => Key::ThemeLight,
-                        ThemeId::HighContrast => Key::ThemeHighContrast,
-                    };
-                    if ui.selectable_label(self.theme.id == id, t(key)).clicked()
-                        && self.theme.id != id
-                    {
-                        next = Some(id);
-                    }
-                }
-            });
-            if let Some(id) = next {
-                let mut st = self.theme.clone();
+            let opts = [
+                t(Key::ThemeDynamicDark),
+                t(Key::ThemeDynamicLight),
+                t(Key::ThemeHighContrast),
+            ];
+            let mut sel = ThemeId::ALL
+                .iter()
+                .position(|id| *id == self.theme.id)
+                .unwrap_or(0);
+            if button_group(
+                ui,
+                egui::Id::new("appearance_theme_group"),
+                &opts,
+                &mut sel,
+                reduced,
+            ) {
+                let id = ThemeId::ALL[sel.min(ThemeId::ALL.len() - 1)];
+                let mut st = self.theme;
                 st.id = id;
                 self.set_theme_state(ui.ctx(), st);
             }
-            ui.add_space(6.0);
-            let mut rm = self.theme.reduced_motion;
-            if ui.checkbox(&mut rm, t(Key::ThemeReducedMotion)).changed() {
-                let mut st = self.theme.clone();
-                st.reduced_motion = rm;
+            ui.add_space(8.0);
+            let rm_label = t(Key::ThemeReducedMotion);
+            let rm_btn = expressive_button(
+                ui,
+                egui::Id::new("appearance_reduced_motion"),
+                rm_label,
+                Some(if reduced { Icon::Check } else { Icon::Sparkle }),
+                ButtonKind::Tonal,
+                reduced,
+                true,
+                reduced,
+            );
+            if Self::activated(ui, &rm_btn) {
+                let mut st = self.theme;
+                st.reduced_motion = !st.reduced_motion;
                 self.set_theme_state(ui.ctx(), st);
             }
+            ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(t(Key::ThemeReducedMotionHint))
-                    .size(12.0)
-                    .color(palette(ui).text_secondary),
+                    .font(font_id(TypeRole::BodySmall, false))
+                    .color(roles.on_surface_variant),
             );
+        });
+
+        ui.add_space(8.0);
+        // --- Dynamic cover color hint + live tonal swatches ---
+        surface_frame(ui.ctx()).show(ui, |ui| {
+            let roles = roles_ctx(ui.ctx());
+            ui.label(
+                egui::RichText::new(t(Key::AppearanceDynamicColorHint))
+                    .font(font_id(TypeRole::BodyMedium, true))
+                    .color(roles.on_surface),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                for (c, r) in [
+                    (roles.primary, 14.0),
+                    (roles.secondary, 12.0),
+                    (roles.tertiary, 12.0),
+                    (roles.primary_container, 12.0),
+                    (roles.surface_container_highest, 12.0),
+                ] {
+                    let (rect, _) = ui
+                        .allocate_exact_size(egui::vec2(r * 2.0 + 6.0, 34.0), egui::Sense::hover());
+                    let p = ui.painter();
+                    let c_rect =
+                        egui::Rect::from_center_size(rect.center(), egui::vec2(r * 2.0, r * 2.0));
+                    kordwin_ui_kit::shape::paint_shape(
+                        p,
+                        c_rect,
+                        kordwin_ui_kit::shape::ShapeKind::Capsule,
+                        c,
+                        egui::Stroke::NONE,
+                        ui.ctx().pixels_per_point(),
+                    );
+                }
+                let seed = kordwin_ui_kit::theme::current_seed(ui.ctx());
+                ui.label(
+                    egui::RichText::new(format!(
+                        "#{:02X}{:02X}{:02X}",
+                        seed.red, seed.green, seed.blue
+                    ))
+                    .font(font_id(TypeRole::LabelSmall, false))
+                    .color(roles.on_surface_variant),
+                );
+            });
         });
 
         ui.add_space(8.0);
         // --- Contrast (色值计算) ---
         surface_frame(ui.ctx()).show(ui, |ui| {
+            let roles = roles_ctx(ui.ctx());
             ui.label(
                 egui::RichText::new(t(Key::AppearanceContrastTitle))
-                    .strong()
-                    .size(16.0),
+                    .font(font_id(TypeRole::TitleLarge, true))
+                    .color(roles.on_surface),
             );
             ui.add_space(4.0);
-            let roles = roles_ctx(ui.ctx());
             let pairs = kordwin_ui_kit::theme::contrast_pairs(&roles);
             for (name, ratio) in pairs {
                 ui.label(
                     egui::RichText::new(format!("{name}  {ratio:.2}:1"))
-                        .size(12.0)
+                        .font(font_id(TypeRole::LabelSmall, false))
                         .color(roles.on_surface_variant),
                 );
             }
         });
 
         ui.add_space(8.0);
-        // --- Live preview ---
+        // --- Live preview (pure tonal stacking, M3E type & focus ring) ---
         surface_frame(ui.ctx()).show(ui, |ui| {
+            let roles = roles_ctx(ui.ctx());
             ui.label(
                 egui::RichText::new(t(Key::AppearancePreviewTitle))
-                    .strong()
-                    .size(16.0),
+                    .font(font_id(TypeRole::TitleLarge, true))
+                    .color(roles.on_surface),
             );
             ui.add_space(6.0);
-            let roles = roles_ctx(ui.ctx());
-            let (rect, _) = ui.allocate_exact_size(
-                egui::vec2(ui.available_width().min(520.0), 96.0),
-                egui::Sense::hover(),
-            );
-            let p = ui.painter();
-            p.rect_filled(rect, 16.0, roles.surface_container);
-            p.rect_stroke(rect, 16.0, egui::Stroke::NONE, egui::StrokeKind::Inside);
-            let card = egui::Rect::from_min_size(
-                rect.min + egui::vec2(12.0, 12.0),
-                egui::vec2(rect.width() - 24.0, 72.0),
-            );
-            p.rect_filled(card, 22.0, roles.surface_container_low);
-            p.rect_stroke(card, 22.0, egui::Stroke::NONE, egui::StrokeKind::Inside);
-            p.text(
-                card.min + egui::vec2(12.0, 12.0),
-                egui::Align2::LEFT_TOP,
-                t(Key::PreviewHeadline),
-                egui::FontId::proportional(14.0),
-                roles.on_surface,
-            );
-            p.text(
-                card.min + egui::vec2(12.0, 34.0),
-                egui::Align2::LEFT_TOP,
-                t(Key::PreviewSecondary),
-                egui::FontId::proportional(12.0),
-                pal.text_secondary,
-            );
-            p.circle_filled(card.min + egui::vec2(150.0, 46.0), 8.0, pal.accent);
-            p.circle_filled(card.min + egui::vec2(174.0, 46.0), 8.0, pal.success);
-            p.circle_filled(card.min + egui::vec2(198.0, 46.0), 8.0, pal.warning);
-            p.rect_stroke(
-                egui::Rect::from_min_size(
-                    card.min + egui::vec2(226.0, 32.0),
-                    egui::vec2(96.0, 28.0),
-                ),
-                6.0,
-                egui::Stroke::new(2.0_f32, pal.focus_ring),
-                egui::StrokeKind::Inside,
-            );
+            egui::Frame::new()
+                .fill(roles.surface_container_low)
+                .corner_radius(24)
+                .inner_margin(18.0)
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width().min(480.0));
+                    ui.label(
+                        egui::RichText::new(t(Key::PreviewHeadline))
+                            .font(font_id(TypeRole::TitleMedium, true))
+                            .color(roles.on_surface),
+                    );
+                    ui.label(
+                        egui::RichText::new(t(Key::PreviewSecondary))
+                            .font(font_id(TypeRole::BodyMedium, false))
+                            .color(roles.on_surface_variant),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        for c in [roles.primary, roles.success, roles.warning] {
+                            let (rect, _) = ui
+                                .allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+                            let p = ui.painter();
+                            p.circle_filled(rect.center(), 8.0, c);
+                        }
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(120.0, 30.0), egui::Sense::hover());
+                        let sample =
+                            egui::Rect::from_center_size(rect.center(), egui::vec2(96.0, 26.0));
+                        kordwin_ui_kit::shape::paint_focus_ring(
+                            ui.painter(),
+                            sample,
+                            kordwin_ui_kit::shape::ShapeKind::Capsule,
+                            roles.focus_ring,
+                            ui.ctx().pixels_per_point(),
+                        );
+                    });
+                });
         });
     }
 
@@ -3518,7 +3811,10 @@ impl KordwinUi {
     }
 
     fn network_page(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new(self.status_line_text()).color(palette(ui).text_secondary));
+        ui.label(
+            egui::RichText::new(self.status_line_text())
+                .color(roles_ctx(ui.ctx()).on_surface_variant),
+        );
         ui.add_space(6.0);
 
         // Mode segment
@@ -3567,10 +3863,10 @@ impl KordwinUi {
                 .labelled_by(plab.id);
             });
             if let Some(e) = self.error_for(FormField::Address) {
-                ui.label(egui::RichText::new(e).color(palette(ui).warning));
+                ui.label(egui::RichText::new(e).color(roles_ctx(ui.ctx()).warning));
             }
             if let Some(e) = self.error_for(FormField::Port) {
-                ui.label(egui::RichText::new(e).color(palette(ui).warning));
+                ui.label(egui::RichText::new(e).color(roles_ctx(ui.ctx()).warning));
             }
             ui.checkbox(&mut self.form.auth_on, t(Key::AuthToggle));
             if self.form.auth_on {
@@ -3593,18 +3889,18 @@ impl KordwinUi {
                 if self.form.has_saved_credential {
                     ui.label(
                         egui::RichText::new(t(Key::SavedCredHint))
-                            .color(palette(ui).success)
+                            .color(roles_ctx(ui.ctx()).success)
                             .size(12.0),
                     );
                 }
                 if let Some(e) = self.error_for(FormField::Username) {
-                    ui.label(egui::RichText::new(e).color(palette(ui).warning));
+                    ui.label(egui::RichText::new(e).color(roles_ctx(ui.ctx()).warning));
                 }
             }
         }
 
         if let Some(e) = self.error_for(FormField::General) {
-            ui.label(egui::RichText::new(e).color(palette(ui).warning));
+            ui.label(egui::RichText::new(e).color(roles_ctx(ui.ctx()).warning));
         }
 
         ui.add_space(6.0);
@@ -3628,17 +3924,11 @@ impl KordwinUi {
         if let Some(st) = &self.save_status {
             ui.add_space(4.0);
             let color = if st.starts_with(t(Key::SaveOk)) {
-                palette(ui).success
+                roles_ctx(ui.ctx()).success
             } else {
-                palette(ui).warning
+                roles_ctx(ui.ctx()).warning
             };
-            // P4-C toast fade-in (150ms × motion_scale; ReducedMotion ⇒ 1.0).
-            let alpha = self.toast_alpha();
-            ui.label(
-                egui::RichText::new(st)
-                    .size(12.0)
-                    .color(color.gamma_multiply(alpha)),
-            );
+            ui.label(egui::RichText::new(st).size(12.0).color(color));
         }
 
         ui.add_space(8.0);
@@ -3652,11 +3942,11 @@ impl KordwinUi {
                             ui.ctx().copy_text(text);
                         }
                         self.copied_hint = true;
-                        self.status_anim_at = Some(self.frame_now);
                     }
                     if self.copied_hint {
                         ui.label(
-                            egui::RichText::new(t(Key::CopiedHint)).color(palette(ui).success),
+                            egui::RichText::new(t(Key::CopiedHint))
+                                .color(roles_ctx(ui.ctx()).success),
                         );
                     }
                 }
@@ -3698,13 +3988,14 @@ impl KordwinUi {
                                 diag_suggest_text(failure)
                             ))
                             .size(12.0)
-                            .color(palette(ui).text_secondary),
+                            .color(roles_ctx(ui.ctx()).on_surface_variant),
                         );
                     }
                 }
                 None => {
                     ui.label(
-                        egui::RichText::new(t(Key::DiagEmpty)).color(palette(ui).text_secondary),
+                        egui::RichText::new(t(Key::DiagEmpty))
+                            .color(roles_ctx(ui.ctx()).on_surface_variant),
                     );
                 }
             }
@@ -3715,13 +4006,14 @@ impl KordwinUi {
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(t(Key::RulesTitle)).strong());
                 ui.label(
-                    egui::RichText::new(t(Key::RulesDefaultNote)).color(palette(ui).text_secondary),
+                    egui::RichText::new(t(Key::RulesDefaultNote))
+                        .color(roles_ctx(ui.ctx()).on_surface_variant),
                 );
             });
             if self.form.has_direct_rule() {
                 ui.label(
                     egui::RichText::new(t(Key::DirectRuleRisk))
-                        .color(palette(ui).warning)
+                        .color(roles_ctx(ui.ctx()).warning)
                         .strong(),
                 );
             }
@@ -3734,7 +4026,9 @@ impl KordwinUi {
                     } else {
                         t(Key::RuleProxy)
                     };
-                    ui.label(egui::RichText::new(action).color(palette(ui).text_secondary));
+                    ui.label(
+                        egui::RichText::new(action).color(roles_ctx(ui.ctx()).on_surface_variant),
+                    );
                     if ui.small_button(t(Key::RuleDelete)).clicked() {
                         remove_idx = Some(i);
                     }
@@ -3769,14 +4063,38 @@ impl KordwinUi {
         ui.label(
             egui::RichText::new(t(Key::NetworkBottomNote))
                 .size(12.0)
-                .color(palette(ui).text_secondary),
+                .color(roles_ctx(ui.ctx()).on_surface_variant),
         );
     }
 
     // ---------------- P2-R2: page renderers (Explore / Search / Detail / Library) ----------------
 
     fn render_explore(&mut self, ui: &mut egui::Ui) {
-        ui.heading(t(Key::PageExploreTitle));
+        let roles = roles_ctx(ui.ctx());
+        let reduced = self.theme.reduced_motion;
+        ui.label(
+            egui::RichText::new(t(Key::PageExploreTitle))
+                .font(font_id(TypeRole::HeadlineMedium, true))
+                .color(roles.on_surface),
+        );
+        ui.add_space(8.0);
+        // M3E ButtonGroup filter (selection morphs shape/width and reflows neighbours).
+        let opts = [
+            t(Key::ExploreFilterAll),
+            t(Key::ExploreFilterMoods),
+            t(Key::ExploreFilterFeatured),
+        ];
+        let mut filter = self.explore_filter.min(2);
+        if button_group(
+            ui,
+            egui::Id::new("explore_filter_group"),
+            &opts,
+            &mut filter,
+            reduced,
+        ) {
+            self.explore_filter = filter;
+            ui.ctx().request_repaint();
+        }
         ui.add_space(8.0);
         if let Some(err) = self.explore.error.clone() {
             self.render_error_state(
@@ -3801,12 +4119,16 @@ impl KordwinUi {
         if self.explore.from_cache {
             ui.label(
                 egui::RichText::new(t(Key::CacheStale))
-                    .size(12.0)
-                    .color(palette(ui).text_secondary),
+                    .font(font_id(TypeRole::LabelSmall, false))
+                    .color(roles.on_surface_variant),
             );
         }
         // Moods/genres grid first (Grid shelf), then new/charts carousels.
         for sec in &page.sections {
+            let is_grid = sec.shelf_kind == ytm_api::ShelfKind::Grid;
+            if (self.explore_filter == 1 && !is_grid) || (self.explore_filter == 2 && is_grid) {
+                continue;
+            }
             ui.add_space(6.0);
             let title = if sec.title.is_empty() {
                 t(Key::HomeShelfFallback)
@@ -3815,29 +4137,32 @@ impl KordwinUi {
             };
             ui.label(
                 egui::RichText::new(title)
-                    .strong()
-                    .size(16.0)
-                    .color(palette(ui).text),
+                    .font(font_id(TypeRole::TitleLarge, true))
+                    .color(roles.on_surface),
             );
+            ui.add_space(4.0);
             match sec.shelf_kind {
                 ytm_api::ShelfKind::Grid => {
-                    egui::Grid::new(format!("explore_grid_{}", sec.title))
-                        .num_columns(5)
+                    egui::ScrollArea::horizontal()
+                        .id_salt(("explore_grid", &sec.title))
                         .show(ui, |ui| {
-                            for (i, item) in sec.items.iter().enumerate() {
-                                self.cover_ui(
-                                    ui,
-                                    item.thumbnails.first().map(|t| t.url.as_str()),
-                                    ThumbSize::W60,
-                                    72.0,
-                                );
-                                if ui.button(truncate_chars(&item.title, 12)).clicked() {
-                                    self.open_item(item);
+                            ui.horizontal(|ui| {
+                                for (i, item) in sec.items.iter().enumerate() {
+                                    let id = egui::Id::new(("explore_grid_card", &sec.title, i));
+                                    if self.media_card(
+                                        ui,
+                                        id,
+                                        item,
+                                        egui::vec2(150.0, 154.0),
+                                        72.0,
+                                        6,
+                                        false,
+                                        reduced,
+                                    ) {
+                                        self.open_item(item);
+                                    }
                                 }
-                                if i % 5 == 4 {
-                                    ui.end_row();
-                                }
-                            }
+                            });
                         });
                 }
                 _ => {
@@ -3848,47 +4173,74 @@ impl KordwinUi {
     }
 
     fn render_shelf(&mut self, ui: &mut egui::Ui, title: &str, items: &[TrackItem]) {
+        let roles = roles_ctx(ui.ctx());
+        let reduced = self.theme.reduced_motion;
         ui.add_space(4.0);
         ui.label(
             egui::RichText::new(title)
-                .strong()
-                .size(14.0)
-                .color(palette(ui).text_secondary),
+                .font(font_id(TypeRole::TitleMedium, true))
+                .color(roles.on_surface_variant),
         );
+        ui.add_space(4.0);
         egui::ScrollArea::horizontal()
             .id_salt(("shelf", title))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    for item in items {
-                        ui.vertical(|ui| {
-                            ui.set_width(150.0);
-                            self.cover_ui(
-                                ui,
-                                item.thumbnails.first().map(|x| x.url.as_str()),
-                                ThumbSize::W226,
-                                130.0,
-                            );
-                            if ui.button(truncate_chars(&item.title, 18)).clicked() {
-                                self.open_item(item);
-                            }
-                            ui.label(
-                                egui::RichText::new(truncate_chars(&item.subtitle_text(), 20))
-                                    .size(11.0)
-                                    .color(palette(ui).text_secondary),
-                            );
-                        });
+                    for (i, item) in items.iter().enumerate() {
+                        let id = egui::Id::new(("shelf_card", title, i));
+                        if self.media_card(
+                            ui,
+                            id,
+                            item,
+                            egui::vec2(176.0, 232.0),
+                            120.0,
+                            8,
+                            true,
+                            reduced,
+                        ) {
+                            self.open_item(item);
+                        }
                     }
                 });
             });
     }
 
     fn render_search(&mut self, ui: &mut egui::Ui) {
-        ui.heading(t(Key::SearchPlaceholder));
-        ui.add_space(8.0);
-        let resp = ui.text_edit_singleline(&mut self.search.input);
-        if resp.gained_focus() {
-            // focus is tracked by egui; nothing else needed
-        }
+        let roles = roles_ctx(ui.ctx());
+        let reduced = self.theme.reduced_motion;
+        ui.label(
+            egui::RichText::new(t(Key::SearchPlaceholder))
+                .font(font_id(TypeRole::HeadlineMedium, true))
+                .color(roles.on_surface),
+        );
+        ui.add_space(10.0);
+        let resp = egui::Frame::new()
+            .fill(roles.surface_container_high)
+            .corner_radius(24)
+            .inner_margin(egui::Margin::symmetric(16, 8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (ir, _) =
+                        ui.allocate_exact_size(egui::vec2(18.0, 20.0), egui::Sense::hover());
+                    kordwin_ui_kit::components::paint_icon(
+                        ui.painter(),
+                        ir,
+                        Icon::Search,
+                        roles.on_surface_variant,
+                        2.0,
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.search.input)
+                            .id(egui::Id::new("kordwin_search_page_input"))
+                            .frame(false)
+                            .hint_text(t(Key::SearchPlaceholder))
+                            .font(font_id(TypeRole::BodyLarge, false))
+                            .desired_width(ui.available_width() - 8.0),
+                    )
+                })
+            })
+            .inner
+            .inner;
         if resp.changed() {
             let q = self.search.input.trim().to_string();
             self.search.debounce_at = if q.is_empty() {
@@ -3901,23 +4253,43 @@ impl KordwinUi {
             resp.request_focus();
             self.state.take_search_focus();
         }
-        ui.add_space(6.0);
+        ui.add_space(8.0);
 
         // Search history (recent 10), clickable + clear.
         if !self.search.history.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new(t(Key::SearchHistory))
-                        .size(12.0)
-                        .color(palette(ui).text_secondary),
+                        .font(font_id(TypeRole::LabelMedium, false))
+                        .color(roles.on_surface_variant),
                 );
                 for q in self.search.history.clone() {
-                    if ui.button(&q).clicked() {
+                    let b = expressive_button(
+                        ui,
+                        egui::Id::new(("search_history", &q)),
+                        &q,
+                        None,
+                        ButtonKind::Tonal,
+                        false,
+                        true,
+                        reduced,
+                    );
+                    if Self::activated(ui, &b) {
                         self.search.input = q.clone();
                         self.search.debounce_at = Some(Instant::now());
                     }
                 }
-                if ui.button(t(Key::SearchClearHistory)).clicked() {
+                let clear = expressive_button(
+                    ui,
+                    egui::Id::new("search_clear_history"),
+                    t(Key::SearchClearHistory),
+                    None,
+                    ButtonKind::Text,
+                    false,
+                    true,
+                    reduced,
+                );
+                if Self::activated(ui, &clear) {
                     if let Some(s) = &self.store {
                         let _ = s.clear_search_history();
                     }
@@ -3954,9 +4326,8 @@ impl KordwinUi {
         if let Some(top) = &res.top_result {
             ui.label(
                 egui::RichText::new(&top.title)
-                    .strong()
-                    .size(18.0)
-                    .color(palette(ui).text),
+                    .font(font_id(TypeRole::TitleLarge, true))
+                    .color(roles.on_surface),
             );
             ui.add_space(4.0);
         }
@@ -3971,37 +4342,59 @@ impl KordwinUi {
         if items.is_empty() {
             return;
         }
-        ui.add_space(6.0);
+        let roles = roles_ctx(ui.ctx());
+        let reduced = self.theme.reduced_motion;
+        ui.add_space(8.0);
         ui.label(
             egui::RichText::new(title)
-                .strong()
-                .size(15.0)
-                .color(palette(ui).text),
+                .font(font_id(TypeRole::TitleLarge, true))
+                .color(roles.on_surface),
         );
+        ui.add_space(4.0);
         let shown = items.len().min(4);
-        for item in &items[..shown] {
-            ui.horizontal(|ui| {
-                self.cover_ui(
-                    ui,
-                    item.thumbnails.first().map(|x| x.url.as_str()),
-                    ThumbSize::W60,
-                    40.0,
-                );
-                if ui.button(&item.title).clicked() {
-                    self.open_item(item);
-                }
-                ui.label(
-                    egui::RichText::new(truncate_chars(&item.subtitle_text(), 28))
-                        .size(11.0)
-                        .color(palette(ui).text_secondary),
-                );
+        for (i, item) in items[..shown].iter().enumerate() {
+            let mut open = false;
+            let row_w = ui.available_width().min(760.0);
+            let id = egui::Id::new(("search_result", title, i));
+            let resp = card(ui, id, egui::vec2(row_w, 76.0), false, reduced, |ui| {
+                ui.horizontal_centered(|ui| {
+                    self.cover_ui(
+                        ui,
+                        item.thumbnails.first().map(|x| x.url.as_str()),
+                        ThumbSize::W60,
+                        40.0,
+                    );
+                    let display = truncate_chars(&item.title, 28);
+                    let tb = Self::card_title_button(
+                        ui,
+                        id.with("title"),
+                        &item.title,
+                        &display,
+                        (ui.available_width() - 220.0).max(120.0),
+                        reduced,
+                    );
+                    if Self::activated(ui, &tb) {
+                        open = true;
+                    }
+                    let sub = truncate_chars(&item.subtitle_text(), 28);
+                    if !sub.is_empty() {
+                        ui.label(
+                            egui::RichText::new(sub)
+                                .font(font_id(TypeRole::LabelSmall, false))
+                                .color(roles.on_surface_variant),
+                        );
+                    }
+                });
             });
+            if open || resp.clicked() {
+                self.open_item(item);
+            }
         }
         if items.len() > shown {
             ui.label(
                 egui::RichText::new(format!("{} ({})", t(Key::ViewAll), items.len()))
-                    .size(11.0)
-                    .color(palette(ui).text_secondary),
+                    .font(font_id(TypeRole::LabelSmall, false))
+                    .color(roles.on_surface_variant),
             );
         }
     }
@@ -4039,7 +4432,8 @@ impl KordwinUi {
                     );
                     ui.vertical(|ui| {
                         ui.label(
-                            egui::RichText::new(&a.subtitle).color(palette(ui).text_secondary),
+                            egui::RichText::new(&a.subtitle)
+                                .color(roles_ctx(ui.ctx()).on_surface_variant),
                         );
                         ui.label(format!("{} · {}", a.artist, a.track_count));
                     });
@@ -4059,7 +4453,8 @@ impl KordwinUi {
                     );
                     ui.vertical(|ui| {
                         ui.label(
-                            egui::RichText::new(&p.subtitle).color(palette(ui).text_secondary),
+                            egui::RichText::new(&p.subtitle)
+                                .color(roles_ctx(ui.ctx()).on_surface_variant),
                         );
                         ui.label(fmt_n(t(Key::TrackCountFmt), &[&p.track_count.to_string()]));
                     });
@@ -4109,7 +4504,7 @@ impl KordwinUi {
                         ui.label(
                             egui::RichText::new(format!("{:>2}", i + 1))
                                 .size(11.0)
-                                .color(palette(ui).text_secondary),
+                                .color(roles_ctx(ui.ctx()).on_surface_variant),
                         );
                         self.cover_ui(
                             ui,
@@ -4121,13 +4516,13 @@ impl KordwinUi {
                         ui.label(
                             egui::RichText::new(truncate_chars(&t.subtitle_text(), 24))
                                 .size(11.0)
-                                .color(palette(ui).text_secondary),
+                                .color(roles_ctx(ui.ctx()).on_surface_variant),
                         );
                         if let Some(d) = t.duration_secs {
                             ui.label(
                                 egui::RichText::new(format!("{}:{:02}", d / 60, d % 60))
                                     .size(11.0)
-                                    .color(palette(ui).text_secondary),
+                                    .color(roles_ctx(ui.ctx()).on_surface_variant),
                             );
                         }
                     });
@@ -4149,7 +4544,7 @@ impl KordwinUi {
                     ui.add_space(8.0);
                     ui.label(
                         egui::RichText::new(t(Key::LibraryLoginBody))
-                            .color(palette(ui).text_secondary),
+                            .color(roles_ctx(ui.ctx()).on_surface_variant),
                     );
                     ui.add_space(12.0);
                     if ui.button(t(Key::LibraryLoginBtn)).clicked() {
@@ -4160,14 +4555,14 @@ impl KordwinUi {
             SessionState::Expired => {
                 // Inline banner; cached library stays readable; no modal, no auto retry.
                 egui::Frame::new()
-                    .fill(palette(ui).surface)
+                    .fill(roles_ctx(ui.ctx()).surface_container)
                     .corner_radius(8)
                     .inner_margin(egui::Margin::symmetric(12, 8))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
                                 egui::RichText::new(t(Key::SessionExpiredBar))
-                                    .color(palette(ui).text_secondary),
+                                    .color(roles_ctx(ui.ctx()).on_surface_variant),
                             );
                             if ui.button(t(Key::ReloginBtn)).clicked() {
                                 self.spawn_login_window();
@@ -4282,104 +4677,183 @@ impl KordwinUi {
         self.player.poll_backend();
     }
 
-    /// Bottom playback bar: prev / play-pause / next, progress, queue.
+    /// Floating M3E playback toolbar: capsule floating above the tonal content
+    /// plane with cover, Emphasized title, transport controls, Wavy progress,
+    /// and queue entry. Pure tonal layering (no glass / heavy shadow).
     fn render_playback_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::bottom("playback_bar").show(ctx, |ui| {
-            ui.add_space(4.0);
-            // P4-C playback-bar state transition: fading accent strip (120ms).
-            let flash = self.bar_flash();
-            if flash > 0.002 {
-                let r = ui.available_rect_before_wrap();
-                let strip = egui::Rect::from_min_size(
-                    egui::pos2(r.min.x, r.min.y - 4.0),
-                    egui::vec2(r.width(), 2.0),
-                );
-                ui.painter().rect_filled(
-                    strip,
-                    1.0,
-                    palette(ui).accent.gamma_multiply(flash.clamp(0.0, 1.0)),
-                );
-            }
-            let core = self.player.core().clone();
-            let state = core.state;
-            let current = core.queue.current().cloned();
-            let has_queue = !core.queue.is_empty();
-            // P4-D: on narrow logical widths (e.g. 1280×800 @ 200% → 640pt) drop
-            // the progress/title block so controls + Queue stay inside the bar.
-            let compact = ui.available_width() < 520.0;
-            ui.horizontal(|ui| {
-                // D23-3③: 空态（无队列）时 上一首 / 播放 / 下一首 置灰。
-                let prev = ui.add_enabled(has_queue, egui::Button::new(t(Key::PlayerPrev)));
-                if prev.clicked() {
-                    let _ = self.player.handle_op(QueueOp::Prev);
-                }
-                let pp_label = match state {
-                    QueueState::Playing => "⏸",
-                    _ => "▶",
-                };
-                let pp = ui.add_enabled(has_queue, egui::Button::new(pp_label));
-                if pp.clicked() {
-                    let _ = self.player.handle_op(QueueOp::PlayPause);
-                }
-                let next = ui.add_enabled(has_queue, egui::Button::new(t(Key::PlayerNext)));
-                if next.clicked() {
-                    let _ = self.player.handle_op(QueueOp::Next);
-                }
-                // Progress + title (read-only here; seek handled on drag end).
-                // Compact mode (narrow logical width) hides them to avoid overflow.
-                if !compact {
-                    let dur = current
-                        .as_ref()
-                        .and_then(|t| t.duration_secs.map(f64::from));
-                    if let (Some(p), Some(d)) = (self.player.backend_position(), dur) {
-                        if d > 0.0 {
-                            let frac = (p / d).clamp(0.0, 1.0) as f32;
-                            ui.add(
-                                egui::ProgressBar::new(frac)
-                                    .text(format!("{} / {}", fmt_secs(p), fmt_secs(d)))
-                                    .desired_width(220.0),
+        let screen = ctx.screen_rect();
+        let reduced = self.theme.reduced_motion;
+        let core = self.player.core().clone();
+        let state = core.state;
+        let current = core.queue.current().cloned();
+        let has_queue = !core.queue.is_empty();
+        let dur = current
+            .as_ref()
+            .and_then(|t| t.duration_secs.map(f64::from));
+        let (pos, dur) = self.player.backend_position_dur(dur);
+        let frac = if dur > 0.0 {
+            (pos / dur).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let h = 76.0;
+        let wide_nav = !self.state.sidebar_collapsed && screen.width() >= 720.0;
+        let left = if wide_nav { 118.0 } else { 4.0 };
+        let rect = egui::Rect::from_min_max(
+            egui::pos2(screen.min.x + left, screen.max.y - h - 2.0),
+            egui::pos2(screen.max.x, screen.max.y - 2.0),
+        );
+        egui::Area::new(egui::Id::new("kordwin_playback_toolbar"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::Pos2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_clip_rect(screen);
+                floating_toolbar_in(ui, rect, egui::Id::new("kordwin_ftb"), reduced, |ui| {
+                    let roles = roles_ctx(ui.ctx());
+                    let inner_w = rect.width() - 44.0;
+                    let compact = inner_w < 560.0;
+                    ui.horizontal_centered(|ui| {
+                        match &current {
+                            Some(track) => {
+                                self.cover_ui(ui, track.thumb_url.as_deref(), ThumbSize::W60, 40.0)
+                            }
+                            None => placeholder_box(ui, 40.0),
+                        }
+                        ui.add_space(2.0);
+                        // D23-3③: 空态（无队列）时 上一首 / 播放 / 下一首 置灰。
+                        let prev_id = egui::Id::new("ftb_prev");
+                        let prev = if has_queue {
+                            icon_button(ui, prev_id, Icon::Prev, false, true, reduced, 40.0)
+                        } else {
+                            ui.add_enabled_ui(false, |ui| {
+                                icon_button(ui, prev_id, Icon::Prev, false, false, reduced, 40.0)
+                            })
+                            .inner
+                        };
+                        Self::nav_labeled(ui, &prev, t(Key::PlayerPrev), has_queue);
+                        if has_queue && Self::activated(ui, &prev) {
+                            let _ = self.player.handle_op(QueueOp::Prev);
+                        }
+                        let playing = state == QueueState::Playing;
+                        let (pp_glyph, pp_icon) = if playing {
+                            ("⏸", Icon::Pause)
+                        } else {
+                            ("▶", Icon::Play)
+                        };
+                        let pp_id = egui::Id::new("ftb_play_pause");
+                        let pp = if has_queue {
+                            icon_button(ui, pp_id, pp_icon, false, true, reduced, 44.0)
+                        } else {
+                            ui.add_enabled_ui(false, |ui| {
+                                icon_button(ui, pp_id, pp_icon, false, false, reduced, 44.0)
+                            })
+                            .inner
+                        };
+                        Self::nav_labeled(ui, &pp, pp_glyph, has_queue);
+                        if has_queue && Self::activated(ui, &pp) {
+                            let _ = self.player.handle_op(QueueOp::PlayPause);
+                        }
+                        let next_id = egui::Id::new("ftb_next");
+                        let next = if has_queue {
+                            icon_button(ui, next_id, Icon::Next, false, true, reduced, 40.0)
+                        } else {
+                            ui.add_enabled_ui(false, |ui| {
+                                icon_button(ui, next_id, Icon::Next, false, false, reduced, 40.0)
+                            })
+                            .inner
+                        };
+                        Self::nav_labeled(ui, &next, t(Key::PlayerNext), has_queue);
+                        if has_queue && Self::activated(ui, &next) {
+                            let _ = self.player.handle_op(QueueOp::Next);
+                        }
+                        if !compact {
+                            let content_w = (ui.available_width() - 58.0).max(120.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(content_w, 52.0),
+                                egui::Layout::top_down(egui::Align::Min),
+                                |ui| match &current {
+                                    Some(track) => {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(format!(
+                                                    "{} — {}",
+                                                    track.title, track.artists
+                                                ))
+                                                .font(font_id(TypeRole::TitleSmall, true))
+                                                .color(roles.on_surface),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            let wave_w = (content_w - 74.0).max(72.0);
+                                            let seek = wavy_progress(
+                                                ui,
+                                                egui::Id::new("kordwin_ftb_wavy"),
+                                                frac,
+                                                playing,
+                                                reduced,
+                                                wave_w,
+                                                Some(dur),
+                                            );
+                                            if let Some(v) = seek {
+                                                if dur > 0.0 {
+                                                    let _ = self
+                                                        .player
+                                                        .handle_op(QueueOp::Seek(v as f64 * dur));
+                                                }
+                                            }
+                                            if dur > 0.0 {
+                                                let roles = roles_ctx(ui.ctx());
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{} / {}",
+                                                        fmt_secs(pos),
+                                                        fmt_secs(dur)
+                                                    ))
+                                                    .font(font_id(TypeRole::LabelSmall, false))
+                                                    .color(roles.on_surface_variant),
+                                                );
+                                            }
+                                        });
+                                    }
+                                    None => {
+                                        // D23-3②: 正式空态文案（P3-C 三态已交付；不再出现「播放条占位」）。
+                                        ui.label(
+                                            egui::RichText::new(t(Key::PlaybackEmptyTitle))
+                                                .font(font_id(TypeRole::TitleSmall, true))
+                                                .color(roles.on_surface),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(t(Key::PlaybackEmptyHint))
+                                                    .font(font_id(TypeRole::LabelSmall, false))
+                                                    .color(roles.on_surface_variant),
+                                            )
+                                            .truncate(),
+                                        );
+                                    }
+                                },
                             );
                         }
-                    }
-                    match &current {
-                        Some(track) => {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(format!(
-                                        "{} — {}",
-                                        track.title, track.artists
-                                    ))
-                                    .size(12.0)
-                                    .color(palette(ui).text_secondary),
-                                )
-                                .truncate(),
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let qid = egui::Id::new("ftb_queue");
+                            let q = icon_button(
+                                ui,
+                                qid,
+                                Icon::Queue,
+                                self.queue_open,
+                                true,
+                                reduced,
+                                40.0,
                             );
-                        }
-                        None => {
-                            // D23-3②: 正式空态文案（P3-C 三态已交付；不再出现「播放条占位」）。
-                            ui.label(
-                                egui::RichText::new(t(Key::PlaybackEmptyTitle))
-                                    .color(palette(ui).text),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(t(Key::PlaybackEmptyHint))
-                                        .size(12.0)
-                                        .color(palette(ui).text_secondary),
-                                )
-                                .truncate(),
-                            );
-                        }
-                    }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(t(Key::PlayerQueue)).clicked() {
-                        self.queue_open = !self.queue_open;
-                    }
+                            Self::nav_labeled(ui, &q, t(Key::PlayerQueue), true);
+                            if Self::activated(ui, &q) {
+                                self.queue_open = !self.queue_open;
+                            }
+                        });
+                    });
                 });
             });
-            ui.add_space(4.0);
-        });
     }
 
     /// Tonal card: pure surface-container elevation (no shadow, no border).
@@ -4406,16 +4880,27 @@ impl KordwinUi {
 
     /// Right-side queue drawer (list + jump).
     fn render_queue_drawer(&mut self, ctx: &egui::Context) {
-        // P4-C drawer transition: width + alpha follow queue_t (180ms, snapped
-        // to 0/1 under ReducedMotion).
-        let tq = self.queue_t.clamp(0.0, 1.0);
-        if tq <= 0.001 {
+        // M3E Spatial Spring drives drawer width; ReducesMotion snaps to end state.
+        let tq = kordwin_ui_kit::motion::spring_value(
+            ctx,
+            egui::Id::new("kordwin_queue_drawer"),
+            if self.queue_open { 1.0 } else { 0.0 },
+            kordwin_ui_kit::motion::MotionScheme::EXPRESSIVE.spatial,
+            self.theme.reduced_motion,
+        )
+        .clamp(0.0, 1.0);
+        if tq <= 0.02 {
             return;
         }
+        let roles = roles_ctx(ctx);
         egui::SidePanel::right("queue_drawer")
             .exact_width((260.0 * tq).max(1.0))
+            .frame(
+                egui::Frame::new()
+                    .fill(roles.surface_container_low)
+                    .inner_margin(egui::Margin::symmetric(14, 16)),
+            )
             .show(ctx, |ui| {
-                ui.multiply_opacity(tq);
                 ui.heading(t(Key::QueueDrawerTitle));
                 ui.add_space(6.0);
                 let (items, cur) = {
@@ -4451,12 +4936,12 @@ impl KordwinUi {
                 egui::RichText::new(&track.title)
                     .size(24.0)
                     .strong()
-                    .color(palette(ui).text),
+                    .color(roles_ctx(ui.ctx()).on_surface),
             );
             ui.label(
                 egui::RichText::new(&track.artists)
                     .size(14.0)
-                    .color(palette(ui).text_secondary),
+                    .color(roles_ctx(ui.ctx()).on_surface_variant),
             );
         }
         ui.add_space(10.0);
@@ -4490,7 +4975,7 @@ impl KordwinUi {
             ui.label(
                 egui::RichText::new(st_label)
                     .size(12.0)
-                    .color(palette(ui).text),
+                    .color(roles_ctx(ui.ctx()).on_surface),
             );
         });
     }
@@ -4522,7 +5007,8 @@ impl KordwinUi {
                         this.cover_ui(ui, track.thumb_url.as_deref(), ThumbSize::W544, 300.0);
                         ui.heading(&track.title);
                         ui.label(
-                            egui::RichText::new(&track.artists).color(palette(ui).text_secondary),
+                            egui::RichText::new(&track.artists)
+                                .color(roles_ctx(ui.ctx()).on_surface_variant),
                         );
                     }
                 });
@@ -4622,7 +5108,7 @@ impl KordwinUi {
                                         ui.label(
                                             egui::RichText::new(t(Key::LyricsLoading))
                                                 .size(12.0)
-                                                .color(palette(ui).text_secondary),
+                                                .color(roles_ctx(ui.ctx()).on_surface_variant),
                                         );
                                     } else if let Some(text) = this2.lyrics.clone() {
                                         egui::ScrollArea::vertical()
@@ -4661,7 +5147,7 @@ impl KordwinUi {
             ui.label(
                 egui::RichText::new(t(Key::NowPlayingQueueEmpty))
                     .size(12.0)
-                    .color(palette(ui).text_secondary),
+                    .color(roles_ctx(ui.ctx()).on_surface_variant),
             );
             return;
         }
@@ -4701,9 +5187,23 @@ impl KordwinUi {
         detail: Option<String>,
         retry: Option<RetryAction>,
     ) {
-        let retry_clicked = StateBlock::error(title, body, next, detail.as_deref())
-            .show(ui, |ui| {
-                retry.is_some() && ui.button(t(Key::HomeRetry)).clicked()
+        let reduced = self.theme.reduced_motion;
+        let retry_clicked =
+            StateBlock::error(title, body, next, detail.as_deref()).show(ui, |ui| {
+                if retry.is_none() {
+                    return false;
+                }
+                let resp = expressive_button(
+                    ui,
+                    egui::Id::new(("state_retry", title)),
+                    t(Key::HomeRetry),
+                    Some(Icon::Repeat),
+                    ButtonKind::Tonal,
+                    false,
+                    true,
+                    reduced,
+                );
+                Self::activated(ui, &resp)
             });
         if retry_clicked {
             match retry {
@@ -4728,7 +5228,7 @@ impl KordwinUi {
 
 fn placeholder_box(ui: &mut egui::Ui, dim: f32) {
     egui::Frame::new()
-        .fill(palette(ui).surface)
+        .fill(roles_ctx(ui.ctx()).surface_container)
         .corner_radius(8)
         .show(ui, |ui| {
             ui.allocate_ui_with_layout(
@@ -4738,7 +5238,7 @@ fn placeholder_box(ui: &mut egui::Ui, dim: f32) {
                     ui.add(egui::Label::new(
                         egui::RichText::new(t(Key::ImagePlaceholder))
                             .size(11.0)
-                            .color(palette(ui).text_secondary),
+                            .color(roles_ctx(ui.ctx()).on_surface_variant),
                     ));
                 },
             );

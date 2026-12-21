@@ -7,7 +7,7 @@ use kordwin_app::boot;
 use kordwin_app::shell::{Route, SettingsTab};
 use kordwin_app::ui::KordwinUi;
 use kordwin_engine::queue::{QueueOp, TrackRef};
-use kordwin_ui_kit::tokens::{lang, set_lang, Lang};
+use kordwin_ui_kit::{lang, set_lang, Lang};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -36,16 +36,9 @@ fn make_ui(dir: &Path) -> KordwinUi {
 }
 
 fn harness_for(ui: KordwinUi) -> Harness<'static, KordwinUi> {
-    let mut font_installed = false;
-    Harness::new_state(
-        move |ctx, u: &mut KordwinUi| {
-            if !font_installed {
-                font_installed = kordwin_ui_kit::fonts::install_cjk_font(ctx);
-            }
-            u.ui(ctx)
-        },
-        ui,
-    )
+    let h = Harness::new_state(|ctx, u: &mut KordwinUi| u.ui(ctx), ui);
+    kordwin_ui_kit::fonts::install_fonts(&h.ctx);
+    h
 }
 
 #[test]

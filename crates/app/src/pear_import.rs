@@ -505,7 +505,7 @@ mod tests {
                 "proxy": "socks5://127.0.0.1:1080",
                 "proxyBypass": "localhost,*.lan,<local>",
                 "theme": "light",
-                "reducedMotion": true,
+                "reducedMotion": true
             },
             "plugins": {"synced-lyrics": {"enabled": true}}
         }"#;
@@ -599,7 +599,7 @@ mod tests {
         // Unsupported proxy scheme / invalid URL / invalid theme / accent ignored.
         let p = parse_config_str(
             Path::new("x"),
-            r##"{"options":{"proxy":"ftp://127.0.0.1:21","theme":"mystery","accentColor":"#ff00ff"}}"##,
+            r##"{"options":{"proxy":"ftp://127.0.0.1:21","theme":"mystery","accentColor":"violet"}}"##,
         )
         .unwrap();
         assert!(p.proxy.is_none());

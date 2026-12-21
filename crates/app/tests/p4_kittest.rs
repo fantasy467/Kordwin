@@ -1,5 +1,5 @@
-//! P4-R1 kittest coverage (fully offline):
-//! - P4-A: four theme tiers switch + persist, glass degradation chain + tokens.
+//! P6-R2 kittest coverage (fully offline, migrated from P4):
+//! - M3E theme tiers (DynamicDark / DynamicLight / HighContrast) + ReducedMotion.
 //! - P4-B: immersive now-playing three states, lyrics visibility, queue, keyboard
 //!   full chain (search → play → next → settings), focus ring, `?` help + Esc.
 //! - D23-3: G2 screenshot defect regressions (①–⑦).
@@ -9,7 +9,7 @@ use kordwin_app::boot;
 use kordwin_app::shell::{Route, SettingsTab};
 use kordwin_app::ui::KordwinUi;
 use kordwin_engine::queue::{PlayerEvent, QueueOp, TrackRef};
-use kordwin_ui_kit::tokens::{FlatReason, GlassMode, ThemeId, ThemeState};
+use kordwin_ui_kit::theme::{roles_ctx, ThemeId, ThemeState};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -40,16 +40,9 @@ fn make_ui(dir: &Path) -> KordwinUi {
 }
 
 fn harness_for(ui: KordwinUi) -> Harness<'static, KordwinUi> {
-    let mut font_installed = false;
-    Harness::new_state(
-        move |ctx, u: &mut KordwinUi| {
-            if !font_installed {
-                font_installed = kordwin_ui_kit::fonts::install_cjk_font(ctx);
-            }
-            u.ui(ctx)
-        },
-        ui,
-    )
+    let h = Harness::new_state(|ctx, u: &mut KordwinUi| u.ui(ctx), ui);
+    kordwin_ui_kit::fonts::install_fonts(&h.ctx);
+    h
 }
 
 fn tr(id: &str) -> TrackRef {
@@ -76,55 +69,66 @@ fn wait_for(
 fn theme_four_tiers_switch_apply_and_persist() {
     let dir = temp_dir("theme");
     let mut ui = make_ui(&dir);
-    // new_headless defaults to ReducedMotion; this test toggles it explicitly.
-    ui.theme.reduced_motion = false;
-    assert_eq!(ui.theme.id, ThemeId::DarkGlass);
+    // new_headless defaults to ReducedMotion (instant end-states).
+    assert!(ui.theme.reduced_motion);
+    assert_eq!(ui.theme.id, ThemeId::DynamicDark);
     ui.state.navigate(Route::Settings(SettingsTab::Appearance));
     let mut harness = harness_for(ui);
     harness.run();
     for label in [
         "主题",
-        "深色玻璃",
-        "亮色",
+        "动态暗色",
+        "动态亮色",
         "高对比",
         "减少动态",
-        "启用玻璃效果",
+        "封面动态取色：从当前播放封面提取主色，切歌时全部色彩平滑过渡",
     ] {
         assert!(
             harness.query_by_label(label).is_some(),
             "missing UI label {label}"
         );
     }
-    // 亮色: palette switches immediately.
-    harness.get_by_label("亮色").click();
+    for gone in ["深色玻璃", "启用玻璃效果", "玻璃材质"] {
+        assert!(
+            harness.query_by_label(gone).is_none(),
+            "legacy glass UI label still present: {gone}"
+        );
+    }
+    // DynamicLight: M3E roles switch immediately after the effect spring settles.
+    harness.get_by_label("动态亮色").click();
     harness.run();
-    assert_eq!(harness.state().theme.id, ThemeId::Light);
-    assert_eq!(
-        harness.state().theme.palette(),
-        kordwin_ui_kit::tokens::Palette::light()
+    assert_eq!(harness.state().theme.id, ThemeId::DynamicLight);
+    let roles = roles_ctx(&harness.ctx);
+    assert_eq!(roles, harness.state().theme.roles_for_default_seed());
+    assert!(
+        kordwin_ui_kit::theme::contrast_pairs(&roles)
+            .iter()
+            .all(|(_, c)| *c >= 4.5),
+        "DynamicLight roles must stay >=4.5:1"
     );
-    // 高对比.
+    // HighContrast (tonal, not pure black).
     harness.get_by_label("高对比").click();
     harness.run();
     assert_eq!(harness.state().theme.id, ThemeId::HighContrast);
-    assert_eq!(
-        harness.state().theme.palette(),
-        kordwin_ui_kit::tokens::Palette::high_contrast()
-    );
-    // ReducedMotion overlay stacks on top of the tier.
+    let hc = roles_ctx(&harness.ctx);
+    assert_eq!(hc, harness.state().theme.roles_for_default_seed());
+    assert_ne!(hc.surface, egui::Color32::BLACK);
+    // ReducedMotion overlay toggles orthogonally (off then back on).
+    harness.get_by_label("减少动态").click();
+    harness.step();
+    assert!(!harness.state().theme.reduced_motion);
     harness.get_by_label("减少动态").click();
     harness.run();
     assert!(harness.state().theme.reduced_motion);
-    assert_eq!(harness.state().theme.motion_scale(), 0.0);
-    // Back to Light and persist check via Store (no second instance lock).
-    harness.get_by_label("亮色").click();
+    // Back to DynamicLight and persist check via Store (no second instance lock).
+    harness.get_by_label("动态亮色").click();
     harness.run();
     let db = dir.join("kordwin.db");
     let steps = wait_for(&mut harness, 200, |_| {
         kordwin_store::Store::open(&db)
             .ok()
             .and_then(|s| s.get(boot::THEME_STATE_KEY).ok().flatten())
-            .map(|raw| raw.contains("Light") && raw.contains("\"reduced_motion\":true"))
+            .map(|raw| raw.contains("DynamicLight") && raw.contains("\"reduced_motion\":true"))
             .unwrap_or(false)
     });
     let raw = kordwin_store::Store::open(&db)
@@ -133,7 +137,7 @@ fn theme_four_tiers_switch_apply_and_persist() {
         .unwrap()
         .expect("theme.state persisted");
     assert!(
-        raw.contains("Light") && raw.contains("\"reduced_motion\":true"),
+        raw.contains("DynamicLight") && raw.contains("\"reduced_motion\":true"),
         "raw={raw}"
     );
     println!("P4A_THEME switch=PASS persist=PASS steps={steps} raw={raw}");
@@ -148,16 +152,15 @@ fn theme_four_tiers_switch_apply_and_persist() {
         s.set(
             boot::THEME_STATE_KEY,
             &ThemeState {
-                id: ThemeId::Light,
+                id: ThemeId::DynamicLight,
                 reduced_motion: true,
-                glass_disabled: false,
             }
             .to_store_json(),
         )
         .unwrap();
     }
     let b = boot::boot(dir.clone());
-    assert_eq!(b.theme_state.id, ThemeId::Light);
+    assert_eq!(b.theme_state.id, ThemeId::DynamicLight);
     assert!(b.theme_state.reduced_motion);
     println!("P4A_THEME reboot_restore=PASS id={:?}", b.theme_state.id);
     let _ = std::fs::remove_dir_all(&dir);
@@ -165,12 +168,10 @@ fn theme_four_tiers_switch_apply_and_persist() {
 
 #[test]
 fn glass_degrade_chain_and_tokens_kittest() {
-    let dir = temp_dir("glass");
+    // Renamed semantics in P6-R2: glass has been removed at source level; the
+    // M3E tonal surface ladder + ReducedMotion instant end-state replace it.
+    let dir = temp_dir("m3e");
     let mut ui = make_ui(&dir);
-    // Headless kittest (no wgpu render state) behaves like a software adapter.
-    assert!(ui.glass_adapter_software);
-    assert_eq!(ui.flat_reason(), FlatReason::SoftwareAdapter);
-    assert!(!ui.glass_active());
     ui.player
         .handle_op(QueueOp::Enqueue(vec![tr("a"), tr("b")]))
         .unwrap();
@@ -183,51 +184,49 @@ fn glass_degrade_chain_and_tokens_kittest() {
     for _ in 0..4 {
         harness.step();
     }
-    // Degraded path renders the flat now-playing page with content intact.
-    assert!(!harness.state().glass_active());
     assert!(harness.query_by_label("曲目 a").is_some());
     assert!(harness.query_by_label("播放/暂停").is_some());
-    // Force-on + simulated GPU ready → glass active path (token uniforms).
-    harness.state_mut().glass_adapter_software = false;
-    harness.state_mut().glass_mode = GlassMode::On;
-    harness.state_mut().glass_ready = true;
-    assert!(harness.state().glass_active());
-    harness.step();
-    assert_eq!(harness.state().flat_reason(), FlatReason::None);
-    // User off → flat.
-    harness.state_mut().theme.glass_disabled = true;
-    assert_eq!(harness.state().flat_reason(), FlatReason::UserOff);
-    // High contrast → flat by design.
-    harness.state_mut().theme.glass_disabled = false;
-    harness.state_mut().theme.id = ThemeId::HighContrast;
-    assert_eq!(harness.state().flat_reason(), FlatReason::HighContrast);
-    // Back to DarkGlass: params come from tokens (18px / 0.55), Light 0.35.
-    harness.state_mut().theme.id = ThemeId::DarkGlass;
-    let g = harness.state().theme.glass_params();
-    assert_eq!(g.blur_radius_px, 18.0);
-    // R1 补正: opacity tokens raised to meet worst-case glass-composite AA.
-    assert!((g.opacity - 0.96).abs() < 1e-6);
-    let light = ThemeState {
-        id: ThemeId::Light,
-        ..Default::default()
-    };
-    assert!((light.glass_params().opacity - 0.72).abs() < 1e-6);
-    // Real degraded status after software probe (ready=false, auto mode).
-    harness.state_mut().glass_ready = false;
-    harness.state_mut().glass_mode = GlassMode::Auto;
-    assert_eq!(harness.state().flat_reason(), FlatReason::SoftwareAdapter);
+    // Pure tonal ladder in DynamicDark (ascending container tones, no #000000).
+    let dark = roles_ctx(&harness.ctx);
+    let lum = |c: egui::Color32| kordwin_ui_kit::color::relative_luminance(c);
+    assert!(lum(dark.surface_container_lowest) < lum(dark.surface_container_low));
+    assert!(lum(dark.surface_container_low) < lum(dark.surface_container));
+    assert!(lum(dark.surface_container) < lum(dark.surface_container_high));
+    assert!(lum(dark.surface_container_high) < lum(dark.surface_container_highest));
+    assert_ne!(dark.surface, egui::Color32::BLACK);
+    // Appearance shows the new M3E controls and no glass toggle/degrade copy.
     harness
         .state_mut()
         .state
         .navigate(Route::Settings(SettingsTab::Appearance));
     harness.run_steps(8);
-    assert!(
-        harness.query_by_label_contains("已降级").is_some(),
-        "appearance shows degraded status"
+    assert!(harness.query_by_label("动态暗色").is_some());
+    assert!(harness.query_by_label_contains("已降级").is_none());
+    assert!(harness.query_by_label("启用玻璃效果").is_none());
+    // ReducedMotion switches theme/roles instantly (no intermediate frame).
+    let mut rm_ui = make_ui(&dir);
+    rm_ui.theme.reduced_motion = false;
+    rm_ui.theme.id = ThemeId::DynamicDark;
+    let mut rm_h = harness_for(rm_ui);
+    rm_h.run_steps(8);
+    let before = roles_ctx(&rm_h.ctx);
+    rm_h.state_mut().theme = ThemeState {
+        id: ThemeId::DynamicLight,
+        reduced_motion: true,
+    };
+    rm_h.step();
+    let after = roles_ctx(&rm_h.ctx);
+    assert_ne!(before.surface, after.surface);
+    assert_eq!(
+        after,
+        ThemeState {
+            id: ThemeId::DynamicLight,
+            reduced_motion: true
+        }
+        .roles_for_default_seed()
     );
-    println!(
-        "P4A_GLASS degrade_software=flat forced_on=on user_off=flat hc=flat tokens=18px/0.96/0.72 PASS"
-    );
+    println!("P4A_M3E tonal_ladder=PASS no_glass_ui=PASS reduced_motion_instant=PASS");
+    drop(rm_h);
     drop(harness);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -449,19 +448,15 @@ fn focus_ring_is_visible_on_focused_widget() {
     // Pure style assertion: focused widgets resolve to `active` visuals whose
     // bg_stroke is a ≥2px focus_ring stroke (P4-B accessibility).
     let ctx = egui::Context::default();
-    kordwin_ui_kit::tokens::set_theme(
-        &ctx,
-        ThemeState {
-            id: ThemeId::Light,
-            ..Default::default()
-        },
-    );
+    let state = ThemeState {
+        id: ThemeId::DynamicLight,
+        reduced_motion: true,
+    };
+    kordwin_ui_kit::theme::set_theme(&ctx, state);
+    let roles = state.roles_for_default_seed();
     let v = &ctx.style().visuals;
     assert!(v.widgets.active.bg_stroke.width >= 2.0);
-    assert_eq!(
-        v.widgets.active.bg_stroke.color,
-        kordwin_ui_kit::tokens::Palette::light().focus_ring
-    );
+    assert_eq!(v.widgets.active.bg_stroke.color, roles.focus_ring);
     assert!(v.selection.stroke.width >= 2.0);
 
     // kittest: a focused button reports focused state and draws (snapshot).
@@ -489,8 +484,8 @@ fn d23_3_defects_regressions_home() {
     harness.run();
     // ① 左下角版本/阶段标签：当前阶段 + 构建标识，不再是 P1。
     let ver = kordwin_app::version_label();
-    assert_eq!(kordwin_app::APP_STAGE, "P5-R4");
-    assert!(ver.starts_with("Kordwin v0.1.0 · P5-R4 · "), "ver={ver}");
+    assert_eq!(kordwin_app::APP_STAGE, "P6-R2");
+    assert!(ver.starts_with("Kordwin v0.1.0 · P6-R2 · "), "ver={ver}");
     let hash = ver.rsplit(" · ").next().unwrap_or("");
     assert!(
         hash.len() >= 7 && hash.chars().all(|c| c.is_ascii_hexdigit()),
@@ -630,8 +625,8 @@ fn snapshot_p4_states() {
     let dir = temp_dir("snap-appearance");
     let mut ui = make_ui(&dir);
     ui.theme = ThemeState {
-        id: ThemeId::Light,
-        ..Default::default()
+        id: ThemeId::DynamicLight,
+        reduced_motion: true,
     };
     ui.state.navigate(Route::Settings(SettingsTab::Appearance));
     let mut harness = harness_for(ui);
@@ -645,7 +640,7 @@ fn snapshot_p4_states() {
     let mut ui = make_ui(&dir);
     ui.theme = ThemeState {
         id: ThemeId::HighContrast,
-        ..Default::default()
+        reduced_motion: true,
     };
     ui.player
         .handle_op(QueueOp::Enqueue(vec![tr("v1"), tr("v2")]))

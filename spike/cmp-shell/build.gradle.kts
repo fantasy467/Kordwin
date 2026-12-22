@@ -47,6 +47,10 @@ compose.desktop {
         }
         buildTypes {
             release {
+                // Isolate the AOT on/off comparison: release build type otherwise enables ProGuard.
+                proguard {
+                    isEnabled = false
+                }
                 aot {
                     mode = if (providers.gradleProperty("spikeAot").orNull == "off") {
                         AotMode.None

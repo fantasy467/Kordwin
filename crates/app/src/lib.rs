@@ -14,7 +14,7 @@ pub mod ui;
 pub mod update;
 
 /// Current development stage shown in the sidebar / About (D23-3①).
-pub const APP_STAGE: &str = "P8-R1";
+pub const APP_STAGE: &str = "P8-R2a";
 
 /// Real build identifier baked in by `build.rs` (short git hash or
 /// `KORDWIN_BUILD_ID` override at build time; never the snapshot pin).

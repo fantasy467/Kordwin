@@ -7,20 +7,21 @@
 //! The service reuses existing boot/store/proxy/ytm-api/ytm-auth/engine/Rust
 //! player bridge logic — no mock/fixture fallback exists in production.
 
+use crate::form::{ManualKind, NetworkForm};
 use crate::player::RealBridgeBackend;
 use kordwin_core::cred::CredStore;
 use kordwin_core::events::EventBus;
 use kordwin_engine::controller::PlayerController;
 use kordwin_engine::queue::{QueueOp, QueueState, RepeatMode, TrackRef};
 use kordwin_proxy::runtime::ProxyRuntime;
-use kordwin_proxy::{Egress, EgressManager, ProxyConfig, ProxyMode};
+use kordwin_proxy::{Egress, EgressManager, ProxyConfig, ProxyMode, Rule, RuleAction};
 use kordwin_store::Store;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use ytm_api::image_cache::{cache_key, url_host_for_log, ImageCache, ThumbSize};
 use ytm_api::{ApiError, ClientConfig, LibraryPage, SearchResults, TrackItem, YtmClient};
 
@@ -152,8 +153,9 @@ pub struct SidecarService {
     volume: Mutex<f32>,
     muted: AtomicBool,
     login_open: AtomicBool,
+    proxy_cfg: Mutex<ProxyConfig>,
     _instance_lock: Option<kordwin_core::instance::InstanceLock>,
-    _creds: Arc<dyn CredStore>,
+    creds: Arc<dyn CredStore>,
 }
 
 impl SidecarService {
@@ -167,9 +169,13 @@ impl SidecarService {
         writer: Arc<ProtocolWriter>,
     ) -> anyhow::Result<Arc<Self>> {
         // Keep log initialization in boot(); stdout is never used for logging.
-        let boot = crate::boot::boot(data_dir.clone());
+        // P8-R2a: dedicated CMP lock (`kordwin-cmp.lock`) so a legacy egui
+        // instance holding `instance.lock` cannot block the new UI.
+        let boot = crate::boot::boot_cmp_sidecar(data_dir.clone());
         if boot.instance_lock.is_none() {
-            anyhow::bail!("another Kordwin instance is already running");
+            anyhow::bail!(
+                "another Kordwin CMP instance is already running (lock=kordwin-cmp.lock)"
+            );
         }
         let creds: Arc<dyn CredStore> =
             Arc::from(kordwin_platform_win::default_cred_store(&data_dir));
@@ -177,6 +183,7 @@ impl SidecarService {
         let handle = runtime.handle();
         let system = kordwin_platform_win::system_proxy_snapshot();
         let initial_cfg = boot.proxy_doc.proxy.clone();
+        let proxy_cfg = Mutex::new(initial_cfg.clone());
         let egress = Egress::build(initial_cfg.clone(), creds.as_ref(), system.clone(), 1)
             .unwrap_or_else(|e| {
                 log::warn!(
@@ -189,7 +196,8 @@ impl SidecarService {
         if initial_cfg.mode != ProxyMode::Direct {
             let _guard = handle.enter();
             if let Err(e) = manager.apply(initial_cfg.clone(), creds.as_ref()) {
-                log::warn!("sidecar initial proxy apply failed: {e}");
+                let safe = crate::crash::sanitize_line(&format!("{e:#}"), true);
+                log::warn!("sidecar initial proxy apply failed detail={safe}");
             }
         }
         let store = boot.store.clone();
@@ -244,8 +252,9 @@ impl SidecarService {
             volume: Mutex::new(0.8),
             muted: AtomicBool::new(false),
             login_open: AtomicBool::new(false),
+            proxy_cfg,
             _instance_lock: boot.instance_lock,
-            _creds: creds,
+            creds,
         });
         // Start from a clean queue volume matching the existing UI default.
         if let Ok(mut p) = svc.player.lock() {
@@ -515,12 +524,18 @@ impl SidecarService {
                 "logs": {
                     "kordwin": self.data_dir.join("logs").join("kordwin.log").to_string_lossy(),
                     "bridge": self.data_dir.join("logs").join("bridge.log").to_string_lossy(),
+                    "cmp_ui": self.data_dir.join("logs").join("cmp-ui.log").to_string_lossy(),
+                    "sidecar_stderr": self.data_dir.join("logs").join("sidecar-stderr.log").to_string_lossy(),
+                    "dir": self.data_dir.join("logs").to_string_lossy(),
                 },
-                "capabilities": ["auth","library","cover","search","detail","home","explore","playback","diag","self_test"]
+                "capabilities": ["auth","library","cover","search","detail","home","explore","playback","proxy","diag","diag_open_folder","self_test"]
             })),
             "app.ping" => Ok(json!({"ok": true})),
             "auth.status" => Ok(json!({"state": self.auth_state().as_str()})),
             "auth.login_open" => self.method_login_open(),
+            "proxy.get" => self.method_proxy_get(),
+            "proxy.set" => self.method_proxy_set(params),
+            "proxy.test" => self.method_proxy_test(),
             "library.get" => self.method_library_get(),
             "media.cover" => self.method_media_cover(params),
             "search.query" => self.method_search(params),
@@ -566,8 +581,202 @@ impl SidecarService {
             }
             "playback.get_state" => Ok(self.playback_state_json()),
             "diag.export" => self.method_diag_export(),
+            "diag.open_folder" => self.method_diag_open_folder(params),
             other => Err(RpcError::new(-32601, format!("method_not_found:{other}"))),
         }
+    }
+
+    fn proxy_view_json(&self, cfg: &ProxyConfig) -> Value {
+        let form = NetworkForm::from_config(cfg, self.creds.as_ref());
+        let mode = match cfg.mode {
+            ProxyMode::Direct => "direct",
+            ProxyMode::System => "system",
+            ProxyMode::Manual => "manual",
+        };
+        let scheme = match form.kind {
+            ManualKind::Socks5 => "socks5",
+            ManualKind::Http => "http",
+            ManualKind::Https => "https",
+        };
+        let rules: Vec<Value> = cfg
+            .rules
+            .iter()
+            .map(|r| {
+                json!({
+                    "pattern": r.pattern,
+                    "action": if r.action == RuleAction::Direct { "direct" } else { "proxy" }
+                })
+            })
+            .collect();
+        let port = if form.port.trim().is_empty() {
+            None
+        } else {
+            form.port.trim().parse::<u16>().ok()
+        };
+        let relay_ready = self.manager.relay_addr().is_some();
+        // Never include a full proxy URL (even without userinfo) in IPC/logs.
+        let summary =
+            format!(
+            "mode={mode} scheme={scheme} host={} port={} auth={} rules={} timeoutMs={} relay={}",
+            if form.host.is_empty() { "(none)" } else { form.host.as_str() },
+            port.map(|p| p.to_string()).unwrap_or_else(|| "(none)".to_string()),
+            if cfg.auth.is_some() { "credstore" } else { "(none)" },
+            cfg.rules.len(),
+            cfg.timeout_ms,
+            if relay_ready { "ready" } else { "off" }
+        );
+        json!({
+            "mode": mode,
+            "display_mode": if !cfg.rules.is_empty() { "rule" } else { mode },
+            "scheme": scheme,
+            "host": form.host,
+            "port": port,
+            "username": form.username,
+            "has_password": cfg.auth.is_some(),
+            "auth_on": form.auth_on,
+            "rules": rules,
+            "timeout_ms": cfg.timeout_ms,
+            "summary": summary,
+            "relay_ready": relay_ready,
+        })
+    }
+
+    fn method_proxy_get(&self) -> Result<Value, RpcError> {
+        let cfg = self.proxy_cfg.lock().unwrap().clone();
+        Ok(self.proxy_view_json(&cfg))
+    }
+
+    fn method_proxy_set(&self, params: &Value) -> Result<Value, RpcError> {
+        let current = self.proxy_cfg.lock().unwrap().clone();
+        let mut form = NetworkForm::from_config(&current, self.creds.as_ref());
+        let existing_auth = current.auth.clone();
+        if let Some(mode) = params.get("mode").and_then(Value::as_str) {
+            form.mode = match mode {
+                "direct" => ProxyMode::Direct,
+                "system" => ProxyMode::System,
+                "manual" => ProxyMode::Manual,
+                // `rule` is a UI grouping only: rules live on manual/system configs.
+                "rule" => {
+                    if current.mode == ProxyMode::Direct {
+                        ProxyMode::Manual
+                    } else {
+                        current.mode
+                    }
+                }
+                _ => return Err(RpcError::new(-32602, "invalid_params:mode")),
+            };
+        }
+        if let Some(scheme) = params.get("scheme").and_then(Value::as_str) {
+            form.kind = ManualKind::from_scheme(scheme);
+        }
+        if let Some(host) = params.get("host").and_then(Value::as_str) {
+            form.host = host.trim().to_string();
+        }
+        if let Some(port) = params.get("port") {
+            let port_s = match port {
+                Value::String(x) => x.trim().to_string(),
+                Value::Number(n) => n.as_u64().map(|v| v.to_string()).unwrap_or_default(),
+                _ => return Err(RpcError::new(-32602, "invalid_params:port")),
+            };
+            form.port = port_s;
+        }
+        if let Some(username) = params.get("username").and_then(Value::as_str) {
+            form.username = username.trim().to_string();
+        }
+        if let Some(password) = params.get("password").and_then(Value::as_str) {
+            // Empty password means "keep the saved credential".
+            if !password.is_empty() {
+                form.password = password.to_string();
+            }
+        }
+        if let Some(auth_on) = params.get("auth_on").and_then(Value::as_bool) {
+            form.auth_on = auth_on;
+        } else if params.get("username").is_some() || !form.password.is_empty() {
+            form.auth_on = !form.username.trim().is_empty() || !form.password.is_empty();
+        }
+        if let Some(rules) = params.get("rules").and_then(Value::as_array) {
+            let mut next = Vec::new();
+            for r in rules {
+                let pattern = r
+                    .get("pattern")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .ok_or_else(|| RpcError::new(-32602, "invalid_params:rules"))?;
+                let action = match r.get("action").and_then(Value::as_str).unwrap_or("proxy") {
+                    "direct" => RuleAction::Direct,
+                    "proxy" => RuleAction::Proxy,
+                    _ => return Err(RpcError::new(-32602, "invalid_params:rules")),
+                };
+                next.push(Rule {
+                    pattern: pattern.to_string(),
+                    action,
+                });
+            }
+            form.rules = next;
+        }
+        let cfg = form
+            .build_config(existing_auth, self.creds.as_ref())
+            .map_err(|e| RpcError::new(-32602, format!("invalid_proxy_config:{}", e.message)))?;
+        let Some(store) = &self.store else {
+            return Err(RpcError::new(-32005, "store_unavailable"));
+        };
+        {
+            let _guard = self.handle.enter();
+            self.manager
+                .apply(cfg.clone(), self.creds.as_ref())
+                .map_err(|e| {
+                    let safe = crate::crash::sanitize_line(&format!("{e:#}"), true);
+                    log::warn!("sidecar proxy apply failed detail={safe}");
+                    RpcError::new(-32011, format!("proxy_apply_failed:{safe}"))
+                })?;
+        }
+        crate::boot::save_proxy_doc(store, &kordwin_proxy::ProxyConfigDoc::new(cfg.clone()))
+            .map_err(|e| {
+                let safe = crate::crash::sanitize_line(&format!("{e:#}"), true);
+                log::warn!("sidecar proxy save failed detail={safe}");
+                RpcError::new(-32012, format!("proxy_save_failed:{safe}"))
+            })?;
+        *self.proxy_cfg.lock().unwrap() = cfg.clone();
+        log::info!(
+            "sidecar proxy saved: mode={:?} rules={} auth={} relay_ready={}",
+            cfg.mode,
+            cfg.rules.len(),
+            cfg.auth.is_some(),
+            self.manager.relay_addr().is_some()
+        );
+        Ok(self.proxy_view_json(&cfg))
+    }
+
+    fn method_proxy_test(&self) -> Result<Value, RpcError> {
+        let cfg = self.proxy_cfg.lock().unwrap().clone();
+        let started = Instant::now();
+        let report = self
+            .handle
+            .block_on(self.manager.run_diagnostics(cfg.timeout_ms));
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let targets: Vec<Value> = report
+            .targets
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.name,
+                    "ok": t.ok,
+                    "host": t.host,
+                    "via_proxy": t.via_proxy,
+                    "total_ms": t.total_ms,
+                    "http_status": t.http_status,
+                    "failure": t.failure.map(|f| f.code()),
+                    "reason": t.reason_zh,
+                    "suggestion": t.suggestion_zh,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "ok": report.all_ok(),
+            "elapsed_ms": elapsed_ms,
+            "targets": targets,
+        }))
     }
 
     fn method_login_open(self: &Arc<Self>) -> Result<Value, RpcError> {
@@ -1006,6 +1215,44 @@ impl SidecarService {
         Ok(self.playback_state_json())
     }
 
+    fn method_diag_open_folder(&self, params: &Value) -> Result<Value, RpcError> {
+        let raw = params
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| RpcError::new(-32602, "invalid_params:path"))?;
+        let canon_data = std::fs::canonicalize(&self.data_dir)
+            .map_err(|_| RpcError::new(-32005, "data_dir_unavailable"))?;
+        let target =
+            std::fs::canonicalize(raw).map_err(|_| RpcError::new(-32602, "path_not_found"))?;
+        if !target.starts_with(&canon_data) {
+            return Err(RpcError::new(-32602, "path_outside_data_dir"));
+        }
+        // Windows canonicalize returns a \\?\ extended-length path; explorer.exe
+        // /select requires the normal drive path without the \\?\ prefix.
+        #[cfg(target_os = "windows")]
+        let open_target = {
+            let s = target.to_string_lossy().to_string();
+            let normal = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                format!(r"\\{rest}")
+            } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+                rest.to_string()
+            } else {
+                s
+            };
+            PathBuf::from(normal)
+        };
+        #[cfg(not(target_os = "windows"))]
+        let open_target = target.clone();
+        open_in_file_manager(&open_target)
+            .map(|_| json!({"ok": true, "path": open_target.to_string_lossy()}))
+            .map_err(|e| {
+                log::warn!("sidecar open folder failed kind={e}");
+                RpcError::new(-32041, format!("open_folder_failed:{e}"))
+            })
+    }
+
     fn method_diag_export(&self) -> Result<Value, RpcError> {
         let out = crate::diag::default_export_path(&self.data_dir);
         match crate::diag::export_diagnostics(&self.data_dir, &out, None) {
@@ -1034,6 +1281,60 @@ impl SidecarService {
     /// Background tick: poll backend events and push throttled playback.state notifications.
     pub fn tick_notifications(&self) {
         self.notify_playback_state();
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn explorer_select_arg(path: &std::path::Path) -> String {
+    format!("/select,\"{}\"", path.display())
+}
+
+/// Open a file's containing folder in the OS file manager. Windows selects
+/// the file via `explorer.exe` raw_arg `/select,"<path>"`; directories are
+/// opened directly. Non-Windows uses xdg-open on the parent folder.
+fn open_in_file_manager(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let file = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let arg = if path.is_dir() {
+            format!("\"{}\"", path.display())
+        } else {
+            explorer_select_arg(path)
+        };
+        match std::process::Command::new("explorer.exe")
+            .raw_arg(&arg)
+            .status()
+        {
+            Ok(st) => {
+                log::info!("explorer open exit={:?} file={file}", st.code());
+                Ok(())
+            }
+            Err(e) => {
+                log::warn!("explorer open failed kind={:?} file={file}", e.kind());
+                Err(e.to_string())
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let dir = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        };
+        let st = std::process::Command::new("xdg-open")
+            .arg(dir)
+            .status()
+            .map_err(|e| e.to_string())?;
+        if st.success() {
+            Ok(())
+        } else {
+            Err(format!("xdg-open exit code {}", st.code().unwrap_or(-1)))
+        }
     }
 }
 
@@ -1255,7 +1556,7 @@ fn track_detail_json(t: &ytm_api::TrackDetail) -> Value {
 pub fn run(data_dir: PathBuf) -> anyhow::Result<()> {
     let svc = SidecarService::new(data_dir)?;
     log::info!(
-        "kordwin-sidecar starting stage={} build={} protocol={}",
+        "kordwin-sidecar starting stage={} build={} protocol={} lock=kordwin-cmp.lock",
         crate::APP_STAGE,
         crate::build_id(),
         PROTOCOL_VERSION
@@ -1444,5 +1745,132 @@ mod tests {
             "lh3.googleusercontent.com"
         ));
         println!("SIDECAR_COVER_HOST gstatic_append=false lh3_append=true PASS");
+    }
+
+    #[test]
+    fn cmp_lock_ignores_legacy_lock_and_rejects_second_cmp() {
+        let dir = temp_dir("cmp-lock");
+        // Simulate a legacy egui instance still holding `instance.lock`.
+        let legacy = kordwin_core::instance::acquire(&dir)
+            .unwrap()
+            .expect("legacy lock");
+        let writer = Arc::new(ProtocolWriter::buffer());
+        let service = SidecarService::new_with_writer(dir.clone(), writer.clone())
+            .expect("cmp sidecar must start while legacy lock is held");
+        let hello =
+            service.dispatch(&json!({"jsonrpc":"2.0","id":1,"method":"app.hello","params":{}}));
+        assert_eq!(hello["result"]["stage"], crate::APP_STAGE);
+        let second =
+            SidecarService::new_with_writer(dir.clone(), Arc::new(ProtocolWriter::buffer()));
+        let err = match second {
+            Ok(_) => panic!("second CMP instance must be refused"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("kordwin-cmp.lock"), "unexpected error: {err}");
+        drop(service);
+        let third =
+            SidecarService::new_with_writer(dir.clone(), Arc::new(ProtocolWriter::buffer()));
+        assert!(third.is_ok(), "lock must be released on drop");
+        drop(third);
+        drop(legacy);
+        let _ = std::fs::remove_dir_all(dir);
+        println!("SIDECAR_LOCK legacy_held_ok=true second_cmp_refused=true release_ok=true PASS");
+    }
+
+    #[test]
+    fn proxy_get_set_echoes_config_and_never_leaks_password() {
+        let (service, _writer, dir) = svc("proxy");
+        let before = service.dispatch(&json!({"jsonrpc":"2.0","id":1,"method":"proxy.get"}));
+        assert_eq!(before["result"]["mode"], "direct");
+        assert_eq!(before["result"]["has_password"], false);
+        let secret = "SuperSecretProxyPw_42";
+        let set = service.dispatch(&json!({
+            "jsonrpc":"2.0","id":2,"method":"proxy.set",
+            "params":{
+                "mode":"manual","scheme":"socks5","host":"127.0.0.1","port":1080,
+                "username":"alice","password":secret,
+                "rules":[{"pattern":"*.local.test","action":"direct"}]
+            }
+        }));
+        assert!(set.get("error").is_none(), "proxy.set failed: {set}");
+        let r = &set["result"];
+        assert_eq!(r["mode"], "manual");
+        assert_eq!(r["display_mode"], "rule");
+        assert_eq!(r["host"], "127.0.0.1");
+        assert_eq!(r["port"], 1080);
+        assert_eq!(r["username"], "alice");
+        assert_eq!(r["has_password"], true);
+        assert_eq!(r["rules"].as_array().unwrap().len(), 1);
+        let text = set.to_string();
+        assert!(
+            !text.contains(secret),
+            "password leaked in proxy.set result"
+        );
+        assert!(!text.contains("127.0.0.1:1080"), "proxy url leaked");
+        // Saved to store + credential kept when password is omitted/empty.
+        let set2 = service.dispatch(&json!({
+            "jsonrpc":"2.0","id":3,"method":"proxy.set",
+            "params":{"mode":"manual","scheme":"socks5","host":"127.0.0.1","port":1081,"username":"alice","password":""}
+        }));
+        assert!(
+            set2.get("error").is_none(),
+            "second proxy.set failed: {set2}"
+        );
+        assert_eq!(set2["result"]["port"], 1081);
+        assert_eq!(set2["result"]["has_password"], true);
+        let saved = service
+            .creds
+            .get(kordwin_proxy::DEFAULT_CRED_TARGET)
+            .unwrap()
+            .unwrap_or_default();
+        assert!(saved.contains(secret), "saved credential must be preserved");
+        // Stored doc echoes via proxy.config.
+        let store = service.store.clone().unwrap();
+        let raw = store.get(crate::boot::PROXY_CONFIG_KEY).unwrap().unwrap();
+        let doc: kordwin_proxy::ProxyConfigDoc = serde_json::from_str(&raw).unwrap();
+        assert_eq!(doc.proxy.mode, ProxyMode::Manual);
+        assert!(
+            !raw.contains(secret),
+            "password must never be stored in proxy.config"
+        );
+        assert_eq!(
+            service.manager.generation(),
+            3,
+            "proxy.apply must switch egress twice"
+        );
+        let bad = service.dispatch(
+            &json!({"jsonrpc":"2.0","id":4,"method":"proxy.set","params":{"mode":"bogus"}}),
+        );
+        assert_eq!(bad["error"]["code"], -32602);
+        drop(service);
+        let _ = std::fs::remove_dir_all(dir);
+        println!("SIDECAR_PROXY get_echo=true set_applied=true password_leaked=false rules=1 PASS");
+    }
+
+    #[test]
+    fn diag_open_folder_rejects_paths_outside_data_dir() {
+        let (service, _writer, dir) = svc("open-folder");
+        let bad = service.dispatch(&json!({
+            "jsonrpc":"2.0","id":1,"method":"diag.open_folder","params":{"path":"/etc/passwd"}
+        }));
+        assert_eq!(bad["error"]["code"], -32602);
+        let missing = service.dispatch(&json!({
+            "jsonrpc":"2.0","id":2,"method":"diag.open_folder","params":{"path": dir.join("logs/nope.zip").to_string_lossy()}
+        }));
+        assert_eq!(missing["error"]["code"], -32602);
+        drop(service);
+        let _ = std::fs::remove_dir_all(dir);
+        println!("SIDECAR_OPEN_FOLDER outside_rejected=true missing_rejected=true PASS");
+    }
+
+    #[test]
+    fn explorer_select_arg_quotes_path() {
+        let p = std::path::Path::new(r"C:\Users\tester\AppData\Local\Kordwin\diag-exports\a.zip");
+        let arg = explorer_select_arg(p);
+        assert_eq!(
+            arg,
+            r#"/select,"C:\Users\tester\AppData\Local\Kordwin\diag-exports\a.zip""#
+        );
+        println!("SIDECAR_EXPLORER_ARG raw_arg=/select,\"<path>\" quoted=true PASS");
     }
 }

@@ -65,3 +65,30 @@ compose.desktop {
         }
     }
 }
+
+// P8-R2a: place kordwin-sidecar.exe (plus README/licenses) next to Kordwin.exe
+// in the release app-image BEFORE jpackage builds MSI/EXE installers, so the
+// installed application contains the sidecar and can locate it from a spaced
+// install path like C:\Program Files\Kordwin.
+tasks.matching { it.name == "createReleaseDistributable" }.configureEach {
+    doLast {
+        val root = layout.buildDirectory.dir("compose/binaries/main-release/app").get().asFile
+        val appDir = if (File(root, "Kordwin.exe").isFile) root
+            else root.listFiles()?.firstOrNull { it.isDirectory && File(it, "Kordwin.exe").isFile }
+        if (appDir != null) {
+            val sidecar = project.file("sidecar-dist/kordwin-sidecar.exe")
+            if (sidecar.isFile) {
+                sidecar.copyTo(File(appDir, sidecar.name), overwrite = true)
+                println("SIDECAR_BUNDLED path=${File(appDir, sidecar.name).absolutePath}")
+            } else {
+                println("SIDECAR_BUNDLED skipped_missing=${sidecar.absolutePath}")
+            }
+            val rd = project.file("README.txt")
+            if (rd.isFile) rd.copyTo(File(appDir, "README.txt"), overwrite = true)
+            val lic = project.file("licenses")
+            if (lic.isDirectory) lic.copyRecursively(File(appDir, "licenses"), overwrite = true)
+        } else {
+            println("SIDECAR_BUNDLED app_image_not_found=${root.absolutePath}")
+        }
+    }
+}

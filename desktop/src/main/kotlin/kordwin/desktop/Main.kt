@@ -180,7 +180,8 @@ fun main(args: Array<String>) {
                     runCatching { captureWindow(win, File(cfg.windowsCapture!!)) }
                     exitApplication()
                 } else if (cfg.smoke) {
-                    delay(1800)
+                    // P8-R2a: allow sidecar spawn + hello handshake and log flush.
+                    delay(3500)
                     exitApplication()
                 }
             }

@@ -107,8 +107,51 @@ data class HelloInfo(
     val dataDir: String = "",
     val kordwinLog: String = "",
     val bridgeLog: String = "",
+    val cmpUiLog: String = "",
+    val sidecarStderrLog: String = "",
+    val logsDir: String = "",
     val capabilities: List<String> = emptyList(),
 )
+
+data class ProxyRule(val pattern: String = "", val action: String = "proxy")
+
+data class ProxyData(
+    val mode: String = "direct",
+    val displayMode: String = "direct",
+    val scheme: String = "socks5",
+    val host: String = "",
+    val port: Int? = null,
+    val username: String = "",
+    val hasPassword: Boolean = false,
+    val authOn: Boolean = false,
+    val rules: List<ProxyRule> = emptyList(),
+    val timeoutMs: Long = 8000,
+    val summary: String = "",
+    val relayReady: Boolean = false,
+) {
+    val isRuleMode: Boolean get() = rules.isNotEmpty() || displayMode == "rule"
+}
+
+data class DiagnosticTarget(
+    val name: String = "",
+    val ok: Boolean = false,
+    val host: String = "",
+    val viaProxy: Boolean = false,
+    val totalMs: Long = 0,
+    val httpStatus: Int? = null,
+    val failure: String? = null,
+    val reason: String = "",
+    val suggestion: String = "",
+)
+
+data class ProxyTestData(
+    val ok: Boolean = false,
+    val elapsedMs: Long = 0,
+    val targets: List<DiagnosticTarget> = emptyList(),
+)
+
+fun canStartLogin(connection: SidecarConnection, busy: Boolean): Boolean =
+    connection == SidecarConnection.CONNECTED && !busy
 
 data class Envelope(
     val id: JsonElement? = null,
@@ -225,9 +268,49 @@ object JsonCodec {
             dataDir = obj.str("data_dir") ?: "",
             kordwinLog = logs?.str("kordwin") ?: "",
             bridgeLog = logs?.str("bridge") ?: "",
+            cmpUiLog = logs?.str("cmp_ui") ?: "",
+            sidecarStderrLog = logs?.str("sidecar_stderr") ?: "",
+            logsDir = logs?.str("dir") ?: "",
             capabilities = (obj["capabilities"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.content } ?: emptyList(),
         )
     }
+
+    fun parseProxy(obj: JsonObject): ProxyData = ProxyData(
+        mode = obj.str("mode") ?: "direct",
+        displayMode = obj.str("display_mode") ?: obj.str("mode") ?: "direct",
+        scheme = obj.str("scheme") ?: "socks5",
+        host = obj.str("host") ?: "",
+        port = obj.int("port"),
+        username = obj.str("username") ?: "",
+        hasPassword = obj.bool("has_password") ?: false,
+        authOn = obj.bool("auth_on") ?: false,
+        rules = (obj["rules"] as? JsonArray)?.mapNotNull { el ->
+            (el as? JsonObject)?.let { r -> ProxyRule(r.str("pattern") ?: "", r.str("action") ?: "proxy") }
+        } ?: emptyList(),
+        timeoutMs = obj.long("timeout_ms") ?: 8000L,
+        summary = obj.str("summary") ?: "",
+        relayReady = obj.bool("relay_ready") ?: false,
+    )
+
+    fun parseProxyTest(obj: JsonObject): ProxyTestData = ProxyTestData(
+        ok = obj.bool("ok") ?: false,
+        elapsedMs = obj.long("elapsed_ms") ?: 0L,
+        targets = (obj["targets"] as? JsonArray)?.mapNotNull { el ->
+            (el as? JsonObject)?.let { t ->
+                DiagnosticTarget(
+                    name = t.str("name") ?: "",
+                    ok = t.bool("ok") ?: false,
+                    host = t.str("host") ?: "",
+                    viaProxy = t.bool("via_proxy") ?: false,
+                    totalMs = t.long("total_ms") ?: 0L,
+                    httpStatus = t.int("http_status"),
+                    failure = t.str("failure"),
+                    reason = t.str("reason") ?: "",
+                    suggestion = t.str("suggestion") ?: "",
+                )
+            }
+        } ?: emptyList(),
+    )
 }
 
 fun JsonObject.str(key: String): String? =

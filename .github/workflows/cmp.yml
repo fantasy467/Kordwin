@@ -73,7 +73,7 @@ jobs:
           HITS=$(strings -a "$EXE" | grep -Eic '本地登录 fixture|fixture_value|bridge-fixture|MockBackend::demo|dev-login-fixture' || true)
           echo "fixture_hits=$HITS"
           test "$HITS" = "0"
-          strings -a "$EXE" | grep -q "P8-R1"
+          strings -a "$EXE" | grep -q "P8-R2a"
           echo "head=$(git rev-parse --short=7 HEAD)"
 
       - name: Upload Windows sidecar
@@ -123,14 +123,28 @@ jobs:
           $sidecar = (Resolve-Path "desktop/sidecar-dist/kordwin-sidecar.exe").Path
           powershell -ExecutionPolicy Bypass -File "desktop/scripts/ci-package.ps1" -AppDir $appDir.FullName -SidecarExe $sidecar -OutDir "out" -Reports $reports
 
-      - name: Upload CMP R1 portable package and measurements
+      - name: Upload CMP R2a portable package (~96MB)
         uses: actions/upload-artifact@v4
         with:
-          name: kordwin-cmp-r1-windows
+          name: kordwin-cmp-r2a-portable
+          retention-days: 14
+          path: out/kordwin-cmp-r2a-win.zip
+          if-no-files-found: error
+
+      - name: Upload CMP R2a installer (~95MB)
+        uses: actions/upload-artifact@v4
+        with:
+          name: kordwin-cmp-r2a-installer
           retention-days: 14
           path: |
-            out/kordwin-cmp-win.zip
-            desktop/build/reports-cmp
-            desktop/build/compose/binaries/**/*.msi
-            desktop/build/compose/binaries/**/Kordwin-*.exe
+            out/kordwin-cmp-r2a-setup.exe
+            out/kordwin-cmp-r2a.msi
+          if-no-files-found: error
+
+      - name: Upload CMP R2a measurements and renders
+        uses: actions/upload-artifact@v4
+        with:
+          name: kordwin-cmp-r2a-reports
+          retention-days: 14
+          path: desktop/build/reports-cmp
           if-no-files-found: error

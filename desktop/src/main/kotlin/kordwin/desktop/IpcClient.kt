@@ -11,8 +11,11 @@ import java.io.File
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.nio.charset.StandardCharsets
+import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.Path
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -69,6 +72,7 @@ fun locateSidecar(override: Path? = null): Path? {
         Path.of(it).parent?.resolve(name)?.let { p -> candidates.add(p) }
     }
     System.getProperty("compose.application.resources.dir")?.takeIf { it.isNotBlank() }?.let {
+        candidates.add(Path.of(it).resolve(name))
         Path.of(it).parent?.resolve(name)?.let { p -> candidates.add(p) }
     }
     runCatching {
@@ -168,6 +172,15 @@ class WinJobObject {
     }
 }
 
+fun sanitizeLogLine(line: String): String {
+    val lower = line.lowercase()
+    val sensitive = listOf("cookie", "sapisid", "password", "passwd", "authorization", "secret", "token=", "apikey")
+    if (sensitive.any { lower.contains(it) }) return "<redacted: sensitive line>"
+    return line
+        .replace(Regex("""[a-zA-Z][a-zA-Z0-9+.-]*://\S+"""), "<redacted-url>")
+        .replace(Regex("""(?i)(proxy_addr|proxy_url|proxy_host|proxy_port)\s*[=:]\s*\S+"""), "<redacted-proxy>")
+}
+
 class SidecarClient(
     val dataDir: Path = defaultDataDir(),
     private val sidecarOverride: Path? = null,
@@ -179,6 +192,15 @@ class SidecarClient(
     val library = MutableStateFlow<LibraryData?>(null)
     val playback = MutableStateFlow(PlaybackState())
     val lastNotice = MutableStateFlow<String?>(null)
+    val failureDetail = MutableStateFlow<String?>(null)
+    val lastExitCode = MutableStateFlow<Int?>(null)
+    val stderrTail = MutableStateFlow<String?>(null)
+    val exePath = MutableStateFlow<String?>(null)
+    val cmpLogPath: Path get() = dataDir.resolve("logs").resolve("cmp-ui.log")
+    val stderrLogPath: Path get() = dataDir.resolve("logs").resolve("sidecar-stderr.log")
+    val logsDir: Path get() = dataDir.resolve("logs")
+    private val logLock = Any()
+    @Volatile private var stderrStartOffset = 0L
 
     private val nextId = AtomicLong(1)
     private val pending = ConcurrentHashMap<Long, CompletableDeferred<JsonObject>>()
@@ -207,38 +229,109 @@ class SidecarClient(
     /** Manual reconnect from Settings: resets the automatic restart budget. */
     fun reconnect() {
         if (stopping.get()) return
+        uiLog("INFO", "manual reconnect requested")
         restarts.set(0)
+        failureDetail.value = null
+        lastExitCode.value = null
+        stderrTail.value = null
         killCurrent()
         startAsync()
+    }
+
+    private fun uiLog(level: String, message: String) {
+        synchronized(logLock) {
+            runCatching {
+                Files.createDirectories(logsDir)
+                val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS").format(Date())
+                val safe = message.replace('\n', ' ').replace('\r', ' ')
+                cmpLogPath.toFile().appendText("$ts [$level] $safe\n", StandardCharsets.UTF_8)
+            }
+        }
+    }
+
+    private fun readStderrTail(maxLines: Int = 16, maxChars: Int = 1800): String {
+        val f = stderrLogPath.toFile()
+        if (!f.isFile) return ""
+        return runCatching {
+            RandomAccessFile(f, "r").use { raf ->
+                val start = stderrStartOffset.coerceAtMost(raf.length())
+                raf.seek(start)
+                val len = (raf.length() - start).coerceAtMost(64L * 1024L).toInt()
+                val bytes = ByteArray(len)
+                raf.readFully(bytes)
+                val lines = String(bytes, StandardCharsets.UTF_8).split('\n')
+                    .map { it.trimEnd('\r') }
+                    .filter { it.isNotBlank() }
+                    .map { sanitizeLogLine(it) }
+                    .takeLast(maxLines)
+                val joined = lines.joinToString(" | ")
+                if (joined.length > maxChars) joined.takeLast(maxChars) else joined
+            }
+        }.getOrDefault("")
     }
 
     private fun spawnAndHandshake(isRestart: Boolean): Boolean {
         val exe = locateSidecar(sidecarOverride)
         if (exe == null) {
             connection.value = SidecarConnection.NO_SIDECAR
+            failureDetail.value = "未找到 kordwin-sidecar 可执行文件 · 应用目录与当前工作目录均未发现 ${sidecarFileName()}"
             lastNotice.value = "未找到 kordwin-sidecar 可执行文件。下一步：重新安装完整包或检查应用目录。"
+            uiLog("ERROR", "sidecar executable missing data_dir=${dataDir.toAbsolutePath()}")
             return false
         }
+        exePath.value = exe.toAbsolutePath().toString()
         return try {
-            Files.createDirectories(dataDir.resolve("logs"))
-            stderrLog = dataDir.resolve("logs").resolve("sidecar-stderr.log").toFile()
+            Files.createDirectories(logsDir)
+            stderrLog = stderrLogPath.toFile()
+            stderrStartOffset = if (stderrLog!!.isFile) stderrLog!!.length() else 0L
             val pb = ProcessBuilder(exe.toAbsolutePath().toString(), "--data-dir", dataDir.toAbsolutePath().toString())
             pb.environment()["KORDWIN_DATA_DIR"] = dataDir.toAbsolutePath().toString()
             pb.redirectError(ProcessBuilder.Redirect.appendTo(stderrLog))
+            uiLog("INFO", "spawning sidecar exe=${exe.toAbsolutePath()} data_dir=${dataDir.toAbsolutePath()} stderr_log=$stderrLogPath restart=$isRestart")
             val p = pb.start()
             process = p
             job.assign(p)
+            uiLog("INFO", "spawned pid=${p.pid()} job_object=${job.active}")
             writer = BufferedWriter(OutputStreamWriter(p.outputStream, StandardCharsets.UTF_8))
             Thread({ readLoop(p) }, "kordwin-sidecar-stdout").apply { isDaemon = true }.start()
             val helloRes = callRaw("app.hello", buildJsonObject { }, 10_000)
-            hello.value = JsonCodec.parseHello(helloRes)
+            val info = JsonCodec.parseHello(helloRes)
+            hello.value = info
             connection.value = SidecarConnection.CONNECTED
             lastNotice.value = null
+            failureDetail.value = null
+            lastExitCode.value = null
+            stderrTail.value = null
+            uiLog("INFO", "hello ok pid=${p.pid()} stage=${info.stage} protocol=${info.protocolVersion} build=${info.buildId}")
             true
         } catch (e: Exception) {
             if (!stopping.get()) {
+                val p = process
+                val code = runCatching {
+                    when {
+                        p == null -> lastExitCode.value
+                        !p.isAlive -> p.exitValue()
+                        else -> null
+                    }
+                }.getOrNull() ?: lastExitCode.value
+                lastExitCode.value = code
+                val tail = readStderrTail()
+                stderrTail.value = tail
+                val reason = when {
+                    e.message?.contains("timeout:app.hello") == true -> "app.hello 握手超时（10 秒）"
+                    code != null -> "sidecar 进程提前退出（退出码 $code）"
+                    e.message?.contains("sidecar_disconnected") == true -> "sidecar 进程已退出"
+                    else -> e.message ?: "未知错误"
+                }
+                val detail = buildString {
+                    append("启动失败：$reason · 退出码=${code ?: "—"} · 日志=$cmpLogPath")
+                    if (!exePath.value.isNullOrBlank()) append(" · 程序=${exePath.value}")
+                    if (tail.isNotBlank()) append(" · stderr 尾部：$tail")
+                }
+                failureDetail.value = detail
                 connection.value = SidecarConnection.FAILED
-                lastNotice.value = "无法连接 Kordwin 后端：${e.message ?: "未知错误"}。下一步：检查安装目录或点击重连。"
+                lastNotice.value = "无法连接 Kordwin 后端：$reason。下一步：查看设置→后端与连接中的详情/日志，或点击重连。"
+                uiLog("ERROR", "spawn/hello failed reason=$reason exit_code=${code ?: -1} log=$cmpLogPath")
             }
             killCurrent()
             false
@@ -265,12 +358,27 @@ class SidecarClient(
             }
         } catch (_: Exception) {
         } finally {
-            if (process === p) {
+            val code = if (process === p) {
                 process = null
                 writer = null
+                runCatching { if (!p.isAlive) p.exitValue() else null }.getOrNull()
+            } else {
+                null
+            }
+            if (!stopping.get() && code != null) {
+                lastExitCode.value = code
+                val tail = readStderrTail()
+                stderrTail.value = tail
+                if (failureDetail.value == null) {
+                    failureDetail.value = "后端已退出（退出码 $code） · 日志=$cmpLogPath" +
+                        if (tail.isNotBlank()) " · stderr 尾部：$tail" else ""
+                }
+                uiLog("ERROR", "sidecar exited exit_code=$code stderr_tail_len=${tail.length} log=$cmpLogPath")
             }
             failPending()
-            if (!stopping.get()) scheduleRestart()
+            if (!stopping.get()) {
+                scheduleRestart()
+            }
         }
     }
 
@@ -290,24 +398,34 @@ class SidecarClient(
         if (attempt > MAX_RESTARTS) {
             connection.value = SidecarConnection.FAILED
             lastNotice.value = "后端已连续断开（自动重试 $MAX_RESTARTS 次失败）。下一步：在设置中点击重连。"
+            if (failureDetail.value == null) {
+                failureDetail.value = "后端自动重连 $MAX_RESTARTS 次失败 · 日志=$cmpLogPath"
+            }
+            uiLog("ERROR", "restart budget exhausted attempts=$MAX_RESTARTS log=$cmpLogPath")
             restarting.set(false)
             return
         }
         connection.value = SidecarConnection.RESTARTING
         Thread({
+            var retryAgain = false
             try {
                 runCatching { process?.waitFor(300, TimeUnit.MILLISECONDS) }
+                Thread.sleep(400L * attempt)
                 killCurrent()
-                Thread.sleep(600)
                 if (!stopping.get()) {
                     val ok = spawnAndHandshake(true)
                     if (!ok && !stopping.get()) {
-                        connection.value = if (attempt >= MAX_RESTARTS) SidecarConnection.FAILED else SidecarConnection.DISCONNECTED
+                        retryAgain = attempt < MAX_RESTARTS
+                        if (!retryAgain) {
+                            connection.value = SidecarConnection.FAILED
+                            lastNotice.value = "后端启动失败（已自动重试 $MAX_RESTARTS 次）。下一步：查看设置中的退出码/stderr 摘要，或点击重连。"
+                        }
                     }
                 }
             } finally {
                 restarting.set(false)
             }
+            if (retryAgain && !stopping.get()) scheduleRestart()
         }, "kordwin-sidecar-restart").apply { isDaemon = true }.start()
     }
 
@@ -393,6 +511,7 @@ class SidecarClient(
 
     fun close() {
         if (!stopping.compareAndSet(false, true)) return
+        uiLog("INFO", "closing cmp ui / stopping sidecar")
         runCatching {
             if (connection.value == SidecarConnection.CONNECTED) {
                 val w = writer

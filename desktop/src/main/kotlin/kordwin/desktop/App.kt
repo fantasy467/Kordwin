@@ -92,6 +92,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -109,6 +111,10 @@ import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.math.roundToInt
+import java.awt.Desktop
+import java.awt.Toolkit
+import java.awt.datatransfer.StringSelection
+import java.io.File
 
 // ---------------------------------------------------------------------------
 // Navigation / route model
@@ -197,6 +203,8 @@ private fun KordwinShell(
     var searchLoading by remember { mutableStateOf(false) }
     var searchError by remember { mutableStateOf<String?>(null) }
     var lastSearchText by remember { mutableStateOf("") }
+    var loggingIn by remember { mutableStateOf(false) }
+    var loginMessage by remember { mutableStateOf<String?>(null) }
 
     fun runSearch(text: String) {
         val q = text.trim()
@@ -243,6 +251,36 @@ private fun KordwinShell(
         }
     }
 
+    fun startLogin() {
+        if (client == null) {
+            loginMessage = "登录失败：未找到后端可执行文件。下一步：重新安装完整包。"
+            return
+        }
+        if (connection != SidecarConnection.CONNECTED) {
+            loginMessage = "登录失败：Kordwin 后端未连接。下一步：先在设置→后端与连接中点击重连。"
+            return
+        }
+        if (loggingIn) return
+        loggingIn = true
+        loginMessage = null
+        scope.launch {
+            try {
+                val st = client.login(300_000)
+                client.authState.value = st
+                loginMessage = when (st) {
+                    "authenticated" -> "登录成功，正在刷新曲库。"
+                    "expired" -> "登录窗已关闭，但会话仍已过期。下一步：重新打开登录窗完成 Google 登录。"
+                    else -> "登录窗已关闭，当前仍未登录。下一步：可再次点击登录。"
+                }
+                if (st == "authenticated") loadLibrary(showSpinner = false)
+            } catch (e: Exception) {
+                loginMessage = friendlyError("登录未完成", e)
+            } finally {
+                loggingIn = false
+            }
+        }
+    }
+
     LaunchedEffect(connection, authState) {
         if (client == null || connection != SidecarConnection.CONNECTED) return@LaunchedEffect
         runCatching {
@@ -281,6 +319,41 @@ private fun KordwinShell(
                     connection = connection,
                     onHelp = { openPage(Page.Settings) },
                 )
+                val connIssue = connection == SidecarConnection.FAILED ||
+                    connection == SidecarConnection.DISCONNECTED ||
+                    connection == SidecarConnection.NO_SIDECAR
+                if (connIssue || !loginMessage.isNullOrBlank()) {
+                    Surface(
+                        color = if (connIssue || loginMessage?.contains("失败") == true || loginMessage?.contains("未连接") == true)
+                            MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = if (connIssue || loginMessage?.contains("失败") == true || loginMessage?.contains("未连接") == true)
+                            MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            SymbolIcon(if (connIssue) "error" else "info", size = 18.dp)
+                            val bannerText = if (connIssue) {
+                                (notice ?: "后端连接失败。下一步：在设置→后端与连接查看退出码/stderr 日志并重连。") +
+                                    if (client?.failureDetail?.value != null) " · ${client.failureDetail.value}" else ""
+                            } else loginMessage ?: ""
+                            Text(
+                                bannerText,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontStore.mixed(500),
+                                modifier = Modifier.weight(1f),
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            TextButton(onClick = { openPage(Page.Settings) }) {
+                                Text("查看设置", fontFamily = FontStore.mixed(500))
+                            }
+                        }
+                    }
+                }
                 Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
                     if (wide) {
                         val railState = rememberWideNavigationRailState(WideNavigationRailValue.Expanded)
@@ -357,18 +430,7 @@ private fun KordwinShell(
                                     loading = libraryLoading,
                                     error = libraryError,
                                     loader = loader,
-                                    onLogin = {
-                                        if (client != null) {
-                                            scope.launch {
-                                                try {
-                                                    client.login()
-                                                    loadLibrary()
-                                                } catch (e: Exception) {
-                                                    libraryError = friendlyError("登录未完成", e)
-                                                }
-                                            }
-                                        }
-                                    },
+                                    onLogin = { startLogin() },
                                     onRetry = { loadLibrary() },
                                     onOpenDetail = { kind, id, title -> openPage(Page.Detail(kind, id, title)) },
                                     onPlayTracks = { tracks, index -> playTracks(client, scope, tracks, index) },
@@ -406,15 +468,9 @@ private fun KordwinShell(
                                     dark = dark,
                                     onToggleTheme = onToggleTheme,
                                     notice = notice,
-                                    onLogin = {
-                                        if (client != null) {
-                                            scope.launch {
-                                                runCatching { client.login() }.onFailure {
-                                                    libraryError = friendlyError("登录未完成", it)
-                                                }
-                                            }
-                                        }
-                                    },
+                                    loggingIn = loggingIn,
+                                    loginMessage = loginMessage,
+                                    onLogin = { startLogin() },
                                     onReconnect = { client?.reconnect() },
                                     contentPadding = if (wide) 24.dp else 12.dp,
                                     bottomPadding = if (wide) 132.dp else 188.dp,
@@ -1474,14 +1530,86 @@ private fun SettingsPage(
     dark: Boolean,
     onToggleTheme: () -> Unit,
     notice: String?,
+    loggingIn: Boolean,
+    loginMessage: String?,
     onLogin: () -> Unit,
     onReconnect: () -> Unit,
     contentPadding: androidx.compose.ui.unit.Dp,
     bottomPadding: androidx.compose.ui.unit.Dp,
 ) {
+    val scope = rememberCoroutineScope()
+    val failureDetail = client?.failureDetail?.collectAsState()?.value
+    val lastExit = client?.lastExitCode?.collectAsState()?.value
+    val stderrTail = client?.stderrTail?.collectAsState()?.value
+    val exePath = client?.exePath?.collectAsState()?.value
+    val cmpLogPath = hello?.cmpUiLog?.takeIf { it.isNotBlank() }
+        ?: client?.cmpLogPath?.toString() ?: "—"
+    val stderrLogPath = hello?.sidecarStderrLog?.takeIf { it.isNotBlank() }
+        ?: client?.stderrLogPath?.toString() ?: "—"
+    val logsDir = hello?.logsDir?.takeIf { it.isNotBlank() }
+        ?: client?.logsDir?.toString() ?: dataDirFallback(hello, client)
+    val dataDir = hello?.dataDir?.takeIf { it.isNotBlank() }
+        ?: client?.dataDir?.toString() ?: "—"
+
+    val failDetailText = failureDetail
+    val stderrTailText = stderrTail
+    val noticeText = notice
+    var backendActionMsg by remember { mutableStateOf<String?>(null) }
+    var proxy by remember { mutableStateOf<ProxyData?>(null) }
+    var proxyLoading by remember { mutableStateOf(false) }
+    var proxyLoadError by remember { mutableStateOf<String?>(null) }
+    var proxyMode by remember { mutableStateOf("direct") }
+    var proxyScheme by remember { mutableStateOf("socks5") }
+    var proxyHost by remember { mutableStateOf("") }
+    var proxyPort by remember { mutableStateOf("1080") }
+    var proxyUsername by remember { mutableStateOf("") }
+    var proxyPassword by remember { mutableStateOf("") }
+    var proxyAuthOn by remember { mutableStateOf(false) }
+    var proxyRules by remember { mutableStateOf<List<ProxyRule>>(emptyList()) }
+    var ruleInput by remember { mutableStateOf("") }
+    var ruleAction by remember { mutableStateOf("proxy") }
+    var proxyBusy by remember { mutableStateOf(false) }
+    var proxyMsg by remember { mutableStateOf<String?>(null) }
+    var proxyTestMsg by remember { mutableStateOf<String?>(null) }
+    var diagBusy by remember { mutableStateOf(false) }
+    var diagPath by remember { mutableStateOf<String?>(null) }
+    var diagMsg by remember { mutableStateOf<String?>(null) }
+
+    fun syncProxyForm(p: ProxyData) {
+        proxy = p
+        proxyMode = p.mode
+        proxyScheme = p.scheme
+        proxyHost = p.host
+        proxyPort = p.port?.toString() ?: ""
+        proxyUsername = p.username
+        proxyPassword = ""
+        proxyAuthOn = p.authOn
+        proxyRules = p.rules
+    }
+
+    fun loadProxy() {
+        if (client == null || connection != SidecarConnection.CONNECTED) return
+        proxyLoading = true
+        proxyLoadError = null
+        scope.launch {
+            try {
+                val res = client.callAsync("proxy.get", buildJsonObject { }, 8_000)
+                syncProxyForm(JsonCodec.parseProxy(res))
+            } catch (e: Exception) {
+                proxyLoadError = friendlyError("读取网络与代理配置失败", e)
+            } finally {
+                proxyLoading = false
+            }
+        }
+    }
+
+    LaunchedEffect(connection, client) {
+        if (connection == SidecarConnection.CONNECTED) loadProxy()
+    }
+
     PageFrame(
         title = "设置",
-        subtitle = "P8-R1 底座 · 更多设置项将在 R3 完整迁移",
+        subtitle = "P8-R2a · 网络与代理、登录与诊断已接通真实后端；播放/音质等将在后续迁移",
         contentPadding = contentPadding,
         bottomPadding = bottomPadding,
     ) {
@@ -1516,6 +1644,7 @@ private fun SettingsPage(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+
             SettingsCard("账号与登录") {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     SymbolIcon(
@@ -1540,14 +1669,322 @@ private fun SettingsPage(
                         )
                     }
                     if (authState != "authenticated") {
-                        FilledTonalButton(onClick = onLogin, shape = RoundedCornerShape(50)) {
-                            SymbolIcon("login", size = 18.dp)
+                        FilledTonalButton(
+                            onClick = onLogin,
+                            enabled = canStartLogin(connection, loggingIn),
+                            shape = RoundedCornerShape(50),
+                        ) {
+                            if (loggingIn) {
+                                LoadingIndicator(modifier = Modifier.size(18.dp))
+                            } else {
+                                SymbolIcon("login", size = 18.dp)
+                            }
                             Spacer(Modifier.width(6.dp))
-                            Text(if (authState == "expired") "重新登录" else "登录", fontFamily = FontStore.mixed(500))
+                            Text(
+                                when {
+                                    loggingIn -> "登录中…"
+                                    connection != SidecarConnection.CONNECTED -> "等待后端连接"
+                                    authState == "expired" -> "重新登录"
+                                    else -> "登录"
+                                },
+                                fontFamily = FontStore.mixed(500),
+                            )
                         }
                     }
                 }
+                if (connection != SidecarConnection.CONNECTED) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "后端未连接，登录按钮暂不可用。下一步：先在上方「后端与连接」点击重连。",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontStore.mixed(400),
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                if (!loginMessage.isNullOrBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        loginMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontStore.mixed(500),
+                        color = if (loginMessage.contains("失败") || loginMessage.contains("未完成") || loginMessage.contains("未连接"))
+                            MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                    )
+                }
             }
+
+            SettingsCard("网络与代理") {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    SymbolIcon("lan", tint = MaterialTheme.colorScheme.primary)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("网络与代理", style = MaterialTheme.typography.titleMediumEmphasized, fontFamily = FontStore.mixed(600))
+                        Text(
+                            if (proxy?.relayReady == true) "本地中继已就绪 · 所有出站经 Egress/中继" else
+                                if (proxy != null) "本地中继未就绪（直连或系统模式可能无中继）" else "读取已保存的代理配置…",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontStore.mixed(400),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (proxyLoading) LoadingIndicator(modifier = Modifier.size(22.dp))
+                }
+                val loadErrText = proxyLoadError
+                val pxy = proxy
+                if (loadErrText != null) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(loadErrText, style = MaterialTheme.typography.bodySmall, fontFamily = FontStore.mixed(400), color = MaterialTheme.colorScheme.error)
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedButton(onClick = { loadProxy() }, shape = RoundedCornerShape(50), enabled = connection == SidecarConnection.CONNECTED) {
+                        Text("重试读取", fontFamily = FontStore.mixed(500))
+                    }
+                } else if (pxy != null) {
+                    Spacer(Modifier.height(10.dp))
+                    Text("模式（直连 / 系统 / 手动；分流规则可叠加）", style = MaterialTheme.typography.bodySmall, fontFamily = FontStore.mixed(500))
+                    Spacer(Modifier.height(6.dp))
+                    ButtonGroup(
+                        overflowIndicator = { state ->
+                            FilledTonalButton(onClick = { state.show() }, shape = RoundedCornerShape(50)) {
+                                Text("更多", fontFamily = FontStore.mixed(500))
+                            }
+                        },
+                    ) {
+                        toggleableItem(checked = proxyMode == "direct", label = "直连", onCheckedChange = { proxyMode = "direct"; proxyMsg = null })
+                        toggleableItem(checked = proxyMode == "system", label = "系统", onCheckedChange = { proxyMode = "system"; proxyMsg = null })
+                        toggleableItem(checked = proxyMode == "manual", label = "手动", onCheckedChange = { proxyMode = "manual"; proxyMsg = null })
+                        toggleableItem(checked = pxy.displayMode == "rule", label = "规则", onCheckedChange = { if (proxyMode == "direct") proxyMode = "manual" })
+                    }
+                    if (pxy.mode == "manual" || proxyMode == "manual") {
+                        Spacer(Modifier.height(10.dp))
+                        ButtonGroup(
+                            overflowIndicator = { state ->
+                                FilledTonalButton(onClick = { state.show() }, shape = RoundedCornerShape(50)) {
+                                    Text("更多", fontFamily = FontStore.mixed(500))
+                                }
+                            },
+                        ) {
+                            listOf("socks5" to "SOCKS5", "http" to "HTTP", "https" to "HTTPS").forEach { (k, label) ->
+                                toggleableItem(checked = proxyScheme == k, label = label, onCheckedChange = { proxyScheme = k; proxyMsg = null })
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            OutlinedTextField(
+                                value = proxyHost,
+                                onValueChange = { proxyHost = it; proxyMsg = null },
+                                label = { Text("代理地址（主机）", fontFamily = FontStore.mixed(400)) },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f),
+                            )
+                            OutlinedTextField(
+                                value = proxyPort,
+                                onValueChange = { proxyPort = it.filter(Char::isDigit).take(5); proxyMsg = null },
+                                label = { Text("端口", fontFamily = FontStore.mixed(400)) },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier.width(112.dp),
+                            )
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Switch(checked = proxyAuthOn, onCheckedChange = { proxyAuthOn = it; proxyMsg = null })
+                            Text("代理认证", style = MaterialTheme.typography.bodyMedium, fontFamily = FontStore.mixed(500))
+                            if (pxy.hasPassword) {
+                                Text(
+                                    "已保存密码（不回显）",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontStore.mixed(400),
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                        }
+                        if (proxyAuthOn) {
+                            Spacer(Modifier.height(6.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                OutlinedTextField(
+                                    value = proxyUsername,
+                                    onValueChange = { proxyUsername = it; proxyMsg = null },
+                                    label = { Text("用户名", fontFamily = FontStore.mixed(400)) },
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                OutlinedTextField(
+                                    value = proxyPassword,
+                                    onValueChange = { proxyPassword = it; proxyMsg = null },
+                                    label = { Text(if (pxy.hasPassword) "密码（留空不修改）" else "密码", fontFamily = FontStore.mixed(400)) },
+                                    singleLine = true,
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        "分流规则（当前 ${proxyRules.size} 条；默认按当前模式出站，命中规则时按 direct/proxy 行动）",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontStore.mixed(500),
+                    )
+                    proxyRules.forEachIndexed { idx, rule ->
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                "${rule.pattern} → ${if (rule.action == "direct") "直连" else "代理"}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontFamily = FontStore.mixed(400),
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(onClick = { proxyRules = proxyRules.filterIndexed { i, _ -> i != idx }; proxyMsg = null }) {
+                                Text("删除", fontFamily = FontStore.mixed(500))
+                            }
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = ruleInput,
+                            onValueChange = { ruleInput = it },
+                            label = { Text("规则域名（如 *.example.com）", fontFamily = FontStore.mixed(400)) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        FilledTonalButton(
+                            onClick = {
+                                val pat = ruleInput.trim()
+                                if (pat.isNotEmpty()) {
+                                    proxyRules = proxyRules + ProxyRule(pat, ruleAction)
+                                    ruleInput = ""
+                                    proxyMsg = null
+                                }
+                            },
+                            shape = RoundedCornerShape(50),
+                        ) { Text("添加", fontFamily = FontStore.mixed(500)) }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("proxy" to "代理", "direct" to "直连").forEach { (k, label) ->
+                            TextButton(onClick = { ruleAction = k }) {
+                                Text(
+                                    (if (ruleAction == k) "● " else "○ ") + label,
+                                    fontFamily = FontStore.mixed(if (ruleAction == k) 700 else 400),
+                                    color = if (ruleAction == k) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "当前摘要：${pxy.summary}",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontStore.mixed(400),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Button(
+                            onClick = {
+                                if (client == null || connection != SidecarConnection.CONNECTED) return@Button
+                                val portNum = proxyPort.trim().toIntOrNull()
+                                if (proxyMode == "manual" && (proxyHost.isBlank() || portNum == null || portNum !in 1..65535)) {
+                                    proxyMsg = "保存失败：手动模式需要填写主机与非空端口（1..65535）。下一步：补全后重试。"
+                                    return@Button
+                                }
+                                proxyBusy = true
+                                proxyMsg = null
+                                proxyTestMsg = null
+                                scope.launch {
+                                    try {
+                                        val params = buildJsonObject {
+                                            put("mode", proxyMode)
+                                            if (proxyMode == "manual") {
+                                                put("scheme", proxyScheme)
+                                                put("host", proxyHost.trim())
+                                                if (portNum != null) put("port", portNum)
+                                                put("username", proxyUsername.trim())
+                                                if (proxyAuthOn && proxyPassword.isNotEmpty()) put("password", proxyPassword)
+                                                put("auth_on", proxyAuthOn)
+                                            }
+                                            putJsonArray("rules") {
+                                                proxyRules.forEach { r ->
+                                                    addJsonObject {
+                                                        put("pattern", r.pattern)
+                                                        put("action", r.action)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        val res = client.callAsync("proxy.set", params, 20_000)
+                                        val p = JsonCodec.parseProxy(res)
+                                        syncProxyForm(p)
+                                        proxyMsg = "保存成功并已应用 · 本地中继${if (p.relayReady) "已就绪" else "未就绪（直连/系统模式可能无需中继）"}"
+                                    } catch (e: Exception) {
+                                        proxyMsg = friendlyError("保存代理配置失败", e)
+                                    } finally {
+                                        proxyBusy = false
+                                    }
+                                }
+                            },
+                            enabled = !proxyBusy && connection == SidecarConnection.CONNECTED,
+                            shape = RoundedCornerShape(50),
+                        ) {
+                            if (proxyBusy) LoadingIndicator(modifier = Modifier.size(18.dp)) else SymbolIcon("save", size = 18.dp)
+                            Spacer(Modifier.width(6.dp))
+                            Text("保存并应用", fontFamily = FontStore.mixed(500))
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                if (client == null || connection != SidecarConnection.CONNECTED) return@OutlinedButton
+                                proxyBusy = true
+                                proxyTestMsg = null
+                                scope.launch {
+                                    try {
+                                        val res = client.callAsync("proxy.test", buildJsonObject { }, 30_000)
+                                        val t = JsonCodec.parseProxyTest(res)
+                                        val okCount = t.targets.count { it.ok }
+                                        proxyTestMsg = "网络探测：${if (t.ok) "全部通过" else "存在失败"}（$okCount/${t.targets.size}，${t.elapsedMs} ms）" +
+                                            t.targets.joinToString("；") { x ->
+                                                "\n· ${x.name}：${if (x.ok) "通过" else "失败"} ${x.totalMs}ms" +
+                                                    (x.httpStatus?.let { " HTTP $it" } ?: "") +
+                                                    if (!x.ok) " · ${x.reason} ${x.suggestion}" else ""
+                                            }
+                                    } catch (e: Exception) {
+                                        proxyTestMsg = friendlyError("网络探测失败", e)
+                                    } finally {
+                                        proxyBusy = false
+                                    }
+                                }
+                            },
+                            enabled = !proxyBusy && connection == SidecarConnection.CONNECTED,
+                            shape = RoundedCornerShape(50),
+                        ) {
+                            SymbolIcon("network_check", size = 18.dp)
+                            Spacer(Modifier.width(6.dp))
+                            Text("测试连接", fontFamily = FontStore.mixed(500))
+                        }
+                    }
+                    val pMsg = proxyMsg
+                    if (!pMsg.isNullOrBlank()) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            pMsg,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontStore.mixed(500),
+                            color = if (pMsg.contains("成功")) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    val pTestMsg = proxyTestMsg
+                    if (!pTestMsg.isNullOrBlank()) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            pTestMsg,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontStore.mixed(400),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
             SettingsCard("后端与连接") {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     ConnectionChip(connection)
@@ -1564,47 +2001,193 @@ private fun SettingsPage(
                         fontFamily = FontStore.mixed(400),
                         modifier = Modifier.weight(1f),
                     )
-                    OutlinedButton(onClick = onReconnect, shape = RoundedCornerShape(50)) {
+                    OutlinedButton(onClick = { backendActionMsg = null; onReconnect() }, shape = RoundedCornerShape(50)) {
                         SymbolIcon("refresh", size = 18.dp)
                         Spacer(Modifier.width(6.dp))
                         Text("重连", fontFamily = FontStore.mixed(500))
                     }
                 }
-                if (!notice.isNullOrBlank()) {
+                if (!noticeText.isNullOrBlank()) {
                     Spacer(Modifier.height(6.dp))
-                    Text(
-                        notice,
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontStore.mixed(400),
-                        color = MaterialTheme.colorScheme.error,
-                    )
+                    Text(noticeText, style = MaterialTheme.typography.bodySmall, fontFamily = FontStore.mixed(600), color = MaterialTheme.colorScheme.error)
+                }
+                if (!failDetailText.isNullOrBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("失败详情", style = MaterialTheme.typography.labelLarge, fontFamily = FontStore.mixed(600), color = MaterialTheme.colorScheme.error)
+                            Text(
+                                failDetailText,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontStore.mixed(400),
+                            )
+                            if (lastExit != null) {
+                                Text(
+                                    "退出码：$lastExit",
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontStore.roboto(500), fontFeatureSettings = "tnum"),
+                                )
+                            }
+                        }
+                    }
                 }
                 Spacer(Modifier.height(8.dp))
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "版本：Kordwin ${hello?.appVersion ?: "0.1.0"} · ${hello?.stage ?: "P8-R1"} · ${hello?.buildId ?: "—"}",
+                    "版本：Kordwin ${hello?.appVersion ?: "0.1.0"} · ${hello?.stage ?: "P8-R2a"} · ${hello?.buildId ?: "—"}",
                     style = MaterialTheme.typography.bodyMedium.copy(
                         fontFamily = FontStore.roboto(500),
                         fontFeatureSettings = "tnum",
                     ),
                 )
                 Text(
-                    "协议：JSON-RPC ${hello?.protocolVersion ?: "1.0"} · 数据目录：${hello?.dataDir ?: client?.dataDir?.toString() ?: "—"}",
+                    "协议：JSON-RPC ${hello?.protocolVersion ?: "1.0"} · 数据目录：$dataDir",
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontStore.mixed(400),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                Text(
+                    "后端程序：${exePath ?: "—"}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontStore.mixed(400),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    "CMP 日志：$cmpLogPath",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontStore.mixed(400),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    "Sidecar stderr：$stderrLogPath · 日志目录：$logsDir",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontStore.mixed(400),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (!stderrTailText.isNullOrBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "stderr 尾部：$stderrTailText",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontStore.mixed(400),
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
                 Text(
                     "能力：${hello?.capabilities?.joinToString("、") ?: "—"}",
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontStore.mixed(400),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedButton(
+                        onClick = {
+                            copyTextToClipboard(cmpLogPath)
+                            backendActionMsg = "已复制日志路径：$cmpLogPath"
+                        },
+                        shape = RoundedCornerShape(50),
+                    ) {
+                        SymbolIcon("content_copy", size = 18.dp)
+                        Spacer(Modifier.width(6.dp))
+                        Text("复制日志路径", fontFamily = FontStore.mixed(500))
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch {
+                                backendActionMsg = openFolderForPath(client, logsDir)
+                            }
+                        },
+                        shape = RoundedCornerShape(50),
+                    ) {
+                        SymbolIcon("folder_open", size = 18.dp)
+                        Spacer(Modifier.width(6.dp))
+                        Text("打开日志文件夹", fontFamily = FontStore.mixed(500))
+                    }
+                }
+                val bMsg = backendActionMsg
+                if (!bMsg.isNullOrBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        bMsg,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontStore.mixed(400),
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
             }
+
+            SettingsCard("诊断包") {
+                Text(
+                    "导出本地诊断 zip（包含脱敏的 kordwin.log、bridge.log、cmp-ui.log、sidecar-stderr.log 与系统信息；不含 Cookie/密码/代理地址）。零遥测，仅写入本地。",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontStore.mixed(400),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Button(
+                        onClick = {
+                            if (client == null || connection != SidecarConnection.CONNECTED) {
+                                diagMsg = "导出失败：Kordwin 后端未连接。下一步：先重连后端。"
+                                return@Button
+                            }
+                            diagBusy = true
+                            diagMsg = null
+                            scope.launch {
+                                try {
+                                    val res = client.callAsync("diag.export", buildJsonObject { }, 30_000)
+                                    val zip = res.str("zip_path") ?: ""
+                                    diagPath = zip
+                                    diagMsg = "诊断包已导出：$zip"
+                                } catch (e: Exception) {
+                                    diagMsg = friendlyError("导出诊断包失败", e)
+                                } finally {
+                                    diagBusy = false
+                                }
+                            }
+                        },
+                        enabled = !diagBusy,
+                        shape = RoundedCornerShape(50),
+                    ) {
+                        if (diagBusy) LoadingIndicator(modifier = Modifier.size(18.dp)) else SymbolIcon("clinical_notes", size = 18.dp)
+                        Spacer(Modifier.width(6.dp))
+                        Text("导出诊断包", fontFamily = FontStore.mixed(500))
+                    }
+                    if (!diagPath.isNullOrBlank()) {
+                        OutlinedButton(
+                            onClick = { copyTextToClipboard(diagPath ?: ""); diagMsg = "已复制路径：$diagPath" },
+                            shape = RoundedCornerShape(50),
+                        ) { Text("复制路径", fontFamily = FontStore.mixed(500)) }
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    diagMsg = openFolderForPath(client, diagPath ?: "")
+                                }
+                            },
+                            shape = RoundedCornerShape(50),
+                        ) { Text("打开所在文件夹", fontFamily = FontStore.mixed(500)) }
+                    }
+                }
+                val dMsg = diagMsg
+                if (!dMsg.isNullOrBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        dMsg,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontStore.mixed(400),
+                        color = if (dMsg.contains("失败")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
             SettingsCard("其他设置") {
                 Text(
-                    "播放音质、淡入淡出、网络与代理规则/中继诊断、更新检查、关于与诊断导出等完整设置将在后续轮次迁移；当前代理沿用旧版已保存配置，所有出站仍经 Rust Egress/本地中继。",
+                    "播放音质、淡入淡出、更新检查与关于页等完整设置将在后续轮次迁移；当前网络与代理、登录、诊断导出已接通真实后端，所有出站仍经 Rust Egress/本地中继。",
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontStore.mixed(400),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1613,6 +2196,36 @@ private fun SettingsPage(
             Spacer(Modifier.height(8.dp))
         }
     }
+}
+
+private fun dataDirFallback(hello: HelloInfo?, client: SidecarClient?): String {
+    return hello?.dataDir?.takeIf { it.isNotBlank() } ?: client?.dataDir?.toString() ?: "—"
+}
+
+private fun copyTextToClipboard(text: String) {
+    runCatching {
+        Toolkit.getDefaultToolkit().systemClipboard.setContents(StringSelection(text), null)
+    }
+}
+
+private suspend fun openFolderForPath(client: SidecarClient?, path: String): String {
+    if (path.isBlank()) return "打开失败：路径为空。"
+    if (client != null && client.connection.value == SidecarConnection.CONNECTED) {
+        val res = runCatching {
+            client.callAsync("diag.open_folder", buildJsonObject { put("path", path) }, 6_000)
+        }
+        if (res.isSuccess) return "已在文件管理器中打开：$path"
+        val err = res.exceptionOrNull()?.message ?: "unknown"
+        return "打开失败：$err。下一步：手动打开所在目录。"
+    }
+    val fallback = runCatching {
+        val target = File(path)
+        val dir = if (target.isDirectory) target else target.parentFile ?: target
+        if (Desktop.isDesktopSupported()) Desktop.getDesktop().open(dir)
+        else return "打开失败：当前系统不支持桌面打开。"
+        "已打开目录：${dir.absolutePath}"
+    }
+    return fallback.getOrElse { "打开失败：${it.message ?: "未知错误"}" }
 }
 
 @Composable
@@ -2020,13 +2633,17 @@ private fun formatTime(ms: Long): String {
 }
 
 private fun friendlyError(prefix: String, e: Throwable): String = when (e) {
-    is SidecarException -> when (e.code) {
-        -32002 -> "$prefix：登录已过期。下一步：在设置页重新登录后重试。"
-        -32001 -> "$prefix：尚未登录。下一步：在设置页完成登录。"
-        -32003 -> "$prefix：本地中继未就绪。下一步：在旧版/设置中保存手动代理后重试。"
-        -32000 -> "$prefix：请求超时。下一步：检查代理与网络后重试。"
-        -32099 -> "$prefix：后端已断开。下一步：等待自动重连或在设置中点击重连。"
-        else -> "$prefix：${e.message ?: "未知错误"}。下一步：稍后重试或导出诊断日志。"
+    is SidecarException -> {
+        val msg = e.message ?: ""
+        when {
+            msg.contains("下一步") -> "$prefix：$msg"
+            e.code == -32002 -> "$prefix：登录已过期。下一步：在设置页重新登录后重试。"
+            e.code == -32001 -> "$prefix：尚未登录。下一步：在设置页完成登录。"
+            e.code == -32003 -> "$prefix：本地中继未就绪。下一步：在设置→网络与代理中保存手动代理后重试。"
+            e.code == -32000 -> "$prefix：请求超时。下一步：检查代理与网络后重试。"
+            e.code == -32099 -> "$prefix：后端已断开。下一步：等待自动重连或在设置中点击重连。"
+            else -> "$prefix：${msg.ifBlank { "未知错误" }}。下一步：稍后重试或导出诊断日志。"
+        }
     }
     else -> "$prefix：${e.message ?: "未知错误"}。下一步：稍后重试。"
 }

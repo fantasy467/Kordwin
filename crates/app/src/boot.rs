@@ -64,11 +64,29 @@ pub struct Boot {
 /// One-time startup work (before any UI frame): dirs, logging, single-instance lock,
 /// SQLite open, stored config load. Failures are captured as user-visible error strings.
 pub fn boot(data_dir: PathBuf) -> Boot {
+    boot_with_lock(data_dir, kordwin_core::instance::DEFAULT_LOCK_NAME, false)
+}
+
+/// P8-R2a: Compose sidecar boot. Uses the dedicated `kordwin-cmp.lock` so an
+/// old egui instance holding `instance.lock` does not block the new UI while
+/// both share the same data directory during migration.
+pub fn boot_cmp_sidecar(data_dir: PathBuf) -> Boot {
+    boot_with_lock(data_dir, kordwin_core::instance::CMP_LOCK_NAME, true)
+}
+
+fn boot_with_lock(data_dir: PathBuf, lock_name: &str, cmp_sidecar: bool) -> Boot {
     let _ = std::fs::create_dir_all(&data_dir);
     let log_path = kordwin_core::logging::init_global(&data_dir).ok();
     log::info!("kordwin starting data_dir={}", data_dir.display());
+    if cmp_sidecar {
+        let old_held = kordwin_core::instance::is_locked_by_other(
+            &data_dir,
+            kordwin_core::instance::DEFAULT_LOCK_NAME,
+        );
+        log::info!("old_egui_lock_present={old_held} (ignored for cmp sidecar)");
+    }
 
-    let instance_lock = match kordwin_core::instance::acquire(&data_dir) {
+    let instance_lock = match kordwin_core::instance::acquire_named(&data_dir, lock_name) {
         Ok(lock) => lock,
         Err(e) => {
             log::warn!("instance lock error: {e}");
@@ -76,7 +94,7 @@ pub fn boot(data_dir: PathBuf) -> Boot {
         }
     };
     if instance_lock.is_none() {
-        log::info!("another Kordwin instance is already running; exiting");
+        log::info!("another Kordwin instance is already running lock={lock_name}; exiting");
         return Boot {
             data_dir,
             log_path,
@@ -274,7 +292,13 @@ pub fn save_theme_state(
 pub fn save_proxy_doc(store: &Store, doc: &ProxyConfigDoc) -> anyhow::Result<()> {
     let json = serde_json::to_string(doc)?;
     store.set(PROXY_CONFIG_KEY, &json)?;
-    log::info!("proxy config saved: {}", doc.proxy.redacted_summary());
+    // Never log upstream proxy host/port/url; only non-identifying shape.
+    log::info!(
+        "proxy config saved: mode={:?} rules={} timeout_ms={}",
+        doc.proxy.mode,
+        doc.proxy.rules.len(),
+        doc.proxy.timeout_ms
+    );
     Ok(())
 }
 

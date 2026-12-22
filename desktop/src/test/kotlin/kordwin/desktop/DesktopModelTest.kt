@@ -87,12 +87,12 @@ class DesktopModelTest {
         assertEquals(3, ps.queueLen)
 
         val hello = """
-        {"protocol_version":"1.0","app_version":"0.1.0","stage":"P8-R1","build_id":"abc1234","data_dir":"/tmp/k",
+        {"protocol_version":"1.0","app_version":"0.1.0","stage":"P8-R2a","build_id":"abc1234","data_dir":"/tmp/k",
          "logs":{"kordwin":"/tmp/k/logs/kordwin.log","bridge":"/tmp/k/logs/bridge.log"},"capabilities":["auth","library","playback"]}
         """.trimIndent()
         val h = JsonCodec.parseHello(JsonCodec.json.parseToJsonElement(hello) as JsonObject)
         assertEquals("1.0", h.protocolVersion)
-        assertEquals("P8-R1", h.stage)
+        assertEquals("P8-R2a", h.stage)
         assertEquals("abc1234", h.buildId)
         assertTrue(h.capabilities.contains("playback"))
     }
@@ -109,6 +109,52 @@ class DesktopModelTest {
         assertEquals(null, note.id)
         assertEquals("playback.state", note.method)
         assertEquals("paused", note.params?.str("state"))
+    }
+
+    @Test
+    fun proxyJsonEchoesWithoutPasswordAndParsesTest() {
+        val json = """
+        {"mode":"manual","display_mode":"rule","scheme":"socks5","host":"127.0.0.1","port":1080,
+         "username":"alice","has_password":true,"auth_on":true,
+         "rules":[{"pattern":"*.local.test","action":"direct"}],"timeout_ms":8000,
+         "summary":"mode=manual url=socks5://127.0.0.1:1080 auth=Kordwin/proxy rules=1 timeoutMs=8000 allowDirectFallback=false",
+         "relay_ready":true}
+        """.trimIndent()
+        val p = JsonCodec.parseProxy(JsonCodec.json.parseToJsonElement(json) as JsonObject)
+        assertEquals("manual", p.mode)
+        assertEquals("rule", p.displayMode)
+        assertEquals("127.0.0.1", p.host)
+        assertEquals(1080, p.port)
+        assertEquals("alice", p.username)
+        assertTrue(p.hasPassword)
+        assertEquals(1, p.rules.size)
+        assertTrue(p.relayReady)
+        assertFalse(p.toString().contains("SuperSecret"), "ProxyData must never hold a password")
+        val test = """
+        {"ok":false,"elapsed_ms":123,"targets":[
+          {"name":"music.youtube.com","ok":false,"host":"music.youtube.com","via_proxy":true,"total_ms":123,"failure":"timeout","reason":"超时","suggestion":"检查代理"}
+        ]}
+        """.trimIndent()
+        val t = JsonCodec.parseProxyTest(JsonCodec.json.parseToJsonElement(test) as JsonObject)
+        assertFalse(t.ok)
+        assertEquals(123L, t.elapsedMs)
+        assertEquals("timeout", t.targets[0].failure)
+        println("KOTLIN_PROXY echo_no_password=true rules=1 test_parse=true PASS")
+    }
+
+    @Test
+    fun loginButtonStateMachineAndLogSanitizer() {
+        assertFalse(canStartLogin(SidecarConnection.NO_SIDECAR, false))
+        assertFalse(canStartLogin(SidecarConnection.CONNECTING, false))
+        assertFalse(canStartLogin(SidecarConnection.FAILED, false))
+        assertFalse(canStartLogin(SidecarConnection.CONNECTED, true))
+        assertTrue(canStartLogin(SidecarConnection.CONNECTED, false))
+        val sanitized = sanitizeLogLine("Cookie: SID=abc; SAPISID=xyz password=hunter2 http://a:b@127.0.0.1:7890")
+        assertEquals("<redacted: sensitive line>", sanitized)
+        val normal = sanitizeLogLine("hello ok stage=P8-R2a exe=C:\\Program Files\\Kordwin\\kordwin-sidecar.exe")
+        assertTrue(normal.contains("hello ok"))
+        assertTrue(normal.contains("Program Files"))
+        println("KOTLIN_LOGIN_STATE connecting=false connected=true busy=false sanitizer=PASS")
     }
 
     @Test

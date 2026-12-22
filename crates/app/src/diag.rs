@@ -5,6 +5,7 @@
 //!   - `logs/kordwin.log*` (rotated logs, tail-capped, **sanitized**)
 //!   - `logs/crash-*.txt` (latest crash reports, **sanitized**)
 //!   - `logs/perf-report.txt` (latest perf smoke report, if present)
+//!   - `logs/cmp-ui.log` & `logs/sidecar-stderr.log` (P8-R2a Compose UI + sidecar stderr, sanitized)
 //!   - `system.txt` (OS / CPU / memory / GPU adapter / build version)
 //!   - `MANIFEST.txt` (included + excluded list, zero-telemetry note)
 //!
@@ -202,6 +203,8 @@ pub fn export_diagnostics(
             let is_log = name == "kordwin.log"
                 || name == "bridge.log"
                 || name == "self-test-report.txt"
+                || name == "cmp-ui.log"
+                || name == "sidecar-stderr.log"
                 || name
                     .strip_prefix("kordwin.log.")
                     .map(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
@@ -219,6 +222,10 @@ pub fn export_diagnostics(
             1
         } else if n == "self-test-report.txt" {
             2
+        } else if n == "cmp-ui.log" {
+            3
+        } else if n == "sidecar-stderr.log" {
+            4
         } else {
             n.rsplit('.')
                 .next()
@@ -393,6 +400,16 @@ mod tests {
         )
         .unwrap();
         std::fs::write(logs.join("perf-report.txt"), "t_first_frame_ms=400.00\n").unwrap();
+        std::fs::write(
+            logs.join("cmp-ui.log"),
+            "2026-12-23 INFO cmp-ui hello ok\nCookie: SID=fake_cookie_marker_1\nhttp://alice:fake_password_marker@127.0.0.1:7890\n",
+        )
+        .unwrap();
+        std::fs::write(
+            logs.join("sidecar-stderr.log"),
+            "sidecar stderr line ok\nproxy host=127.0.0.1 port=7890 pass=fake_password_marker\n",
+        )
+        .unwrap();
         // Unrelated file in logs must not be picked up (whitelist).
         std::fs::write(logs.join("secret-note.txt"), "sentinel_not_included_file").unwrap();
         // covers cache
@@ -408,6 +425,8 @@ mod tests {
             "logs/bridge.log",
             "logs/crash-20261221-220000.txt",
             "logs/perf-report.txt",
+            "logs/cmp-ui.log",
+            "logs/sidecar-stderr.log",
             "system.txt",
             "MANIFEST.txt",
         ] {

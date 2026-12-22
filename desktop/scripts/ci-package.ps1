@@ -15,6 +15,8 @@ if (Test-Path $rd) { Copy-Item -Force $rd (Join-Path $AppDir 'README.txt') }
 
 $exe = Join-Path $AppDir 'Kordwin.exe'
 if (-not (Test-Path $exe)) { throw "Kordwin.exe not found in $AppDir" }
+if (-not (Test-Path (Join-Path $AppDir 'kordwin-sidecar.exe'))) { throw "kordwin-sidecar.exe missing in $AppDir before packaging" }
+if (-not (Test-Path (Join-Path $AppDir 'README.txt'))) { throw "README.txt missing in app-image" }
 
 function Get-DirBytes([string]$path) {
     $sum = 0L
@@ -22,7 +24,52 @@ function Get-DirBytes([string]$path) {
     return $sum
 }
 
-$zip = Join-Path $OutDir 'kordwin-cmp-win.zip'
+# File list of app-image (verified to contain sidecar/README/licenses)
+Get-ChildItem -Path $AppDir -Recurse -File | ForEach-Object { $_.FullName.Substring($AppDir.Length).TrimStart('\') } |
+    Sort-Object | Set-Content -Path (Join-Path $Reports 'app-image-files.txt') -Encoding UTF8
+$appList = Get-Content (Join-Path $Reports 'app-image-files.txt') -Raw
+if ($appList -notmatch 'kordwin-sidecar\.exe') { throw "app-image-files.txt missing kordwin-sidecar.exe" }
+Write-Host "APP_IMAGE_HAS_SIDECAR=True APP_IMAGE_HAS_README=$($appList -match 'README\.txt') APP_IMAGE_HAS_LICENSES=$($appList -match 'licenses')"
+
+# Locate installers produced by Gradle packageReleaseMsi/packageReleaseExe
+$msi = Get-ChildItem "desktop/build/compose/binaries" -Recurse -Filter '*.msi' -ErrorAction SilentlyContinue | Select-Object -First 1
+$instBuilt = Get-ChildItem "desktop/build/compose/binaries" -Recurse -Filter 'Kordwin-0.*.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($null -eq $instBuilt) { throw "jpackage installer EXE not found under desktop/build/compose/binaries" }
+$setupOut = Join-Path $OutDir 'kordwin-cmp-r2a-setup.exe'
+Copy-Item -Force $instBuilt.FullName $setupOut
+$msiOut = $null
+if ($msi) {
+    $msiOut = Join-Path $OutDir 'kordwin-cmp-r2a.msi'
+    Copy-Item -Force $msi.FullName $msiOut
+}
+
+# Installer PE header + optional 7z file list inspection
+$hdr = ([System.IO.File]::ReadAllBytes($setupOut))[0..1]
+$peOk = ($hdr[0] -eq 0x4D -and $hdr[1] -eq 0x5A)
+Write-Host "INSTALLER_PE_MZ=$peOk SETUP_BYTES=$((Get-Item $setupOut).Length)"
+if (-not $peOk) { throw "setup exe is not a PE (MZ header missing)" }
+$sevenExe = $null
+if (Test-Path "C:\Program Files\7-Zip\7z.exe") { $sevenExe = "C:\Program Files\7-Zip\7z.exe" }
+else {
+    $sevenCmd = Get-Command 7z.exe -ErrorAction SilentlyContinue
+    if ($sevenCmd) { $sevenExe = $sevenCmd.Source }
+}
+if ($sevenExe) {
+    $listFile = Join-Path $Reports 'installer-contents.txt'
+    & $sevenExe l $setupOut > $listFile 2>&1
+    $listText = Get-Content $listFile -Raw -ErrorAction SilentlyContinue
+    Write-Host "INSTALLER_7Z_LISTED_SIDECAR=$($listText -match 'kordwin-sidecar\.exe')"
+    if ($msi) {
+        $msiList = Join-Path $Reports 'msi-contents.txt'
+        & $sevenExe l $msi.FullName > $msiList 2>&1
+        $msiText = Get-Content $msiList -Raw -ErrorAction SilentlyContinue
+        Write-Host "MSI_7Z_LISTED_SIDECAR=$($msiText -match 'kordwin-sidecar\.exe')"
+    }
+} else {
+    Write-Host "INSTALLER_7Z=unavailable; verified via app-image file list + install-layout smoke"
+}
+
+$zip = Join-Path $OutDir 'kordwin-cmp-r2a-win.zip'
 if (Test-Path $zip) { Remove-Item -Force $zip }
 Compress-Archive -Path (Join-Path $AppDir '*') -DestinationPath $zip -CompressionLevel Optimal
 
@@ -30,10 +77,8 @@ $sizeLines = @()
 $sizeLines += "APP_IMAGE_BYTES=$(Get-DirBytes $AppDir)"
 $sizeLines += "PORTABLE_ZIP_BYTES=$((Get-Item $zip).Length)"
 $sizeLines += "SIDECAR_BYTES=$((Get-Item (Join-Path $AppDir 'kordwin-sidecar.exe')).Length)"
-$msi = Get-ChildItem "desktop/build/compose/binaries" -Recurse -Filter '*.msi' -ErrorAction SilentlyContinue | Select-Object -First 1
-$inst = Get-ChildItem "desktop/build/compose/binaries" -Recurse -Filter 'Kordwin-0.*.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+$sizeLines += "SETUP_EXE_BYTES=$((Get-Item $setupOut).Length)"
 if ($msi) { $sizeLines += "MSI_BYTES=$($msi.Length)" } else { $sizeLines += "MSI_BYTES=MISSING" }
-if ($inst) { $sizeLines += "INSTALLER_EXE_BYTES=$($inst.Length)" } else { $sizeLines += "INSTALLER_EXE_BYTES=MISSING" }
 $sizeLines | Set-Content -Path (Join-Path $Reports 'sizes.txt') -Encoding UTF8
 $sizeLines | ForEach-Object { Write-Host $_ }
 
@@ -41,6 +86,89 @@ $sizeLines | ForEach-Object { Write-Host $_ }
 $renderDir = Join-Path $Reports 'render'
 & $exe --render-dir $renderDir | Out-Host
 Write-Host "RENDER_COUNT=$((Get-ChildItem $renderDir -Filter *.png -ErrorAction SilentlyContinue | Measure-Object).Count)"
+
+function Assert-SmokeLogs([string]$dd, [string]$label, [bool]$expectLegacy) {
+    $cmpLog = Join-Path $dd 'logs\cmp-ui.log'
+    $klog = Join-Path $dd 'logs\kordwin.log'
+    $errLog = Join-Path $dd 'logs\sidecar-stderr.log'
+    if (-not (Test-Path $cmpLog)) { throw "[$label] missing cmp-ui.log ($cmpLog)" }
+    if (-not (Test-Path $klog)) { throw "[$label] missing kordwin.log ($klog)" }
+    $cmpText = Get-Content $cmpLog -Raw
+    $kText = Get-Content $klog -Raw
+    $errText = if (Test-Path $errLog) { Get-Content $errLog -Raw } else { "" }
+    $helloOk = $cmpText -match 'hello ok'
+    $started = $kText -match 'kordwin-sidecar starting'
+    $stage = $kText -match 'stage=P8-R2a'
+    $cmpStage = $cmpText -match 'stage=P8-R2a'
+    $panic = $errText -match '(?i)panic|thread .* panicked'
+    $lockLine = $kText -match 'old_egui_lock_present=true \(ignored for cmp sidecar\)'
+    $lockFalse = $kText -match 'old_egui_lock_present=false \(ignored for cmp sidecar\)'
+    $sensitive = $cmpText -match '(?i)cookie:|sapisid|password=|socks5://|https?://'
+    Write-Host "SMOKE_${label}_HELLO=$helloOk SIDECAR_STARTED=$started STAGE=$stage CMP_STAGE=$cmpStage PANIC=$panic OLD_LOCK_TRUE=$lockLine OLD_LOCK_FALSE=$lockFalse SENSITIVE_IN_CMP_LOG=$sensitive"
+    if (-not $helloOk) { throw "[$label] cmp-ui.log missing 'hello ok'" }
+    if (-not $started) { throw "[$label] kordwin.log missing 'kordwin-sidecar starting'" }
+    if (-not $stage) { throw "[$label] kordwin.log stage=P8-R2a missing" }
+    if (-not $cmpStage) { throw "[$label] cmp-ui.log stage=P8-R2a missing" }
+    if ($panic) { throw "[$label] sidecar-stderr.log contains panic" }
+    if ($expectLegacy -and -not $lockLine) { throw "[$label] expected old_egui_lock_present=true" }
+    if ($sensitive) { throw "[$label] cmp-ui.log contains sensitive-looking text" }
+}
+
+# Smoke scenario 1: fresh temp data_dir
+$ddFresh = Join-Path $env:TEMP 'kordwin-smoke-fresh'
+Remove-Item -Recurse -Force $ddFresh -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force $ddFresh | Out-Null
+$p = Start-Process -FilePath $exe -ArgumentList @('--smoke', '--data-dir', $ddFresh) -PassThru
+Wait-Process -Id $p.Id -Timeout 40 -ErrorAction SilentlyContinue
+if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force; throw "fresh smoke did not exit" }
+if ($p.ExitCode -ne 0) { throw "fresh smoke exit code $($p.ExitCode)" }
+Assert-SmokeLogs $ddFresh 'FRESH' $false
+
+# Smoke scenario 2: legacy egui instance.lock held by another process (python msvcrt lock)
+$ddLegacy = Join-Path $env:TEMP 'kordwin-smoke-legacy'
+Remove-Item -Recurse -Force $ddLegacy -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force $ddLegacy | Out-Null
+$lockFile = Join-Path $ddLegacy 'instance.lock'
+New-Item -ItemType File -Force -Path $lockFile | Out-Null
+$py = (Get-Command python -ErrorAction SilentlyContinue).Source
+if (-not $py) { throw "python not found on runner; cannot hold legacy lock" }
+$lockScript = Join-Path $env:TEMP 'kordwin-hold-legacy-lock.py'
+@"
+import msvcrt, sys, time
+f = open(sys.argv[1], 'a+b')
+f.seek(0)
+msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+print('LOCKED', flush=True)
+time.sleep(45)
+"@ | Set-Content -Path $lockScript -Encoding ASCII
+$lockProc = Start-Process -FilePath $py -ArgumentList @($lockScript, $lockFile) -PassThru -WindowStyle Hidden
+Start-Sleep -Milliseconds 1200
+if ($lockProc.HasExited) { throw "legacy lock holder exited early code=$($lockProc.ExitCode)" }
+$p2 = Start-Process -FilePath $exe -ArgumentList @('--smoke', '--data-dir', $ddLegacy) -PassThru
+Wait-Process -Id $p2.Id -Timeout 40 -ErrorAction SilentlyContinue
+if (-not $p2.HasExited) { Stop-Process -Id $p2.Id -Force; Stop-Process -Id $lockProc.Id -Force -ErrorAction SilentlyContinue; throw "legacy-lock smoke did not exit" }
+Stop-Process -Id $lockProc.Id -Force -ErrorAction SilentlyContinue
+if ($p2.ExitCode -ne 0) { throw "legacy-lock smoke exit code $($p2.ExitCode)" }
+Assert-SmokeLogs $ddLegacy 'LEGACY_LOCK' $true
+
+# Smoke scenario 3: app-image copied into a path with spaces (install layout)
+$spaceRoot = Join-Path $env:TEMP 'Kordwin Install Space Test'
+Remove-Item -Recurse -Force $spaceRoot -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force $spaceRoot | Out-Null
+Copy-Item -Path (Join-Path $AppDir '*') -Destination $spaceRoot -Recurse -Force
+$spaceExe = Join-Path $spaceRoot 'Kordwin.exe'
+$ddSpace = Join-Path $env:TEMP 'kordwin-smoke-space'
+Remove-Item -Recurse -Force $ddSpace -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force $ddSpace | Out-Null
+Push-Location $env:TEMP
+$p3 = Start-Process -FilePath $spaceExe -ArgumentList @('--smoke', '--data-dir', $ddSpace) -PassThru
+Wait-Process -Id $p3.Id -Timeout 40 -ErrorAction SilentlyContinue
+Pop-Location
+if (-not $p3.HasExited) { Stop-Process -Id $p3.Id -Force; throw "space-path smoke did not exit" }
+if ($p3.ExitCode -ne 0) { throw "space-path smoke exit code $($p3.ExitCode)" }
+Assert-SmokeLogs $ddSpace 'SPACE_PATH' $false
+$spaceCmp = Get-Content (Join-Path $ddSpace 'logs\cmp-ui.log') -Raw
+Write-Host "SPACE_PATH_SIDECAR_LOGGED=$($spaceCmp -match 'Kordwin Install Space Test')"
 
 # Cold start (AOT ON release app-image, 3 runs: process creation -> first frame visible)
 $starts = @()
@@ -58,18 +186,8 @@ for ($i = 0; $i -lt 3; $i++) {
         if ($line -match 'cold_from_process_ms=(\d+)') { $starts += [int]$Matches[1] }
         Write-Host "COLD_START_RUN_$i=$($starts[-1])"
     }
-    $klog = Join-Path $dd 'logs\kordwin.log'
-    if (Test-Path $klog) {
-        $logText = Get-Content $klog -Raw
-        $scStart = $logText -match 'kordwin-sidecar starting'
-        $scStage = $logText -match 'stage=P8-R1'
-        Write-Host "SIDECAR_LOG_RUN_$i started=$scStart stage_p8r1=$scStage"
-        if ($i -eq 0 -and (-not $scStart -or -not $scStage)) { throw "sidecar did not launch during smoke run; log=$klog" }
-    } else {
-        Write-Host "SIDECAR_LOG_RUN_$i missing=$klog"
-        if ($i -eq 0) { throw "missing sidecar log after smoke: $klog" }
-    }
-    Start-Sleep -Milliseconds 400
+    try { Assert-SmokeLogs $dd "COLD_$i" $false } catch { Write-Host "COLD_${i}_LOGCHECK_FAILED=$($_.Exception.Message)"; throw }
+    Start-Sleep -Milliseconds 300
     Get-Process -Name 'Kordwin','kordwin-sidecar' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 }
 $coldLines = @()

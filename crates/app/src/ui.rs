@@ -4732,9 +4732,11 @@ impl KordwinUi {
         if self.self_test_pending_start {
             return;
         }
+        // P7-F1f: start the 90s clock here so any pending-library wait also
+        // counts toward the total self-test timeout.
+        self.self_test_started = Some(Instant::now());
         if self.session.is_authenticated() && self.library.is_none() {
             self.self_test_pending_start = true;
-            self.self_test_started = Some(Instant::now());
             if !self.library_loading {
                 self.start_library_load();
             }
@@ -4847,7 +4849,9 @@ impl KordwinUi {
             candidates,
         };
         self.self_test = Some(crate::self_test::SelfTestMachine::new(0, env));
-        self.self_test_started = Some(Instant::now());
+        if self.self_test_started.is_none() {
+            self.self_test_started = Some(Instant::now());
+        }
     }
 
     fn self_test_tick(&mut self, ctx: &egui::Context) {

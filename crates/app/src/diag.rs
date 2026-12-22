@@ -30,7 +30,7 @@ pub const EXCLUDED: &[&str] = &[
 ];
 
 const MAX_LOG_BYTES: usize = 128 * 1024;
-const MAX_LOG_FILES: usize = 4;
+const MAX_LOG_FILES: usize = 5;
 const MAX_CRASH_FILES: usize = 4;
 
 /// Result of a diagnostics bundle export.
@@ -200,6 +200,7 @@ pub fn export_diagnostics(
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().to_string();
             let is_log = name == "kordwin.log"
+                || name == "bridge.log"
                 || name
                     .strip_prefix("kordwin.log.")
                     .map(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
@@ -213,6 +214,8 @@ pub fn export_diagnostics(
     log_names.sort_by_key(|n| {
         if n == "kordwin.log" {
             0
+        } else if n == "bridge.log" {
+            1
         } else {
             n.rsplit('.')
                 .next()
@@ -373,6 +376,11 @@ mod tests {
         .unwrap();
         std::fs::write(logs.join("kordwin.log.1"), "old rotated log line\n").unwrap();
         std::fs::write(
+            logs.join("bridge.log"),
+            "bridge child start url_host=music.youtube.com\nCookie: SID=fake_cookie_marker_1\n",
+        )
+        .unwrap();
+        std::fs::write(
             logs.join("crash-20261221-220000.txt"),
             concat!(
                 "Kordwin crash report\npanic: ",
@@ -394,6 +402,7 @@ mod tests {
         for want in [
             "logs/kordwin.log",
             "logs/kordwin.log.1",
+            "logs/bridge.log",
             "logs/crash-20261221-220000.txt",
             "logs/perf-report.txt",
             "system.txt",
@@ -436,6 +445,11 @@ mod tests {
             );
         }
         assert!(all_text.contains("start ok"), "normal log line kept");
+        assert!(
+            all_text.contains("url_host=music.youtube.com"),
+            "bridge.log kept"
+        );
+        assert!(!all_text.contains("SID=fake_cookie_marker_1"));
         assert!(all_text.contains("<redacted: sensitive line>"));
         assert!(all_text.contains("gpu_adapter: llvmpipe | Gl | Cpu"));
         assert!(all_text.contains("zero telemetry"));

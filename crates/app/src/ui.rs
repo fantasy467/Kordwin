@@ -971,12 +971,44 @@ impl KordwinUi {
 
     fn open_item(&mut self, item: &TrackItem) {
         if let Some(id) = &item.browse_id {
-            let kind = match item.page_type.as_deref() {
-                Some(p) if p.contains("ALBUM") => DetailKind::Album,
-                Some(p) if p.contains("ARTIST") => DetailKind::Artist,
-                _ => DetailKind::Playlist,
-            };
-            self.state.navigate(Route::Detail(kind, id.clone()));
+            // P7-F1b: `FEmusic_*` are explore/mood categories, not playlist
+            // details. Map mood/genre categories to the Explore mood filter.
+            if id.starts_with("FEmusic_")
+                || item
+                    .page_type
+                    .as_deref()
+                    .map(|p| p.contains("MOOD"))
+                    .unwrap_or(false)
+            {
+                if id.contains("moods_and_genres")
+                    || id.contains("moods")
+                    || id.contains("genres")
+                    || item
+                        .page_type
+                        .as_deref()
+                        .map(|p| p.contains("MOOD"))
+                        .unwrap_or(false)
+                {
+                    self.explore_filter = 1;
+                }
+                log::info!(
+                    "open_item explore_category id={} page_type={}",
+                    id,
+                    item.page_type.as_deref().unwrap_or("")
+                );
+                self.state.navigate(Route::Explore);
+                return;
+            }
+            if let Some(kind) = crate::shell::detail_kind_for_browse(id, item.page_type.as_deref())
+            {
+                log::info!(
+                    "open_item kind={} id={} page_type={}",
+                    kind.as_str(),
+                    id,
+                    item.page_type.as_deref().unwrap_or("")
+                );
+                self.state.navigate(Route::Detail(kind, id.clone()));
+            }
         } else if let Some(vid) = &item.video_id {
             // P3: a playable track → enqueue + play (queue state machine).
             let thumb = item.best_thumbnail().map(|t| t.url.clone());
@@ -1548,8 +1580,20 @@ impl KordwinUi {
             // InnerTube then returned empty/400 payloads (empty detail page).
             // Every browse now shares the same session + visitor context.
             Self::ensure_visitor(&mut client, &store).await;
+            log::info!(
+                "detail request kind={} id={}",
+                kind.as_str(),
+                id_for_log
+            );
             let result = match kind {
-                crate::shell::DetailKind::Album => client.album(&id).await.map(DetailData::Album),
+                crate::shell::DetailKind::Album => match client.album(&id).await {
+                    Ok(a) if a.tracks.is_empty() => Err(ytm_api::ApiError::Parse(format!(
+                        "专辑详情未返回曲目（title_len={}）",
+                        a.title.chars().count()
+                    ))),
+                    Ok(a) => Ok(DetailData::Album(a)),
+                    Err(e) => Err(e),
+                },
                 crate::shell::DetailKind::Playlist => {
                     client.playlist(&id).await.map(DetailData::Playlist)
                 }
@@ -7081,6 +7125,10 @@ fn demo_library_page() -> LibraryPage {
     LibraryPage {
         playlists,
         liked_songs: liked,
+        albums: Vec::new(),
+        artists: Vec::new(),
+        songs: Vec::new(),
+        continuation: None,
         skipped_renderers: 0,
     }
 }

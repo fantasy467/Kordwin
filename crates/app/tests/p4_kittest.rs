@@ -494,8 +494,8 @@ fn d23_3_defects_regressions_home() {
     harness.run();
     // ① 左下角版本/阶段标签：当前阶段 + 构建标识，不再是 P1。
     let ver = kordwin_app::version_label();
-    assert_eq!(kordwin_app::APP_STAGE, "P7-F1");
-    assert!(ver.starts_with("Kordwin v0.1.0 · P7-F1 · "), "ver={ver}");
+    assert_eq!(kordwin_app::APP_STAGE, "P7-F1b");
+    assert!(ver.starts_with("Kordwin v0.1.0 · P7-F1b · "), "ver={ver}");
     let hash = ver.rsplit(" · ").next().unwrap_or("");
     assert!(
         hash.len() >= 7 && hash.chars().all(|c| c.is_ascii_hexdigit()),

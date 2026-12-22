@@ -76,6 +76,32 @@ impl Route {
 }
 
 /// Pure route/history model behind the P1 shell (unit-testable without a window).
+/// P7-F1b: routing kind for a browse item — browseId prefix wins over the
+/// pageType hint (nested artist chips used to misclassify `MPREb_…` albums as
+/// artists). `FEmusic_*` mood/genre browse ids are explore categories, never
+/// playlist details (returns None).
+pub fn detail_kind_for_browse(browse_id: &str, page_type: Option<&str>) -> Option<DetailKind> {
+    if browse_id.starts_with("FEmusic_") {
+        return None;
+    }
+    if browse_id.starts_with("MPRE") {
+        return Some(DetailKind::Album);
+    }
+    if browse_id.starts_with("VL") {
+        return Some(DetailKind::Playlist);
+    }
+    if browse_id.starts_with("UC") {
+        return Some(DetailKind::Artist);
+    }
+    match page_type {
+        Some(p) if p.contains("ALBUM") => Some(DetailKind::Album),
+        Some(p) if p.contains("ARTIST") || p.contains("USER_CHANNEL") => Some(DetailKind::Artist),
+        Some(p) if p.contains("PLAYLIST") => Some(DetailKind::Playlist),
+        Some(p) if p.contains("MOOD") => None,
+        _ => Some(DetailKind::Playlist),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ShellState {
     route: Route,
@@ -215,6 +241,41 @@ mod tests {
         assert_eq!(s.route(), Route::Settings(SettingsTab::Network));
         s.on_ctrl_comma();
         assert_eq!(s.route(), Route::Settings(SettingsTab::Account));
+    }
+
+    #[test]
+    fn detail_kind_uses_browse_id_prefix_before_page_type() {
+        // H3M-style album card that also embeds an artist chip.
+        assert_eq!(
+            detail_kind_for_browse("MPREb_MPU6eis6IlG", Some("MUSIC_PAGE_TYPE_ARTIST")),
+            Some(DetailKind::Album)
+        );
+        assert_eq!(
+            detail_kind_for_browse("MPREb_uDrJoRLmr6j", Some("MUSIC_PAGE_TYPE_ARTIST")),
+            Some(DetailKind::Album)
+        );
+        assert_eq!(
+            detail_kind_for_browse("VLPL_test", Some("MUSIC_PAGE_TYPE_ARTIST")),
+            Some(DetailKind::Playlist)
+        );
+        assert_eq!(
+            detail_kind_for_browse("UC12345", Some("MUSIC_PAGE_TYPE_ALBUM")),
+            Some(DetailKind::Artist)
+        );
+        // Explore mood/genre category must not open playlist detail.
+        assert_eq!(
+            detail_kind_for_browse("FEmusic_moods_and_genres", Some("MUSIC_PAGE_TYPE_PLAYLIST")),
+            None
+        );
+        // Fallback to page_type when prefix is unknown.
+        assert_eq!(
+            detail_kind_for_browse("MPLYt_abc", Some("MUSIC_PAGE_TYPE_ALBUM")),
+            Some(DetailKind::Album)
+        );
+        assert_eq!(
+            detail_kind_for_browse("MPLYt_abc", Some("MUSIC_PAGE_TYPE_MOOD_CATEGORY")),
+            None
+        );
     }
 
     #[test]

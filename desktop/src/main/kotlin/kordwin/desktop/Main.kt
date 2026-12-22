@@ -158,6 +158,11 @@ fun main(args: Array<String>) {
             val win = window
             LaunchedEffect(Unit) {
                 withFrameNanos { }
+                if (System.getProperty("compose.aot.training-run") == "true") {
+                    delay(1200)
+                    exitApplication()
+                    return@LaunchedEffect
+                }
                 val epoch = System.currentTimeMillis()
                 val start = ProcessHandle.current().info().startInstant().map { it.toEpochMilli() }.orElse(0L)
                 cfg.firstFrameOut?.let { path ->

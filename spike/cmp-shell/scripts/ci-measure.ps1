@@ -57,7 +57,8 @@ function Measure-ColdStart([string]$exe, [string]$label, [int]$runs = 3) {
     $ok = @($vals | Where-Object { $_ -ge 0 })
     if ($ok.Count -gt 0) {
         $sorted = $ok | Sort-Object
-        $median = if ($sorted.Count % 2 -eq 1) { $sorted[[int]($sorted.Count / 2)] } else { [math]::Round(($sorted[$sorted.Count / 2 - 1] + $sorted[$sorted.Count / 2]) / 2, 1) }
+        $mid = [int][math]::Floor($sorted.Count / 2)
+        if ($sorted.Count % 2 -eq 1) { $median = $sorted[$mid] } else { $median = [math]::Round(($sorted[$mid - 1] + $sorted[$mid]) / 2, 1) }
         Write-Log "COLD_START_SUMMARY label=$label runs=$($ok -join ',') median_ms=$median min_ms=$($sorted[0]) max_ms=$($sorted[-1])"
     }
 }

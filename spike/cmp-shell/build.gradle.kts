@@ -27,7 +27,7 @@ kotlin {
 compose.desktop {
     application {
         mainClass = "kordwin.spike.MainKt"
-        jvmArgs += listOf("-Dfile.encoding=UTF-8")
+        jvmArgs += listOf("-Dfile.encoding=UTF-8", "-Xmx256m")
         nativeDistributions {
             targetFormats(TargetFormat.Msi, TargetFormat.Exe)
             packageName = "KordwinCmpSpike"

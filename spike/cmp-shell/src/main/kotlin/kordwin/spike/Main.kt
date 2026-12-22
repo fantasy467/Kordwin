@@ -126,9 +126,21 @@ data class SpikeConfig(
 
 fun parseConfig(args: Array<String>): SpikeConfig {
     var cfg = SpikeConfig()
-    for (arg in args) {
-        val key = arg.substringBefore('=')
-        val value = arg.substringAfter('=', "")
+    val valueKeys = setOf(
+        "--page", "--theme", "--metrics-out", "--first-frame-out", "--window-capture",
+        "--render-dir", "--load-covers", "--hold-seconds", "--window-width", "--window-height",
+        "--diag-out",
+    )
+    var i = 0
+    while (i < args.size) {
+        val arg = args[i]
+        val eq = arg.indexOf('=')
+        val key = if (eq >= 0) arg.substring(0, eq) else arg
+        var value = if (eq >= 0) arg.substring(eq + 1) else ""
+        if (eq < 0 && key in valueKeys && i + 1 < args.size && !args[i + 1].startsWith("--")) {
+            value = args[i + 1]
+            i += 1
+        }
         cfg = when (key) {
             "--page" -> cfg.copy(page = value.ifBlank { "main" })
             "--theme" -> cfg.copy(theme = value.ifBlank { "light" })
@@ -136,14 +148,15 @@ fun parseConfig(args: Array<String>): SpikeConfig {
             "--first-frame-out" -> cfg.copy(firstFrameOut = value)
             "--window-capture" -> cfg.copy(captureFile = value)
             "--render-dir" -> cfg.copy(renderDir = value)
-            "--load-covers" -> cfg.copy(loadCovers = value.toIntOrNull() ?: 6)
-            "--hold-seconds" -> cfg.copy(holdSeconds = value.toIntOrNull() ?: 0)
-            "--smoke" -> cfg.copy(smoke = true)
+            "--load-covers" -> cfg.copy(loadCovers = (if (eq >= 0) value else value).toIntOrNull() ?: cfg.loadCovers)
+            "--hold-seconds" -> cfg.copy(holdSeconds = value.toIntOrNull() ?: cfg.holdSeconds)
             "--window-width" -> cfg.copy(windowWidth = value.toIntOrNull() ?: 1280)
             "--window-height" -> cfg.copy(windowHeight = value.toIntOrNull() ?: 860)
             "--diag-out" -> cfg.copy(diagOut = value)
+            "--smoke" -> cfg.copy(smoke = true)
             else -> cfg
         }
+        i += 1
     }
     return cfg
 }

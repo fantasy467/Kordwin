@@ -3,6 +3,7 @@
 use crate::error::ApiError;
 use crate::models::{
     AlbumDetail, ArtistDetail, HomePage, LibraryPage, PlayerData, PlaylistDetail, SearchResults,
+    TrackDetail,
 };
 use crate::parse;
 use kordwin_proxy::Egress;
@@ -258,6 +259,16 @@ impl YtmClient {
             .post("browse", json!({ "browseId": browse_id }))
             .await?;
         Ok(parse::parse_artist(&v, browse_id))
+    }
+
+    /// Single-track detail metadata via the watch-next endpoint. Uses the
+    /// signed-in session + visitorData context attached by `post` (same as
+    /// every other browse request), never fetches stream URLs.
+    pub async fn track(&self, video_id: &str) -> Result<TrackDetail, ApiError> {
+        let mut body = self.context();
+        body["videoId"] = json!(video_id);
+        let v = self.post("next", body).await?;
+        Ok(parse::parse_track_detail(&v, video_id))
     }
 
     /// Signed-in personal library browse (playlists + liked songs).

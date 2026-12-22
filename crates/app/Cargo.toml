@@ -12,6 +12,11 @@ path = "src/lib.rs"
 name = "kordwin"
 path = "src/main.rs"
 
+[features]
+default = []
+# Dev-only screenshot fixtures (mock/demo seed, bridge fixture). Never in release.
+dev-fixtures = ["kordwin-engine/dev-fixtures", "kordwin-ytm-auth/dev-fixtures"]
+
 [dependencies]
 anyhow.workspace = true
 eframe.workspace = true

@@ -18,9 +18,9 @@ pub mod perf;
 pub mod queue;
 
 pub use backend::{BackendError, BackendKind, PlayerBackend};
-pub use bridge_protocol::{
-    fixture_bridge_html, watch_url, BridgeBackend, BridgeCmd, BridgeState, COMMAND_TIMEOUT,
-};
+#[cfg(any(test, feature = "dev-fixtures"))]
+pub use bridge_protocol::fixture_bridge_html;
+pub use bridge_protocol::{watch_url, BridgeBackend, BridgeCmd, BridgeState, COMMAND_TIMEOUT};
 pub use controller::PlayerController;
 pub use health::{BridgeHealth, HealthConfig};
 pub use queue::{PlayerEvent, Queue, QueueCore, QueueOp, QueueState, RepeatMode, TrackRef};

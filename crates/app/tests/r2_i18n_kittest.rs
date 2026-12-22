@@ -30,8 +30,18 @@ fn make_ui(dir: &Path) -> KordwinUi {
         let _ = s.set(boot::WELCOME_DONE_KEY, "1");
     }
     let b = boot::boot(dir.to_path_buf());
+    let queue_raw = b.queue_raw.clone();
     let mut ui = KordwinUi::new_headless(b, Instant::now());
     ui.show_welcome = false;
+    // P7-F1: production backend is the real hidden bridge; kittest drives
+    // playback through the test-only MockBackend (cfg/test code only).
+    ui.player = kordwin_engine::PlayerController::new(
+        Box::new(kordwin_engine::backend::MockBackend::demo()),
+        kordwin_core::events::EventBus::new(),
+    );
+    if let Some(raw) = queue_raw.as_deref() {
+        ui.restore_persisted_queue(raw);
+    }
     ui
 }
 

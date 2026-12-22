@@ -20,6 +20,8 @@ windows-sys = { workspace = true }
 [features]
 default = []
 login-window = ["dep:wry", "dep:tao", "dep:gtk"]
+# Dev-only fake login page helpers (never enabled in release builds).
+dev-fixtures = []
 
 [dependencies.wry]
 workspace = true

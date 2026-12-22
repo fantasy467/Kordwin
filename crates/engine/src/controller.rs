@@ -65,6 +65,43 @@ impl PlayerController {
         self.core.state
     }
 
+    /// Push a volume change to the backend immediately (UI sliders/mute do not
+    /// go through the queue state machine, but the real bridge needs the value).
+    pub fn set_volume(&mut self, volume: f32) {
+        let v = volume.clamp(0.0, 1.0);
+        self.core.volume = v;
+        if matches!(
+            self.core.state,
+            QueueState::Loading | QueueState::Playing | QueueState::Paused | QueueState::Buffering
+        ) {
+            if let Err(e) = self.backend.set_volume(v) {
+                self.backend_failures += 1;
+                let derived = self.core.apply_event(PlayerEvent::Error { message: e.0 });
+                self.publish(derived);
+            }
+        }
+    }
+
+    /// Push the muted flag to the backend (`<video>.muted` on the real bridge).
+    pub fn set_muted(&mut self, muted: bool) {
+        if matches!(
+            self.core.state,
+            QueueState::Loading | QueueState::Playing | QueueState::Paused | QueueState::Buffering
+        ) {
+            if let Err(e) = self.backend.set_muted(muted) {
+                self.backend_failures += 1;
+                let derived = self.core.apply_event(PlayerEvent::Error { message: e.0 });
+                self.publish(derived);
+            }
+        }
+    }
+
+    /// Ask the active backend to release external resources (hidden bridge
+    /// process) while keeping the queue state intact.
+    pub fn shutdown_backend(&mut self) {
+        self.backend.shutdown();
+    }
+
     /// Execute a UI command: state machine first (cheap validation), then
     /// backend calls derived from the resulting events, then publish.
     /// Illegal transitions never reach the backend.
@@ -90,11 +127,16 @@ impl PlayerController {
     /// Event-driven backend dispatch: every machine-approved event maps to a
     /// concrete backend command, so "queue ended" (Stopped) also stops audio.
     fn push_backend_for_events(&mut self, events: &[PlayerEvent]) {
+        let volume = self.core.volume;
         for ev in events {
             let res = match ev {
                 PlayerEvent::Started { track } => {
                     // (Re)load then play — Start means "make this track audible".
-                    self.backend.load(track).and_then(|_| self.backend.play())
+                    // Also sync the controller's volume to the new backend.
+                    self.backend
+                        .load(track)
+                        .and_then(|_| self.backend.set_volume(volume))
+                        .and_then(|_| self.backend.play())
                 }
                 PlayerEvent::Playing => self.backend.play(),
                 PlayerEvent::Paused => self.backend.pause(),
@@ -116,8 +158,26 @@ impl PlayerController {
     }
 
     /// Handle a backend event (progress tick, ended, error…), publish derived events.
+    /// Derived `Started`/`Stopped` transitions (e.g. natural-end auto-advance)
+    /// are dispatched to the backend too, so the next track really plays.
     pub fn handle_event(&mut self, ev: PlayerEvent) {
         let events = self.core.apply_event(ev);
+        for out in &events {
+            let res = match out {
+                PlayerEvent::Started { track } => self
+                    .backend
+                    .load(track)
+                    .and_then(|_| self.backend.set_volume(self.core.volume))
+                    .and_then(|_| self.backend.play()),
+                PlayerEvent::Stopped => self.backend.stop(),
+                _ => Ok(()),
+            };
+            if let Err(e) = res {
+                self.backend_failures += 1;
+                let derived = self.core.apply_event(PlayerEvent::Error { message: e.0 });
+                self.publish(derived);
+            }
+        }
         self.publish(events);
     }
 

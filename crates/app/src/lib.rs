@@ -5,13 +5,14 @@ pub mod crash;
 pub mod diag;
 pub mod form;
 pub mod pear_import;
+pub mod player;
 pub mod queue_store;
 pub mod shell;
 pub mod ui;
 pub mod update;
 
 /// Current development stage shown in the sidebar / About (D23-3①).
-pub const APP_STAGE: &str = "P6-R3";
+pub const APP_STAGE: &str = "P7-F1";
 
 /// Real build identifier baked in by `build.rs` (short git hash or
 /// `KORDWIN_BUILD_ID` override at build time; never the snapshot pin).
@@ -19,7 +20,7 @@ pub fn build_id() -> String {
     env!("KORDWIN_BUILD_ID").to_string()
 }
 
-/// Build label: `Kordwin v0.1.0 · P6-R3 · <short-hash>`.
+/// Build label: `Kordwin v0.1.0 · P7-F1 · <short-hash>`.
 ///
 /// The short hash is baked in by `build.rs` (reruns on every commit via the
 /// branch ref watch). `KORDWIN_SNAPSHOT_BUILD_ID` is a test-only override used

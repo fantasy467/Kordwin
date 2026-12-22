@@ -26,8 +26,12 @@ struct Args {
     /// Standalone login window (child-process mode): opens the wry login
     /// window, exports cookies to the store, prints the outcome, exits.
     login_window: bool,
-    /// P3-B bridge child-process mode: URL (or --bridge-fixture for the
-    /// local stand-in page) + local relay address; stdio JSON protocol.
+    /// Local relay host:port passed by the parent for the real login window
+    /// (mandatory: login page traffic must go through the local relay).
+    login_proxy: Option<String>,
+    /// Shared persistent WebView profile directory (login + playback bridge).
+    bridge_profile: Option<PathBuf>,
+    /// P3-B bridge child-process mode: URL + local relay address; stdio JSON protocol.
     bridge_url: Option<String>,
     bridge_fixture: bool,
     bridge_relay: Option<String>,
@@ -66,7 +70,10 @@ fn parse_args() -> Args {
             "--detail-kind" => args.detail_kind = it.next(),
             "--perf-report" => args.perf_report = it.next().map(PathBuf::from),
             "--login-window" => args.login_window = true,
+            "--login-proxy" => args.login_proxy = it.next(),
+            "--bridge-profile" => args.bridge_profile = it.next().map(PathBuf::from),
             "--bridge-url" => args.bridge_url = it.next(),
+            #[cfg(feature = "dev-fixtures")]
             "--bridge-fixture" => args.bridge_fixture = true,
             "--bridge-relay" => args.bridge_relay = it.next(),
             "--bridge-visible" => args.bridge_visible = true,
@@ -490,13 +497,33 @@ fn save_color_image_png(path: &std::path::Path, img: &egui::ColorImage) -> anyho
     Ok(())
 }
 
-/// Login window child-process flow: local fixture page (sandbox) exports the
-/// cookie jar over IPC, written to the CookieStore. Outcome is printed without
-/// cookie values. Real Google login stays a G2 manual check.
-fn run_login_flow(data_dir: &std::path::Path) -> anyhow::Result<()> {
+/// Real login window child-process flow: opens the real YouTube Music /
+/// Google sign-in page in a persistent WebView profile through the local
+/// relay, reads cookies from the WebView cookie manager (HttpOnly included)
+/// and merges YouTube-domain cookies into the platform CookieStore.
+/// Outcome is printed without cookie values.
+fn run_login_flow(data_dir: &std::path::Path, login_proxy: Option<&str>) -> anyhow::Result<()> {
     use std::sync::Arc;
-    let store = Arc::new(kordwin_ytm_auth::LinuxCookieStore::new(data_dir));
-    let opts = kordwin_ytm_auth::login_window::LoginOptions::default();
+    let proxy_addr =
+        match login_proxy {
+            Some(raw) => Some(raw.parse().map_err(|_| {
+                anyhow::anyhow!("bad --login-proxy address (expected 127.0.0.1:port)")
+            })?),
+            None => None,
+        };
+    if proxy_addr.is_none() {
+        println!("LOGIN_WINDOW_OUTCOME=ERROR");
+        anyhow::bail!(
+            "本地中继未就绪：登录窗口必须经本地中继，请先在「设置 · 网络与代理」配置并保存代理"
+        );
+    }
+    let store: Arc<dyn kordwin_ytm_auth::CookieStore> =
+        Arc::from(kordwin_ytm_auth::default_store(data_dir)?);
+    let opts = kordwin_ytm_auth::login_window::LoginOptions {
+        profile_dir: kordwin_ytm_auth::login_window::webview_profile_dir(data_dir),
+        proxy_addr,
+        ..Default::default()
+    };
     match kordwin_ytm_auth::login_window::run_login_window(store, opts) {
         Ok(outcome) => {
             println!("LOGIN_WINDOW_OUTCOME={outcome:?}");
@@ -557,7 +584,7 @@ fn main() -> anyhow::Result<()> {
     // Standalone login window child-process mode: no instance lock, no DB, no
     // egui loop (avoids tao/eframe event-loop conflicts in the same process).
     if args.login_window {
-        return run_login_flow(&data_dir);
+        return run_login_flow(&data_dir, args.login_proxy.as_deref());
     }
     // P3-B bridge child-process mode (stdio JSON protocol; main-thread wry).
     if args.bridge_fixture || args.bridge_url.is_some() {
@@ -571,6 +598,7 @@ fn main() -> anyhow::Result<()> {
                 .parse()
                 .map_err(|_| anyhow::anyhow!("bad --bridge-relay address"))?,
             visible: args.bridge_visible,
+            profile: args.bridge_profile.clone(),
         };
         return kordwin_engine::bridge_process::run_bridge_process(&args_p);
     }
@@ -656,6 +684,8 @@ fn main() -> anyhow::Result<()> {
         detail_kind: args.detail_kind.clone(),
         perf_report: args.perf_report.clone(),
         login_window: false,
+        login_proxy: None,
+        bridge_profile: None,
         bridge_url: None,
         bridge_fixture: false,
         bridge_relay: None,

@@ -10,11 +10,18 @@
 //! (WebKitGTK network proxy settings) — direct page egress is prohibited.
 //! Window: `visible(false)`, skips taskbar, does not steal focus.
 
-use crate::bridge_protocol::{fixture_bridge_html, BridgeCmd, BridgeState};
+#[cfg(any(test, feature = "dev-fixtures"))]
+use crate::bridge_protocol::fixture_bridge_html;
+use crate::bridge_protocol::{BridgeCmd, BridgeState};
 use anyhow::{anyhow, Context, Result};
 use serde_json::json;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener};
+#[cfg(any(test, feature = "dev-fixtures"))]
+use std::io::Read;
+use std::io::{BufRead, BufReader, Write};
+use std::net::SocketAddr;
+#[cfg(any(test, feature = "dev-fixtures"))]
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -31,6 +38,26 @@ pub struct BridgeConfig {
     pub relay_addr: SocketAddr,
     /// Show the window (debug only; production is hidden).
     pub visible: bool,
+    /// Shared persistent WebView2 profile directory (login window + bridge).
+    /// `None` falls back to the per-user default under data_dir.
+    pub profile_dir: Option<PathBuf>,
+}
+
+/// Shared persistent WebView2 profile directory.
+/// Windows: `%LOCALAPPDATA%\Kordwin\webview2` (fixed per spec);
+/// non-Windows: `<data_dir>/webview2`.
+pub fn webview_profile_dir(data_dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return PathBuf::from(local).join("Kordwin").join("webview2");
+        }
+        data_dir.join("webview2")
+    }
+    #[cfg(not(windows))]
+    {
+        data_dir.join("webview2")
+    }
 }
 
 impl BridgeConfig {
@@ -41,11 +68,19 @@ impl BridgeConfig {
             "--bridge-relay".to_string(),
             format!("{}:{}", self.relay_addr.ip(), self.relay_addr.port()),
         ];
+        #[cfg(feature = "dev-fixtures")]
         if self.fixture {
             a.push("--bridge-fixture".to_string());
-        } else if let Some(u) = &self.url {
-            a.push("--bridge-url".to_string());
-            a.push(u.clone());
+        }
+        if !self.fixture || cfg!(feature = "dev-fixtures") {
+            if let Some(u) = &self.url {
+                a.push("--bridge-url".to_string());
+                a.push(u.clone());
+            }
+        }
+        if let Some(profile) = &self.profile_dir {
+            a.push("--bridge-profile".to_string());
+            a.push(profile.to_string_lossy().to_string());
         }
         if self.visible {
             a.push("--bridge-visible".to_string());
@@ -60,6 +95,7 @@ impl BridgeConfig {
             fixture: args.fixture,
             relay_addr: args.relay_addr,
             visible: args.visible,
+            profile_dir: args.profile.clone(),
         }
     }
 }
@@ -71,6 +107,7 @@ pub struct BridgeArgs {
     pub fixture: bool,
     pub relay_addr: SocketAddr,
     pub visible: bool,
+    pub profile: Option<PathBuf>,
 }
 
 /// Handles for the controller side.
@@ -174,6 +211,7 @@ pub fn spawn_bridge_process(cfg: &BridgeConfig) -> Result<BridgeHandles> {
                     BridgeCmd::Pause => json!({"op":"pause"}),
                     BridgeCmd::Seek { secs } => json!({"op":"seek","secs":secs}),
                     BridgeCmd::SetVolume { volume } => json!({"op":"set_volume","volume":volume}),
+                    BridgeCmd::SetMuted { muted } => json!({"op":"set_muted","muted":muted}),
                     BridgeCmd::Stop => json!({"op":"stop"}),
                 };
                 let mut guard = cmd_stream.lock().unwrap();
@@ -228,34 +266,75 @@ pub fn run_bridge_process(args: &BridgeArgs) -> Result<()> {
     };
     use wry::{WebContext, WebViewBuilder};
 
+    #[cfg(feature = "dev-fixtures")]
     let fixture_port = if cfg.fixture {
-        Some(start_fixture_server()?)
+        let p = start_fixture_server()?;
+        emit_line(&json!({"type":"fixture","port":p}));
+        Some(p)
     } else {
         None
     };
-    // Report fixture port to the parent before anything else.
-    if let Some(p) = fixture_port {
-        emit_line(&json!({"type":"fixture","port":p}));
+    #[cfg(not(feature = "dev-fixtures"))]
+    if cfg.fixture {
+        return Err(anyhow!("bridge fixture is disabled in production builds"));
     }
 
+    #[cfg(feature = "dev-fixtures")]
     let url = match (&cfg.url, fixture_port) {
         (_, Some(port)) => format!("http://127.0.0.1:{port}/bridge.html"),
-        (Some(u), None) => u.clone(),
-        (None, None) => return Err(anyhow!("bridge needs a url or fixture mode")),
+        (Some(u), _) => u.clone(),
+        (None, None) => return Err(anyhow!("bridge needs a --bridge-url in production")),
+    };
+    #[cfg(not(feature = "dev-fixtures"))]
+    let url = match &cfg.url {
+        Some(u) => u.clone(),
+        None => return Err(anyhow!("bridge needs a --bridge-url in production")),
     };
 
     let event_loop = EventLoop::new();
     // Linux/X11: the GdkWindow must be REALIZED to provide a raw window
     // handle for wry (P0 spike pattern) — build visible, then hide. A hidden
     // window never steals focus.
+    // Windows: build already hidden (visible=false, not focusable) so the
+    // WebView2 bridge never steals focus or shows a taskbar button. Linux/X11:
+    // the GdkWindow must be REALIZED first to provide a raw handle for wry,
+    // then hidden immediately.
+    let realize_visible = cfg.visible || !cfg!(windows);
     let window = WindowBuilder::new()
         .with_title("Kordwin Bridge")
-        .with_visible(true)
+        .with_visible(realize_visible)
+        .with_focused(cfg.visible)
+        .with_focusable(cfg.visible)
         .with_inner_size(tao::dpi::LogicalSize::new(960.0, 540.0))
         .build(&event_loop)
         .context("build bridge window")?;
     if !cfg.visible {
-        window.set_visible(false);
+        #[cfg(windows)]
+        {
+            use tao::platform::windows::WindowExtWindows;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                GetWindowLongPtrW, SetWindowLongPtrW, ShowWindow, GWL_EXSTYLE, SW_HIDE,
+                WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            };
+            let hwnd = window.hwnd() as windows_sys::Win32::Foundation::HWND;
+            unsafe {
+                let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as isize;
+                let next = (ex | WS_EX_NOACTIVATE as isize | WS_EX_TOOLWINDOW as isize)
+                    & !(WS_EX_APPWINDOW as isize);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next as _);
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            let _ = window.set_skip_taskbar(true);
+        }
+        #[cfg(not(windows))]
+        {
+            window.set_visible(false);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use tao::platform::windows::WindowExtWindows;
+        let _ = window.set_skip_taskbar(true);
     }
     #[cfg(target_os = "linux")]
     {
@@ -316,6 +395,12 @@ pub fn run_bridge_process(args: &BridgeArgs) -> Result<()> {
                                             .unwrap_or(1.0)
                                             as f32,
                                     },
+                                    "set_muted" => BridgeCmd::SetMuted {
+                                        muted: v
+                                            .get("muted")
+                                            .and_then(|x| x.as_bool())
+                                            .unwrap_or(false),
+                                    },
                                     "stop" => BridgeCmd::Stop,
                                     _ => continue,
                                 };
@@ -333,9 +418,14 @@ pub fn run_bridge_process(args: &BridgeArgs) -> Result<()> {
             })?;
     }
 
-    let user_data = std::env::temp_dir().join("kordwin-bridge-wv");
-    let _ = std::fs::create_dir_all(&user_data);
-    let mut web_context = WebContext::new(Some(user_data));
+    // Shared persistent WebView2 profile (same directory as the real login
+    // window) so sign-in cookies/storage are available to the playback page.
+    let profile_dir = cfg
+        .profile_dir
+        .clone()
+        .unwrap_or_else(|| webview_profile_dir(&kordwin_core::paths::data_dir()));
+    let _ = std::fs::create_dir_all(&profile_dir);
+    let mut web_context = WebContext::new(Some(profile_dir));
 
     // IPC → parent stdout (state snapshots) + in-child shared for the ticker.
     let builder = WebViewBuilder::new_with_web_context(&mut web_context)
@@ -410,6 +500,7 @@ fn cmd_label(cmd: &BridgeCmd) -> &'static str {
         BridgeCmd::Pause => "pause",
         BridgeCmd::Seek { .. } => "seek",
         BridgeCmd::SetVolume { .. } => "set_volume",
+        BridgeCmd::SetMuted { .. } => "set_muted",
         BridgeCmd::Stop => "stop",
     }
 }
@@ -426,6 +517,9 @@ fn cmd_to_js(cmd: &BridgeCmd) -> String {
         BridgeCmd::Seek { secs } => format!("window.__kordwin.seek({});", secs.max(0.0)),
         BridgeCmd::SetVolume { volume } => {
             format!("window.__kordwin.setVolume({});", volume.clamp(0.0, 1.0))
+        }
+        BridgeCmd::SetMuted { muted } => {
+            format!("window.__kordwin.setMuted({muted});")
         }
         BridgeCmd::Stop => "window.__kordwin.pause(); window.__kordwin.seek(0);".into(),
     }
@@ -453,6 +547,7 @@ fn emit_raw_line(s: &str) {
 }
 
 /// Local fixture server for the stand-in bridge page (loopback only).
+#[cfg(any(test, feature = "dev-fixtures"))]
 pub fn start_fixture_server() -> Result<u16> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let port = listener.local_addr()?.port();
@@ -497,6 +592,10 @@ mod tests {
             "window.__kordwin.setVolume(1);"
         );
         assert_eq!(
+            cmd_to_js(&BridgeCmd::SetMuted { muted: true }),
+            "window.__kordwin.setMuted(true);"
+        );
+        assert_eq!(
             cmd_to_js(&BridgeCmd::Stop),
             "window.__kordwin.pause(); window.__kordwin.seek(0);"
         );
@@ -511,13 +610,39 @@ mod tests {
     #[test]
     fn config_args_roundtrip() {
         let cfg = BridgeConfig {
+            url: Some("https://music.youtube.com/watch?v=vid123".to_string()),
+            fixture: false,
+            relay_addr: "127.0.0.1:12345".parse().unwrap(),
+            visible: false,
+            profile_dir: Some(PathBuf::from("/tmp/kordwin-webview2")),
+        };
+        let args = cfg.to_args();
+        assert!(args.contains(&"--bridge-url".to_string()));
+        assert!(args.contains(&"https://music.youtube.com/watch?v=vid123".to_string()));
+        assert!(args.contains(&"--bridge-profile".to_string()));
+        assert!(args.contains(&"127.0.0.1:12345".to_string()));
+        let parsed = BridgeArgs {
+            url: cfg.url.clone(),
+            fixture: false,
+            relay_addr: cfg.relay_addr,
+            visible: false,
+            profile: cfg.profile_dir.clone(),
+        };
+        let back = BridgeConfig::from_args(&parsed);
+        assert_eq!(back.url, cfg.url);
+        assert_eq!(back.profile_dir, cfg.profile_dir);
+    }
+
+    #[cfg(feature = "dev-fixtures")]
+    #[test]
+    fn fixture_config_args_contain_fixture_flag() {
+        let cfg = BridgeConfig {
             url: None,
             fixture: true,
             relay_addr: "127.0.0.1:12345".parse().unwrap(),
             visible: false,
+            profile_dir: None,
         };
-        let args = cfg.to_args();
-        assert!(args.contains(&"--bridge-fixture".to_string()));
-        assert!(args.contains(&"127.0.0.1:12345".to_string()));
+        assert!(cfg.to_args().contains(&"--bridge-fixture".to_string()));
     }
 }

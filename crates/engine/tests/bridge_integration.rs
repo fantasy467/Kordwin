@@ -86,6 +86,7 @@ fn bridge_fixture_full_flow_with_relay_evidence() {
         fixture: true,
         relay_addr,
         visible: false,
+        profile_dir: None,
     };
     let handles = spawn_bridge_process(&cfg).expect("spawn bridge child");
 

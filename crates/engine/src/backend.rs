@@ -34,6 +34,14 @@ pub trait PlayerBackend: Send {
     /// Absolute seek in seconds; backend clamps internally.
     fn seek(&mut self, secs: f64) -> Result<(), BackendError>;
     fn set_volume(&mut self, volume: f32) -> Result<(), BackendError>;
+    /// Set muted flag (bridge maps to the page `<video>.muted`).
+    fn set_muted(&mut self, muted: bool) -> Result<(), BackendError> {
+        let _ = muted;
+        Ok(())
+    }
+    /// Release any external process/window owned by this backend (login window
+    /// opening / proxy hot-switch / app shutdown). Default no-op.
+    fn shutdown(&mut self) {}
     /// Current position in seconds, if the backend reports it.
     fn position(&self) -> Option<f64>;
     fn state(&self) -> QueueState;
@@ -128,6 +136,11 @@ impl PlayerBackend for MockBackend {
 
     fn set_volume(&mut self, _volume: f32) -> Result<(), BackendError> {
         self.record("set_volume")?;
+        Ok(())
+    }
+
+    fn set_muted(&mut self, _muted: bool) -> Result<(), BackendError> {
+        self.record("set_muted")?;
         Ok(())
     }
 

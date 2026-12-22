@@ -15,5 +15,5 @@ pub use client::{
 pub use error::ApiError;
 pub use models::{
     AlbumDetail, ArtistDetail, AudioFormat, HomePage, HomeSection, LibraryPage, Lyrics, PlayerData,
-    PlaylistDetail, SearchResults, ShelfKind, Thumbnail, TrackItem,
+    PlaylistDetail, SearchResults, ShelfKind, Thumbnail, TrackDetail, TrackItem,
 };

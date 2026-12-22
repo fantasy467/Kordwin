@@ -1,13 +1,11 @@
 use crate::boot::{Boot, WELCOME_DONE_KEY};
 use crate::form::{FieldError, FormField, ManualKind, NetworkForm};
+use crate::player::RealBridgeBackend;
 use crate::shell::{DetailKind, Route, SettingsTab, ShellState};
 use eframe::egui;
 use kordwin_core::cred::CredStore;
 use kordwin_core::events::EventBus;
 use kordwin_core::state::{NetworkState, NetworkStatus, StatusReason};
-use kordwin_engine::backend::MockBackend;
-use kordwin_engine::dual::DualChannel;
-use kordwin_engine::native::NativeBackend;
 use kordwin_engine::queue::{QueueOp, QueueState, TrackRef};
 use kordwin_engine::{PlayerController, PlayerEvent};
 use kordwin_platform_win::media_session::{
@@ -36,7 +34,7 @@ use ytm_api::{ClientConfig, HomePage, TrackItem, YtmClient};
 
 use kordwin_ytm_auth::SessionState;
 use ytm_api::image_cache::{DecodedImage, ThumbSize};
-use ytm_api::{AlbumDetail, ArtistDetail, LibraryPage, PlaylistDetail, SearchResults};
+use ytm_api::{AlbumDetail, ArtistDetail, LibraryPage, PlaylistDetail, SearchResults, TrackDetail};
 
 /// Layout constants for the M3E adaptive navigation.
 const SIDEBAR_WIDTH: f32 = 112.0;
@@ -52,6 +50,8 @@ pub enum DetailData {
     Album(AlbumDetail),
     Playlist(PlaylistDetail),
     Artist(ArtistDetail),
+    /// Real single-track metadata (P7-F1; no more deferred placeholder error).
+    Track(TrackDetail),
 }
 
 /// Explore page state (P2-D).
@@ -145,6 +145,8 @@ enum BgMsg {
     UpdateChecked(Result<crate::update::UpdateCheckOutcome, crate::update::UpdateFailure>),
     /// P5-E verified download finished (SHA-256 checked).
     UpdateDownloaded(Result<(String, std::path::PathBuf), crate::update::UpdateFailure>),
+    /// Real login window child process exited; UI re-reads the cookie store.
+    LoginWindowClosed(Result<(), String>),
 }
 
 /// All UI state and drawing for Kordwin (P1 Round 2). Used by the eframe shell and by
@@ -290,6 +292,8 @@ pub struct KordwinUi {
     pub update_pubkey_hex: String,
     /// Latest egui context (repaint wake-up from background update tasks).
     ui_ctx: Option<egui::Context>,
+    /// Whether a real login-window child process is currently open.
+    login_window_open: bool,
 }
 
 /// Retry target for unified error state blocks.
@@ -299,6 +303,23 @@ enum RetryAction {
     Search,
     Detail,
     Library,
+}
+
+/// App-side login card copy (P7-F1: real WebView login replaces fixture).
+/// Kept in app because ui-kit is frozen for P7-F1; both languages covered.
+fn real_login_body() -> String {
+    match lang() {
+        Lang::En => "Sign in to sync your playlists and liked songs. Click “Sign in” to open the real Google sign-in window (persistent WebView profile; traffic goes through the local relay).".to_string(),
+        Lang::Zh => "登录后可同步你的歌单与喜欢的歌曲。点击「登录」打开真实 Google 登录窗口（WebView2 持久会话，流量经本地中继）。".to_string(),
+    }
+}
+
+/// Track detail page hint (P7-F1: metadata-only real track page, no deferred error).
+fn track_detail_hint() -> &'static str {
+    match lang() {
+        Lang::En => "Showing the available metadata for this track; play it through the hidden playback bridge.",
+        Lang::Zh => "当前展示该曲目的可用元数据；点击播放由隐藏播放桥开始播放。",
+    }
 }
 
 /// Fill `{}` placeholders in a localized template left-to-right.
@@ -476,6 +497,8 @@ impl KordwinUi {
             None => (None, None),
         };
         let visitor_data = boot.visitor_data.clone();
+        let data_dir_for_backend = boot.data_dir.clone();
+        let manager_for_backend = manager.clone();
         let mut ui = Self {
             state: ShellState::default(),
             network: NetworkState::local(StatusReason::NotProbed),
@@ -524,14 +547,13 @@ impl KordwinUi {
             } else {
                 SessionState::Anonymous
             },
-            // P3-E dual channel: native-first, bridge fallback. The sandbox
-            // resolver has no signed-in player access → every load falls back
-            // to the demo bridge backend (stand-in口径; the REAL bridge child
-            // spawn is wired at G2 on Windows, same DualChannel shape).
+            // P7-F1: production playback is ONLY the real hidden WebView2
+            // bridge child (spawned lazily on first command via the local
+            // relay). No mock / fixture / silent fallback exists here.
             player: PlayerController::new(
-                Box::new(DualChannel::new(
-                    Box::new(NativeBackend::new_unconfigured()),
-                    Box::new(MockBackend::demo()),
+                Box::new(RealBridgeBackend::new(
+                    manager_for_backend,
+                    &data_dir_for_backend,
                 )),
                 EventBus::new(),
             ),
@@ -592,6 +614,7 @@ impl KordwinUi {
             pear_import_enabled: false,
             pear_import_status: None,
             ui_ctx: None,
+            login_window_open: false,
         };
         // P5-D R2: restore persisted queue (items + current index + position).
         if let Some(raw) = boot.queue_raw.as_deref() {
@@ -622,7 +645,7 @@ impl KordwinUi {
     }
 
     /// Restore queue items + current index + playback position from Store JSON.
-    fn restore_persisted_queue(&mut self, raw: &str) {
+    pub fn restore_persisted_queue(&mut self, raw: &str) {
         let Some(pq) = crate::queue_store::PersistedQueue::decode(raw) else {
             log::warn!("persisted queue payload unreadable; ignoring");
             return;
@@ -875,15 +898,10 @@ impl KordwinUi {
         if self.home_page.is_none() {
             self.home_error = None;
         }
-        let egress = self.manager.snapshot();
-        let cfg = ClientConfig {
-            visitor_data: self.visitor_data.clone(),
-            ..Default::default()
-        };
+        let mut client = self.make_client_with_session();
         let store = self.store.clone();
         let tx = self.tx.clone();
         handle.spawn(async move {
-            let mut client = YtmClient::new(egress, cfg);
             let mut visitor = client.visitor_data().map(String::from);
             if visitor.is_none() {
                 if let Ok(v) = client.bootstrap_visitor().await {
@@ -980,10 +998,6 @@ impl KordwinUi {
     /// enqueues three demo tracks, then applies the requested playback state.
     pub fn seed_demo(&mut self, state: &str) {
         let base = "https://kordwin.invalid/demo-cover-gradient";
-        if state == "loading" {
-            // Deterministic Loading state for screenshots: no DualChannel handoff.
-            self.player = PlayerController::new(Box::new(MockBackend::new()), EventBus::new());
-        }
         if let Some(store) = &self.store {
             let dir = self.data_dir.join("images");
             let _ = std::fs::create_dir_all(&dir);
@@ -1258,6 +1272,31 @@ impl KordwinUi {
         client
     }
 
+    /// Ensure a background browse client has visitorData (bootstraps + stores
+    /// it when missing). Never logs cookie values or visitor data body.
+    async fn ensure_visitor(client: &mut YtmClient, store: &Option<Arc<Store>>) -> bool {
+        if client.visitor_data().is_some() {
+            return true;
+        }
+        match client.bootstrap_visitor().await {
+            Ok(v) => {
+                if let Some(s) = store {
+                    let s2 = s.clone();
+                    let v2 = v.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = s2.set_meta("visitor_data", &v2);
+                    })
+                    .await;
+                }
+                true
+            }
+            Err(e) => {
+                log::warn!("visitor bootstrap failed (will retry on next request): {e}");
+                false
+            }
+        }
+    }
+
     /// Signed-in personal library load. 401 → `Expired` (inline banner),
     /// other errors keep cached data visible. Values are never logged.
     fn start_library_load(&mut self) {
@@ -1319,25 +1358,46 @@ impl KordwinUi {
             self.attempt_relogin();
             return;
         }
+        if self.login_window_open {
+            log::info!("login window already open; ignoring click");
+            return;
+        }
+        let Some(relay) = self.manager.relay_addr() else {
+            log::warn!(
+                "login window not opened: local relay is not running (configure and save a proxy first)"
+            );
+            return;
+        };
         let Ok(exe) = std::env::current_exe() else {
             return;
         };
-        log::info!("opening login window (child process)");
+        // Release the shared WebView profile held by the hidden playback
+        // bridge before the visible login window opens it.
+        self.player.shutdown_backend();
         let dir = self.data_dir.clone();
-        let child = std::process::Command::new(exe)
-            .arg("--login-window")
-            .arg("--data-dir")
-            .arg(&dir)
-            .status();
-        match child {
-            Ok(st) => {
-                log::info!("login window closed exit={}", st.code().unwrap_or(-1));
-                self.attempt_relogin();
-            }
-            Err(e) => {
-                log::warn!("login window spawn failed: {e}");
-            }
-        }
+        let relay_arg = format!("{}:{}", relay.ip(), relay.port());
+        let tx = self.tx.clone();
+        self.login_window_open = true;
+        log::info!("opening real login window (child process, relay proxy enabled)");
+        // Never block the UI thread while the user completes Google sign-in.
+        std::thread::Builder::new()
+            .name("kordwin-login-wait".into())
+            .spawn(move || {
+                let res = std::process::Command::new(exe)
+                    .arg("--login-window")
+                    .arg("--data-dir")
+                    .arg(&dir)
+                    .arg("--login-proxy")
+                    .arg(&relay_arg)
+                    .status();
+                let msg = match res {
+                    Ok(st) if st.success() => Ok(()),
+                    Ok(st) => Err(format!("exit code {}", st.code().unwrap_or(-1))),
+                    Err(e) => Err(e.to_string()),
+                };
+                let _ = tx.send(BgMsg::LoginWindowClosed(msg));
+            })
+            .ok();
     }
 
     /// Re-read the cookie store after a (re)login; restores `Authenticated`
@@ -1384,7 +1444,7 @@ impl KordwinUi {
         let Some(handle) = self.handle.clone() else {
             return;
         };
-        let egress = self.manager.snapshot();
+        let mut client = self.make_client_with_session();
         let store = self.store.clone();
         let tx = self.tx.clone();
         handle.spawn(async move {
@@ -1396,10 +1456,7 @@ impl KordwinUi {
                     }
                 }
             }
-            let cfg = ClientConfig {
-                ..Default::default()
-            };
-            let client = YtmClient::new(egress, cfg);
+            Self::ensure_visitor(&mut client, &store).await;
             match client.browse_explore().await {
                 Ok(page) => {
                     let mut ts = now_secs();
@@ -1415,9 +1472,16 @@ impl KordwinUi {
                             }
                         }
                     }
+                    log::info!(
+                        "explore loaded: sections={} items={} skipped={}",
+                        page.sections.len(),
+                        page.total_items(),
+                        page.skipped_renderers
+                    );
                     let _ = tx.send(BgMsg::Explore(Ok((page, ts, false))));
                 }
                 Err(e) => {
+                    log::warn!("explore load failed: {e}");
                     let (reason, suggestion) = ytm_api::error::explain_error(&e);
                     let _ = tx.send(BgMsg::Explore(Err(format!("{reason} {suggestion}"))));
                 }
@@ -1432,15 +1496,12 @@ impl KordwinUi {
         let Some(handle) = self.handle.clone() else {
             return;
         };
-        let egress = self.manager.snapshot();
-        let cfg = ClientConfig {
-            visitor_data: self.visitor_data.clone(),
-            ..Default::default()
-        };
+        let mut client = self.make_client_with_session();
+        let store = self.store.clone();
         let tx = self.tx.clone();
         let q2 = query.clone();
         handle.spawn(async move {
-            let client = YtmClient::new(egress, cfg);
+            Self::ensure_visitor(&mut client, &store).await;
             let result = match client.search(&q2).await {
                 Ok(r) => Ok(r),
                 Err(e) => {
@@ -1469,10 +1530,11 @@ impl KordwinUi {
         let Some(handle) = self.handle.clone() else {
             return;
         };
-        let egress = self.manager.snapshot();
+        let mut client = self.make_client_with_session();
         let store = self.store.clone();
         let tx = self.tx.clone();
         let cache_key = format!("detail:{}:{}", kind.as_str(), id);
+        let id_for_log = id.clone();
         handle.spawn(async move {
             if let Some(s) = &store {
                 if let Ok(Some(p)) = s.get_page(&cache_key) {
@@ -1481,10 +1543,11 @@ impl KordwinUi {
                     }
                 }
             }
-            let cfg = ClientConfig {
-                ..Default::default()
-            };
-            let client = YtmClient::new(egress, cfg);
+            // P7-F1: previously explore/detail used ClientConfig::default()
+            // (no visitorData) and never attached the signed-in session —
+            // InnerTube then returned empty/400 payloads (empty detail page).
+            // Every browse now shares the same session + visitor context.
+            Self::ensure_visitor(&mut client, &store).await;
             let result = match kind {
                 crate::shell::DetailKind::Album => client.album(&id).await.map(DetailData::Album),
                 crate::shell::DetailKind::Playlist => {
@@ -1493,9 +1556,7 @@ impl KordwinUi {
                 crate::shell::DetailKind::Artist => {
                     client.artist(&id).await.map(DetailData::Artist)
                 }
-                crate::shell::DetailKind::Track => Err(ytm_api::ApiError::Parse(
-                    "track detail deferred to P3".into(),
-                )),
+                crate::shell::DetailKind::Track => client.track(&id).await.map(DetailData::Track),
             };
             match result {
                 Ok(data) => {
@@ -1510,9 +1571,44 @@ impl KordwinUi {
                             ts = v;
                         }
                     }
+                    match &data {
+                        DetailData::Album(a) => log::info!(
+                            "detail loaded kind=album id={} title_len={} tracks={} skipped={}",
+                            id_for_log,
+                            a.title.chars().count(),
+                            a.track_count,
+                            a.skipped_renderers
+                        ),
+                        DetailData::Playlist(p) => log::info!(
+                            "detail loaded kind=playlist id={} title_len={} tracks={} skipped={}",
+                            id_for_log,
+                            p.title.chars().count(),
+                            p.track_count,
+                            p.skipped_renderers
+                        ),
+                        DetailData::Artist(a) => log::info!(
+                            "detail loaded kind=artist id={} name_len={} top={} albums={} singles={} playlists={} related={} skipped={}",
+                            id_for_log,
+                            a.name.chars().count(),
+                            a.top_songs.len(),
+                            a.albums.len(),
+                            a.singles.len(),
+                            a.playlists.len(),
+                            a.related.len(),
+                            a.skipped_renderers
+                        ),
+                        DetailData::Track(t) => log::info!(
+                            "detail loaded kind=track id={} title_len={} artists_len={} has_thumb={}",
+                            id_for_log,
+                            t.title.chars().count(),
+                            t.artists.chars().count(),
+                            !t.thumbnails.is_empty()
+                        ),
+                    }
                     let _ = tx.send(BgMsg::Detail(Ok((data, ts, false))));
                 }
                 Err(e) => {
+                    log::warn!("detail load failed kind={} id={} err={e}", kind.as_str(), id_for_log);
                     let (reason, suggestion) = ytm_api::error::explain_error(&e);
                     let _ = tx.send(BgMsg::Detail(Err(format!("{reason} {suggestion}"))));
                 }
@@ -1620,6 +1716,9 @@ impl KordwinUi {
             match msg {
                 BgMsg::Saved(Ok(cfg)) => {
                     self.pending_save = false;
+                    // Relay address may have changed: drop the hidden bridge so
+                    // the next play command respawns it against the new relay.
+                    self.player.shutdown_backend();
                     self.current_config = cfg;
                     let preserve_rules = self.form.rules.clone();
                     self.form = NetworkForm::from_config(&self.current_config, self.creds.as_ref());
@@ -1752,6 +1851,15 @@ impl KordwinUi {
                 }
                 BgMsg::UpdateChecked(res) => self.apply_update_checked(res),
                 BgMsg::UpdateDownloaded(res) => self.apply_update_downloaded(res),
+                BgMsg::LoginWindowClosed(res) => {
+                    self.login_window_open = false;
+                    match res {
+                        Ok(()) => log::info!("login window closed"),
+                        Err(e) => log::warn!("login window exited with error: {e}"),
+                    }
+                    self.attempt_relogin();
+                    ctx.request_repaint();
+                }
                 BgMsg::DiagExported(res) => {
                     self.diag_exporting = false;
                     match res {
@@ -2657,6 +2765,7 @@ impl KordwinUi {
         self.save_status = None;
         let Some(store) = self.store.clone() else {
             let _ = self.manager.apply(cfg, self.creds.as_ref());
+            self.player.shutdown_backend();
             self.network = self.manager.state();
             return;
         };
@@ -2665,6 +2774,7 @@ impl KordwinUi {
                 let _ = store.set(crate::boot::PROXY_CONFIG_KEY, &json);
             }
             let _ = self.manager.apply(cfg, self.creds.as_ref());
+            self.player.shutdown_backend();
             self.network = self.manager.state();
             return;
         };
@@ -4147,7 +4257,7 @@ impl KordwinUi {
                 220.0,
                 reduced,
             ) {
-                self.player.core_mut().volume = vol;
+                self.player.set_volume(vol);
                 if vol > 0.0 {
                     self.last_volume = vol;
                 }
@@ -5313,6 +5423,79 @@ impl KordwinUi {
                 );
                 self.render_inline_shelf(ui, &a.singles);
             }
+            DetailData::Track(td) => {
+                let mut play_now = false;
+                surface_frame(ui.ctx()).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        self.cover_ui(
+                            ui,
+                            td.thumbnails.first().map(|x| x.url.as_str()),
+                            ThumbSize::W544,
+                            180.0,
+                        );
+                        ui.add_space(10.0);
+                        ui.vertical(|ui| {
+                            let title = if td.title.trim().is_empty() {
+                                td.video_id.as_str()
+                            } else {
+                                td.title.as_str()
+                            };
+                            ui.label(
+                                egui::RichText::new(title)
+                                    .font(font_id(TypeRole::HeadlineMedium, true))
+                                    .color(roles.on_surface),
+                            );
+                            if !td.artists.trim().is_empty() {
+                                ui.label(
+                                    egui::RichText::new(&td.artists)
+                                        .font(font_id(TypeRole::TitleSmall, false))
+                                        .color(roles.on_surface_variant),
+                                );
+                            }
+                            if let Some(d) = td.duration_secs {
+                                ui.label(
+                                    egui::RichText::new(format!("{}:{:02}", d / 60, d % 60))
+                                        .font(font_id(TypeRole::LabelMedium, false))
+                                        .color(roles.on_surface_variant),
+                                );
+                            }
+                            ui.add_space(8.0);
+                            let play = m3e_btn(
+                                ui,
+                                "detail_track_play",
+                                t(Key::DetailPlayAll),
+                                Some(Icon::Play),
+                                ButtonKind::Filled,
+                                false,
+                                true,
+                            );
+                            if Self::activated(ui, &play) {
+                                play_now = true;
+                            }
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(track_detail_hint())
+                                    .font(font_id(TypeRole::BodySmall, false))
+                                    .color(roles.on_surface_variant),
+                            );
+                        });
+                    });
+                });
+                if play_now && !td.video_id.is_empty() {
+                    let title = if td.title.trim().is_empty() {
+                        td.video_id.clone()
+                    } else {
+                        td.title.clone()
+                    };
+                    let thumb = td.thumbnails.first().map(|x| x.url.clone());
+                    self.play_track_now(
+                        TrackRef::new(&td.video_id, &title, &td.artists, td.duration_secs)
+                            .with_thumb(thumb),
+                    );
+                    self.state.navigate(Route::NowPlaying);
+                }
+            }
         }
     }
 
@@ -5456,7 +5639,7 @@ impl KordwinUi {
                     );
                     ui.add_space(4.0);
                     ui.label(
-                        egui::RichText::new(t(Key::LibraryLoginBody))
+                        egui::RichText::new(real_login_body())
                             .font(font_id(TypeRole::BodyMedium, false))
                             .color(roles.on_surface_variant),
                     );
@@ -5498,7 +5681,7 @@ impl KordwinUi {
                         }
                     });
                     ui.label(
-                        egui::RichText::new(t(Key::LibraryLoginBody))
+                        egui::RichText::new(real_login_body())
                             .font(font_id(TypeRole::BodySmall, false))
                             .color(roles.on_surface_variant),
                     );
@@ -6342,9 +6525,11 @@ impl KordwinUi {
                                         this.muted = !this.muted;
                                         if this.muted {
                                             this.last_volume = vol.max(0.05);
-                                            this.player.core_mut().volume = 0.0;
+                                            this.player.set_muted(true);
+                                            this.player.set_volume(0.0);
                                         } else {
-                                            this.player.core_mut().volume = this.last_volume;
+                                            this.player.set_muted(false);
+                                            this.player.set_volume(this.last_volume);
                                         }
                                     }
                                     let vol_w = (ui.available_width() - 190.0).clamp(80.0, 180.0);
@@ -6355,9 +6540,12 @@ impl KordwinUi {
                                         vol_w,
                                         reduced,
                                     ) {
-                                        this.player.core_mut().volume = vol;
-                                        if vol > 0.0 {
+                                        if vol > 0.0 && this.muted {
+                                            this.player.set_muted(false);
                                             this.muted = false;
+                                        }
+                                        this.player.set_volume(vol);
+                                        if vol > 0.0 {
                                             this.last_volume = vol;
                                         }
                                     }

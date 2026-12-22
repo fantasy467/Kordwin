@@ -570,3 +570,59 @@ fn lyrics_parse_three_states() {
     assert_eq!(extract_lyrics_browse_id(&json!({"tabs": []})), None);
     println!("LYRICS states=3 parse=PASS");
 }
+
+#[test]
+fn track_detail_parses_next_panel_and_player_fallback() {
+    use ytm_api::parse::parse_track_detail;
+    let next = serde_json::json!({
+        "contents": {
+            "singleColumnMusicWatchNextResultsRenderer": {
+                "tabbedRenderer": { "watchNextTabbedResultsRenderer": { "tabs": [{
+                    "tabRenderer": { "content": { "musicQueueRenderer": { "content": {
+                        "playlistPanelRenderer": { "contents": [
+                            {"playlistPanelVideoRenderer": {
+                                "videoId": "other",
+                                "title": {"runs": [{"text": "别的歌"}]}
+                            }},
+                            {"playlistPanelVideoRenderer": {
+                                "videoId": "vid_track_1",
+                                "title": {"runs": [{"text": "单曲详情测试"}]},
+                                "longBylineText": {"runs": [{"text": "测试歌手"}]},
+                                "lengthText": {"runs": [{"text": "3:05"}]},
+                                "thumbnail": {"thumbnails": [{"url": "https://example.invalid/a.jpg", "width": 544, "height": 544}]}
+                            }}
+                        ]}
+                    }}}}
+                }]}}
+            }
+        }
+    });
+    let t = parse_track_detail(&next, "vid_track_1");
+    assert_eq!(t.video_id, "vid_track_1");
+    assert_eq!(t.title, "单曲详情测试");
+    assert_eq!(t.artists, "测试歌手");
+    assert_eq!(t.duration_secs, Some(185));
+    assert!(!t.thumbnails.is_empty());
+
+    let player = serde_json::json!({
+        "videoDetails": {
+            "videoId": "vid_track_2",
+            "title": "Player 元数据",
+            "author": "歌手 B",
+            "lengthSeconds": "201",
+            "thumbnail": {"thumbnails": [{"url": "https://example.invalid/b.jpg"}]}
+        }
+    });
+    let t2 = parse_track_detail(&player, "vid_track_2");
+    assert_eq!(t2.title, "Player 元数据");
+    assert_eq!(t2.artists, "歌手 B");
+    assert_eq!(t2.duration_secs, Some(201));
+
+    let empty = parse_track_detail(&serde_json::json!({}), "vid_empty");
+    assert_eq!(empty.video_id, "vid_empty");
+    assert!(empty.title.is_empty());
+    println!(
+        "TRACK_DETAIL title={} artist={} dur={:?} fallback_title={} PASS",
+        t.title, t.artists, t.duration_secs, t2.title
+    );
+}

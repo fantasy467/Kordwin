@@ -2,7 +2,7 @@
 
 use crate::models::{
     AlbumDetail, ArtistDetail, AudioFormat, HomePage, HomeSection, LibraryPage, PlayerData,
-    PlaylistDetail, SearchResults, ShelfKind, Thumbnail, TrackItem,
+    PlaylistDetail, SearchResults, ShelfKind, Thumbnail, TrackDetail, TrackItem,
 };
 use serde_json::Value;
 
@@ -343,6 +343,94 @@ pub fn parse_responsive_item(item: &Value, fallback_thumbs: &[Thumbnail]) -> Opt
 
 /// Find the lyrics browseId in a `next` response (tab renderer with
 /// `musicLyricsBrowseRenderer` endpoint). Returns None when absent.
+/// Parse a single-track detail response (`next` endpoint, or a player-shaped
+/// object with `videoDetails`). Always returns the best available metadata;
+/// never errors for empty fields (the UI shows what exists plus a hint).
+pub fn parse_track_detail(v: &Value, video_id: &str) -> TrackDetail {
+    let mut out = TrackDetail {
+        video_id: video_id.to_string(),
+        ..Default::default()
+    };
+    if let Some(vd) = v.get("videoDetails") {
+        out.title = vd
+            .get("title")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        out.artists = vd
+            .get("author")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        out.duration_secs = vd.get("lengthSeconds").and_then(|x| {
+            x.as_u64()
+                .map(|n| n as u32)
+                .or_else(|| x.as_str().and_then(|s| s.parse::<u32>().ok()))
+        });
+        out.thumbnails = thumbnails_from(vd.get("thumbnail").unwrap_or(&Value::Null));
+    }
+    let mut panels = Vec::new();
+    collect_by_key(v, "playlistPanelVideoRenderer", &mut panels);
+    let pick = panels
+        .iter()
+        .find(|p| p.get("videoId").and_then(|x| x.as_str()) == Some(video_id))
+        .or_else(|| panels.first());
+    if let Some(p) = pick {
+        let title = flat_text(p.get("title").unwrap_or(&Value::Null));
+        if !title.is_empty() {
+            out.title = title;
+        }
+        let by = p
+            .get("longBylineText")
+            .or_else(|| p.get("shortBylineText"))
+            .map(flat_text)
+            .unwrap_or_default();
+        if !by.is_empty() {
+            out.artists = by;
+        }
+        if out.duration_secs.is_none() {
+            out.duration_secs = p
+                .get("lengthText")
+                .map(flat_text)
+                .and_then(|s| parse_duration_token(&s));
+        }
+        let th = thumbnails_from(p.get("thumbnail").unwrap_or(&Value::Null));
+        if !th.is_empty() {
+            out.thumbnails = th;
+        }
+    }
+    if out.title.is_empty() {
+        let mut rows = Vec::new();
+        collect_by_key(v, "musicResponsiveListItemRenderer", &mut rows);
+        for row in rows {
+            let s = serde_json::to_string(&row).unwrap_or_default();
+            if s.contains(video_id) {
+                if let Some(t) = parse_responsive_item(row, &[]) {
+                    if out.title.is_empty() {
+                        out.title = t.title;
+                    }
+                    if out.artists.is_empty() && !t.artists.is_empty() {
+                        out.artists = t.artists.join(", ");
+                    }
+                    if out.duration_secs.is_none() {
+                        out.duration_secs = t.duration_secs;
+                    }
+                    if out.thumbnails.is_empty() {
+                        out.thumbnails = t.thumbnails;
+                    }
+                    if out.album.is_none() {
+                        out.album = t.album;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn extract_lyrics_browse_id(v: &Value) -> Option<String> {
     let mut browses = Vec::new();
     collect_by_key(v, "browseEndpoint", &mut browses);
@@ -629,10 +717,27 @@ pub fn parse_sections(contents: &[Value], skipped: &mut usize) -> Vec<HomeSectio
 }
 
 fn home_tab_sections(v: &Value) -> Vec<Value> {
-    v.pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
+    if let Some(c) = v
+        .pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
         .and_then(|c| c.as_array())
-        .cloned()
-        .unwrap_or_default()
+    {
+        return c.clone();
+    }
+    if let Some(c) = v
+        .pointer("/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
+        .and_then(|c| c.as_array())
+    {
+        return c.clone();
+    }
+    if let Some(c) = v
+        .pointer(
+            "/contents/twoColumnBrowseResultsRenderer/primaryContents/sectionListRenderer/contents",
+        )
+        .and_then(|c| c.as_array())
+    {
+        return c.clone();
+    }
+    Vec::new()
 }
 
 pub fn parse_home(v: &Value) -> HomePage {
@@ -764,7 +869,7 @@ fn classify_search_item(item: TrackItem, res: &mut SearchResults) {
 }
 
 fn find_any_shelf_items(v: &Value) -> Vec<Value> {
-    // Prefer playlist shelf, then first shelf in secondaryContents.
+    // Preferred: legacy twoColumnBrowseResultsRenderer.secondaryContents.
     if let Some(arr) = v
         .pointer("/contents/twoColumnBrowseResultsRenderer/secondaryContents/sectionListRenderer/contents")
         .and_then(|c| c.as_array())
@@ -782,7 +887,38 @@ fn find_any_shelf_items(v: &Value) -> Vec<Value> {
             }
         }
     }
-    Vec::new()
+    // Newer layouts: scan any playlist/shelf renderer anywhere in the response
+    // and pick the largest item list (primary track list, not related shelves).
+    let mut best: Vec<Value> = Vec::new();
+    for key in ["musicPlaylistShelfRenderer", "musicShelfRenderer"] {
+        let mut shelves = Vec::new();
+        collect_by_key(v, key, &mut shelves);
+        for shelf in shelves {
+            if let Some(c) = shelf.get("contents").and_then(|x| x.as_array()) {
+                if c.len() > best.len() {
+                    best = c.clone();
+                }
+            }
+        }
+    }
+    if !best.is_empty() {
+        return best;
+    }
+    // Last resort: top-level tab sectionList contents (album track shelf).
+    for contents in [home_tab_sections(v)] {
+        for sec in contents {
+            if let Some(c) = sec
+                .get("musicShelfRenderer")
+                .and_then(|s| s.get("contents"))
+                .and_then(|x| x.as_array())
+            {
+                if c.len() > best.len() {
+                    best = c.clone();
+                }
+            }
+        }
+    }
+    best
 }
 
 fn header_info(header: &Value) -> (String, String, String, Option<String>, Vec<Thumbnail>) {
@@ -809,7 +945,15 @@ fn header_info(header: &Value) -> (String, String, String, Option<String>, Vec<T
 
 pub fn parse_album(v: &Value, browse_id: &str) -> AlbumDetail {
     let mut skipped = 0usize;
-    let header = find_first(v, "musicResponsiveHeaderRenderer").unwrap_or(&Value::Null);
+    let header = [
+        "musicResponsiveHeaderRenderer",
+        "musicDetailHeaderRenderer",
+        "musicEditablePlaylistDetailHeaderRenderer",
+        "musicVisualHeaderRenderer",
+    ]
+    .iter()
+    .find_map(|k| find_first(v, k))
+    .unwrap_or(&Value::Null);
     let (title, subtitle, artist, _desc, thumbs) = header_info(header);
     let mut tracks = Vec::new();
     for it in find_any_shelf_items(v) {
@@ -843,7 +987,15 @@ pub fn parse_album(v: &Value, browse_id: &str) -> AlbumDetail {
 
 pub fn parse_playlist(v: &Value, browse_id: &str) -> PlaylistDetail {
     let mut skipped = 0usize;
-    let header = find_first(v, "musicResponsiveHeaderRenderer").unwrap_or(&Value::Null);
+    let header = [
+        "musicResponsiveHeaderRenderer",
+        "musicDetailHeaderRenderer",
+        "musicEditablePlaylistDetailHeaderRenderer",
+        "musicVisualHeaderRenderer",
+    ]
+    .iter()
+    .find_map(|k| find_first(v, k))
+    .unwrap_or(&Value::Null);
     let (title, subtitle, _artist, description, thumbs) = header_info(header);
     let mut tracks = Vec::new();
     for it in find_any_shelf_items(v) {
@@ -871,9 +1023,21 @@ pub fn parse_playlist(v: &Value, browse_id: &str) -> PlaylistDetail {
 
 pub fn parse_artist(v: &Value, browse_id: &str) -> ArtistDetail {
     let mut skipped = 0usize;
-    let header = find_first(v, "musicImmersiveHeaderRenderer").unwrap_or(&Value::Null);
+    let header = [
+        "musicImmersiveHeaderRenderer",
+        "musicVisualHeaderRenderer",
+        "musicResponsiveHeaderRenderer",
+    ]
+    .iter()
+    .find_map(|k| find_first(v, k))
+    .unwrap_or(&Value::Null);
     let name = flat_text(header.get("title").unwrap_or(&Value::Null));
-    let thumbs = thumbnails_from(header.get("thumbnail").unwrap_or(&Value::Null));
+    let mut thumbs = thumbnails_from(header.get("thumbnail").unwrap_or(&Value::Null));
+    if thumbs.is_empty() {
+        if let Some(h) = v.get("header") {
+            thumbs = thumbnails_from(h);
+        }
+    }
 
     let mut out = ArtistDetail {
         browse_id: browse_id.to_string(),
@@ -889,7 +1053,8 @@ pub fn parse_artist(v: &Value, browse_id: &str) -> ArtistDetail {
         };
         if let Some(shelf) = map.get("musicShelfRenderer") {
             let title = flat_text(shelf.get("title").unwrap_or(&Value::Null));
-            if title.contains("热门") {
+            let lower = title.to_ascii_lowercase();
+            if title.contains("热门") || lower.contains("popular") || lower.contains("top song") {
                 if let Some(items) = shelf.get("contents").and_then(|c| c.as_array()) {
                     for it in items {
                         if let Some(resp) = it.get("musicResponsiveListItemRenderer") {
@@ -915,6 +1080,7 @@ pub fn parse_artist(v: &Value, browse_id: &str) -> ArtistDetail {
             let title = header
                 .map(|h| flat_text(h.get("title").unwrap_or(&Value::Null)))
                 .unwrap_or_default();
+            let lower = title.to_ascii_lowercase();
             let mut items = Vec::new();
             if let Some(arr) = car.get("contents").and_then(|c| c.as_array()) {
                 for it in arr {
@@ -926,11 +1092,11 @@ pub fn parse_artist(v: &Value, browse_id: &str) -> ArtistDetail {
             if items.is_empty() {
                 continue;
             }
-            if title.contains("单曲") {
+            if title.contains("单曲") || lower.contains("single") {
                 out.singles.extend(items);
-            } else if title.contains("专辑") {
+            } else if title.contains("专辑") || lower.contains("album") {
                 out.albums.extend(items);
-            } else if title.contains("播放列表") {
+            } else if title.contains("播放列表") || lower.contains("playlist") {
                 out.playlists.extend(items);
             } else {
                 // 喜欢/相关/粉丝、视频/现场/精选及任何未知 carousel 都归入 related，避免丢内容。

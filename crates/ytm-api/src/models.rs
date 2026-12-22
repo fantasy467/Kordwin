@@ -130,6 +130,17 @@ pub struct PlaylistDetail {
     pub skipped_renderers: usize,
 }
 
+/// Single-track detail page (real `next` endpoint metadata; no stream URLs).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackDetail {
+    pub video_id: String,
+    pub title: String,
+    pub artists: String,
+    pub album: Option<String>,
+    pub duration_secs: Option<u32>,
+    pub thumbnails: Vec<Thumbnail>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtistDetail {
     pub browse_id: String,

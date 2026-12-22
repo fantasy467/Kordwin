@@ -110,7 +110,12 @@ impl RollingLogger {
     }
 
     fn target_enabled(&self, level: Level, target: &str) -> bool {
-        if self.quiet_third_party && !target.starts_with("kordwin") {
+        // First-party crates keep their normal level; `ytm_api` is also
+        // first-party (network/parse/image cache diagnostics such as cover
+        // fetch/decode failures must be visible without RUST_LOG overrides).
+        let first_party =
+            target.starts_with("kordwin") || target == "ytm_api" || target.starts_with("ytm_api::");
+        if self.quiet_third_party && !first_party {
             level <= Level::Error
         } else {
             level <= self.filter
@@ -261,6 +266,38 @@ mod tests {
             LevelFilter::Trace
         );
         assert_eq!(parse_level_filter(Some("off")), LevelFilter::Off);
+    }
+
+    #[test]
+    fn quiet_third_party_allows_ytm_api_but_quiets_hyper_and_want() {
+        let dir = temp_dir("ytmapi");
+        let logger = RollingLogger::new(&dir, "kordwin.log", 4096, 2, LevelFilter::Info)
+            .unwrap()
+            .quiet_third_party(true);
+        logger.write_line(
+            Level::Warn,
+            "ytm_api::image_cache",
+            "cover fetch failed host=www.gstatic.com reason=http status=404",
+        );
+        logger.write_line(
+            Level::Warn,
+            "hyper::proto",
+            "third party warn must stay quiet",
+        );
+        logger.write_line(Level::Warn, "want", "third party warn must stay quiet");
+        logger.write_line(Level::Error, "hyper::client", "third party error is kept");
+        let text = std::fs::read_to_string(dir.join("kordwin.log")).unwrap();
+        assert!(
+            text.contains("WARN  ytm_api::image_cache"),
+            "ytm_api warn missing: {text}"
+        );
+        assert!(text.contains("cover fetch failed host=www.gstatic.com reason=http status=404"));
+        assert!(!text.contains("third party warn must stay quiet"));
+        assert!(text.contains("ERROR hyper::client"));
+        println!(
+            "LOG_FILTER ytm_api_warn=kept hyper_warn=dropped want_warn=dropped third_party_error=kept PASS"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

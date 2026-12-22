@@ -56,33 +56,58 @@ fn find_first_str<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     find_first(v, key).and_then(|x| x.as_str())
 }
 
-fn collect_page_types(v: &Value, out: &mut Vec<String>) {
-    match v {
-        Value::Object(map) => {
-            for (k, val) in map {
-                if k == "musicPageType" || k == "pageType" {
-                    if let Some(s) = val.as_str() {
-                        if s.starts_with("MUSIC_PAGE_TYPE") {
-                            out.push(s.to_string());
-                        }
-                    }
-                }
-                collect_page_types(val, out);
+/// Read the page type attached to the PRIMARY endpoint only.
+/// `navigationEndpoint` / `onTap` / a card's first title run are primary;
+/// artist chips nested inside flexColumns must never override them.
+fn page_type_from_endpoint(endpoint: &Value) -> Option<String> {
+    let candidates = [
+        endpoint.pointer(
+            "/browseEndpoint/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType",
+        ),
+        endpoint.pointer(
+            "/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType",
+        ),
+        endpoint.get("musicPageType"),
+        endpoint.get("pageType"),
+    ];
+    for c in candidates.into_iter().flatten() {
+        if let Some(s) = c.as_str() {
+            if s.starts_with("MUSIC_PAGE_TYPE") {
+                return Some(s.to_string());
             }
         }
-        Value::Array(arr) => {
-            for x in arr {
-                collect_page_types(x, out);
-            }
-        }
-        _ => {}
     }
+    None
+}
+
+fn browse_id_from_endpoint(endpoint: &Value) -> Option<String> {
+    endpoint
+        .pointer("/browseEndpoint/browseId")
+        .and_then(|x| x.as_str())
+        .map(String::from)
+}
+
+fn video_id_from_endpoint(endpoint: &Value) -> Option<String> {
+    endpoint
+        .pointer("/watchEndpoint/videoId")
+        .and_then(|x| x.as_str())
+        .map(String::from)
 }
 
 fn first_page_type(v: &Value) -> Option<String> {
-    let mut pts = Vec::new();
-    collect_page_types(v, &mut pts);
-    pts.into_iter().next()
+    page_type_from_endpoint(v)
+}
+
+fn prefix_page_type(browse_id: &str) -> Option<String> {
+    if browse_id.starts_with("MPRE") {
+        Some("MUSIC_PAGE_TYPE_ALBUM".to_string())
+    } else if browse_id.starts_with("VL") {
+        Some("MUSIC_PAGE_TYPE_PLAYLIST".to_string())
+    } else if browse_id.starts_with("UC") {
+        Some("MUSIC_PAGE_TYPE_ARTIST".to_string())
+    } else {
+        None
+    }
 }
 
 fn thumbnails_from(v: &Value) -> Vec<Thumbnail> {
@@ -207,7 +232,16 @@ pub fn parse_responsive_item(item: &Value, fallback_thumbs: &[Thumbnail]) -> Opt
         return None;
     }
 
-    let mut page_type = first_page_type(item);
+    let top_nav = item.get("navigationEndpoint");
+    let title_nav = item.pointer(
+        "/flexColumns/0/musicResponsiveListItemFlexColumnRenderer/text/runs/0/navigationEndpoint",
+    );
+    // Primary navigation only (top-level navigationEndpoint or the title run);
+    // NEVER recurse into flexColumns/artist chips (that misclassified albums
+    // such as MPREb_… as MUSIC_PAGE_TYPE_ARTIST).
+    let mut page_type = top_nav
+        .and_then(first_page_type)
+        .or_else(|| title_nav.and_then(first_page_type));
     let mut artists: Vec<String> = Vec::new();
     let mut album: Option<String> = None;
     for runs in &col_runs {
@@ -292,34 +326,34 @@ pub fn parse_responsive_item(item: &Value, fallback_thumbs: &[Thumbnail]) -> Opt
         video_id = find_first_str(item, "videoId").map(String::from);
     }
 
-    let top_nav = item.get("navigationEndpoint");
-    if page_type.is_none() {
-        page_type = top_nav.and_then(first_page_type);
-    }
-    let mut browse_id = top_nav
-        .and_then(|n| n.get("browseEndpoint"))
-        .and_then(|b| b.get("browseId"))
-        .and_then(|x| x.as_str())
-        .map(String::from);
+    let primary_browse_id = top_nav
+        .and_then(browse_id_from_endpoint)
+        .or_else(|| title_nav.and_then(browse_id_from_endpoint));
+    let mut browse_id = primary_browse_id.clone();
     if video_id.is_none() {
         video_id = top_nav
-            .and_then(|n| n.get("watchEndpoint"))
-            .and_then(|w| w.get("videoId"))
-            .and_then(|x| x.as_str())
-            .map(String::from);
+            .and_then(video_id_from_endpoint)
+            .or_else(|| title_nav.and_then(video_id_from_endpoint));
     }
     if browse_id.is_none() {
         browse_id = col_runs
             .first()
             .and_then(|rs| rs.iter().find_map(|r| r.browse_id.clone()));
     }
-    if browse_id.is_none() {
+    if browse_id.is_none() && video_id.is_none() {
+        // Only fall back to a browse chip for browse-type cards; a playable
+        // song row must keep browse_id=None so clicking it plays the track
+        // instead of opening a nested album/playlist chip.
         browse_id = col_runs.iter().flat_map(|rs| rs.iter()).find_map(|r| {
             r.browse_id
                 .as_deref()
                 .filter(|b| b.starts_with("MPRE") || b.starts_with("VL"))
                 .map(String::from)
         });
+    }
+
+    if page_type.is_none() {
+        page_type = primary_browse_id.as_deref().and_then(prefix_page_type);
     }
 
     let mut thumbnails = thumbnails_from(item);
@@ -529,37 +563,199 @@ pub fn parse_player(v: &Value) -> PlayerData {
     }
 }
 
-/// Parse the signed-in library browse (`FEmusic_library_corpus` / `get_library`).
-/// Shelves are matched by title: "播放列表"/"Playlists" → playlists,
-/// "点赞"/"Liked" → liked songs. Unknown shelves count as skipped. The input
-/// is a sanitized/fixture response; personal values never reach logs.
+/// Parse the signed-in library browse (`FEmusic_library_landing` landing page).
+/// Supports multiple container shapes (musicShelfRenderer / gridRenderer /
+/// musicCarouselShelfRenderer) and classifies shelves by title or by item
+/// browseId/pageType when untitled. Legacy uploads shelves remain skipped.
 pub fn parse_library(v: &Value) -> LibraryPage {
-    let mut skipped = 0usize;
-    let mut shelves = Vec::new();
-    collect_by_key(v, "musicShelfRenderer", &mut shelves);
-    let mut out = LibraryPage::default();
-    for shelf in shelves {
-        let title = flat_text(shelf.get("title").unwrap_or(&Value::Null));
-        let lower = title.to_lowercase();
-        let mut items = Vec::new();
-        if let Some(arr) = shelf.get("contents").and_then(|c| c.as_array()) {
-            for it in arr {
-                if let Some(t) = parse_shelf_item(it, &mut skipped) {
-                    items.push(t);
+    parse_library_hint(v, None)
+}
+
+/// Like [`parse_library`] but when `section_hint` is one of `playlists`,
+/// `liked_songs`, `albums`, `artists`, `songs`, all items parsed from the
+/// response go into that bucket regardless of shelf title (the section
+/// browse endpoints have fixed semantics; titles vary by locale/AB test).
+pub fn parse_library_hint(v: &Value, section_hint: Option<&str>) -> LibraryPage {
+    fn container_title(kind: &str, node: &Value) -> String {
+        match kind {
+            "grid" => {
+                let t = node
+                    .pointer("/header/gridHeaderRenderer/title")
+                    .map(flat_text)
+                    .unwrap_or_default();
+                if !t.is_empty() {
+                    t
+                } else {
+                    flat_text(node.get("title").unwrap_or(&Value::Null))
                 }
             }
+            "carousel" => {
+                let t = node
+                    .pointer("/header/musicCarouselShelfBasicHeaderRenderer/title")
+                    .map(flat_text)
+                    .unwrap_or_default();
+                if !t.is_empty() {
+                    t
+                } else {
+                    flat_text(node.get("title").unwrap_or(&Value::Null))
+                }
+            }
+            _ => flat_text(node.get("title").unwrap_or(&Value::Null)),
         }
+    }
+
+    fn collect_containers<'a>(value: &'a Value, out: &mut Vec<(&'static str, &'a Value)>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(shelf) = map.get("musicShelfRenderer") {
+                    out.push(("shelf", shelf));
+                } else if let Some(shelf) = map.get("musicPlaylistShelfRenderer") {
+                    out.push(("playlist_shelf", shelf));
+                } else if let Some(grid) = map.get("gridRenderer") {
+                    out.push(("grid", grid));
+                } else if let Some(car) = map.get("musicCarouselShelfRenderer") {
+                    out.push(("carousel", car));
+                }
+                for (k, val) in map {
+                    // Do not descend into a matched container's own children
+                    // (avoids double-counting nested structures).
+                    if matches!(
+                        k.as_str(),
+                        "musicShelfRenderer"
+                            | "musicPlaylistShelfRenderer"
+                            | "gridRenderer"
+                            | "musicCarouselShelfRenderer"
+                    ) {
+                        continue;
+                    }
+                    collect_containers(val, out);
+                }
+            }
+            Value::Array(arr) => {
+                for x in arr {
+                    collect_containers(x, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn push_item(t: TrackItem, out: &mut LibraryPage) -> bool {
+        let bid = t.browse_id.as_deref().unwrap_or("");
+        let pt = t.page_type.as_deref().unwrap_or("");
+        if bid.starts_with("VL") || pt.contains("PLAYLIST") {
+            out.playlists.push(t);
+            true
+        } else if bid.starts_with("MPRE") || pt.contains("ALBUM") {
+            out.albums.push(t);
+            true
+        } else if bid.starts_with("UC") || pt.contains("ARTIST") || pt.contains("USER_CHANNEL") {
+            out.artists.push(t);
+            true
+        } else if t.video_id.is_some() {
+            out.songs.push(t);
+            true
+        } else {
+            false
+        }
+    }
+
+    let mut out = LibraryPage::default();
+    let mut skipped = 0usize;
+    let mut containers = Vec::new();
+    collect_containers(v, &mut containers);
+    for (kind, node) in containers {
+        let title = container_title(kind, node);
+        let lower = title.to_lowercase();
+        let items: Vec<Value> = match kind {
+            "grid" => node
+                .get("items")
+                .and_then(|c| c.as_array())
+                .cloned()
+                .unwrap_or_default(),
+            _ => node
+                .get("contents")
+                .and_then(|c| c.as_array())
+                .cloned()
+                .unwrap_or_default(),
+        };
         if items.is_empty() {
+            continue;
+        }
+        let mut parsed = Vec::new();
+        for it in &items {
+            if it.get("musicNavigationButtonRenderer").is_some() {
+                continue; // "new playlist" action tile, not a library item
+            }
+            if let Some(t) = parse_shelf_item(it, &mut skipped) {
+                let lower_title = t.title.to_lowercase();
+                if lower_title == "新建播放列表"
+                    || lower_title == "新建歌单"
+                    || lower_title == "new playlist"
+                {
+                    continue;
+                }
+                parsed.push(t);
+            }
+        }
+        if parsed.is_empty() {
             skipped += 1;
             continue;
         }
-        if lower.contains("播放列表") || lower.contains("playlist") {
-            out.playlists = items;
-        } else if lower.contains("点赞") || lower.contains("liked") {
-            out.liked_songs = items;
+        if let Some(hint) = section_hint {
+            match hint {
+                "playlists" => out.playlists.extend(parsed),
+                "liked_songs" => out.liked_songs.extend(parsed),
+                "albums" => out.albums.extend(parsed),
+                "artists" => out.artists.extend(parsed),
+                "songs" => out.songs.extend(parsed),
+                _ => {
+                    out.songs.extend(parsed);
+                }
+            }
+            continue;
+        }
+        let is_liked = lower.contains("点赞") || lower.contains("liked") || lower.contains("喜欢");
+        let is_playlists = lower.contains("播放列表") || lower.contains("playlist");
+        let is_albums = lower.contains("专辑") || lower.contains("album");
+        let is_artists =
+            lower.contains("艺人") || lower.contains("音乐人") || lower.contains("artist");
+        let is_songs = lower.contains("歌曲") || lower.contains("songs") || lower.contains("song");
+        if is_liked {
+            out.liked_songs.extend(parsed);
+        } else if is_playlists {
+            out.playlists.extend(parsed);
+        } else if is_albums {
+            out.albums.extend(parsed);
+        } else if is_artists {
+            out.artists.extend(parsed);
+        } else if is_songs {
+            out.songs.extend(parsed);
+        } else if title.trim().is_empty() {
+            // Untitled grid (e.g. landing tiles): classify each item.
+            let mut unknown = 0usize;
+            for t in parsed {
+                if !push_item(t, &mut out) {
+                    unknown += 1;
+                }
+            }
+            skipped += unknown;
         } else {
-            // Unknown personal shelf (uploads / albums / artists): keep count.
+            // Uploads / unknown personal shelf: keep counted as skipped.
             skipped += 1;
+        }
+    }
+    // Continuation token (if the landing page offers "show more").
+    let mut commands = Vec::new();
+    collect_by_key(v, "continuationCommand", &mut commands);
+    for c in commands {
+        if let Some(tok) = c
+            .get("token")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            out.continuation = Some(tok.to_string());
+            break;
         }
     }
     out.skipped_renderers = skipped;
@@ -585,7 +781,25 @@ pub fn parse_two_row(item: &Value) -> Option<TrackItem> {
         .and_then(|b| b.get("browseId"))
         .and_then(|x| x.as_str())
         .map(String::from);
-    let page_type = nav.and_then(first_page_type);
+    let page_type = nav
+        .and_then(first_page_type)
+        .or_else(|| {
+            tr.pointer("/title/runs/0/navigationEndpoint")
+                .and_then(first_page_type)
+        })
+        .or_else(|| {
+            browse_id.as_deref().and_then(|b| {
+                if b.starts_with("MPRE") {
+                    Some("MUSIC_PAGE_TYPE_ALBUM".to_string())
+                } else if b.starts_with("VL") {
+                    Some("MUSIC_PAGE_TYPE_PLAYLIST".to_string())
+                } else if b.starts_with("UC") {
+                    Some("MUSIC_PAGE_TYPE_ARTIST".to_string())
+                } else {
+                    None
+                }
+            })
+        });
     let artists: Vec<String> = subtitle
         .split('、')
         .map(|s| s.trim().to_string())
@@ -773,11 +987,19 @@ pub fn parse_search(v: &Value) -> SearchResults {
             let title = flat_text(card.get("title").unwrap_or(&Value::Null));
             if !title.is_empty() {
                 let subtitle = flat_text(card.get("subtitle").unwrap_or(&Value::Null));
-                let mut pts = Vec::new();
-                collect_page_types(card, &mut pts);
-                let browse_id = find_first_str(card, "browseId").map(String::from);
-                let video_id = find_first_str(card, "videoId").map(String::from);
-                let page_type = pts.into_iter().next();
+                let primary_nav = card
+                    .get("onTap")
+                    .or_else(|| card.get("navigationEndpoint"))
+                    .or_else(|| card.pointer("/title/runs/0/navigationEndpoint"));
+                let browse_id = primary_nav
+                    .and_then(browse_id_from_endpoint)
+                    .or_else(|| find_first_str(card, "browseId").map(String::from));
+                let video_id = primary_nav
+                    .and_then(video_id_from_endpoint)
+                    .or_else(|| find_first_str(card, "videoId").map(String::from));
+                let page_type = primary_nav
+                    .and_then(first_page_type)
+                    .or_else(|| browse_id.as_deref().and_then(prefix_page_type));
                 res.top_result = Some(TrackItem {
                     video_id,
                     browse_id,

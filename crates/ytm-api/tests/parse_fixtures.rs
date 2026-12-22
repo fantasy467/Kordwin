@@ -15,6 +15,7 @@ const ALBUM: &str = include_str!("fixtures/album.json");
 const PLAYLIST: &str = include_str!("fixtures/playlist.json");
 const ARTIST: &str = include_str!("fixtures/artist.json");
 const LIBRARY: &str = include_str!("fixtures/library.json");
+const LIBRARY_LANDING: &str = include_str!("fixtures/library_landing.json");
 
 fn v(s: &str) -> Value {
     serde_json::from_str(s).unwrap()
@@ -625,4 +626,107 @@ fn track_detail_parses_next_panel_and_player_fallback() {
         "TRACK_DETAIL title={} artist={} dur={:?} fallback_title={} PASS",
         t.title, t.artists, t.duration_secs, t2.title
     );
+}
+
+#[test]
+fn library_landing_fixture_parses_sections_and_continuation() {
+    let page = parse_library(&v(LIBRARY_LANDING));
+    assert_eq!(
+        page.playlists.len(),
+        2,
+        "playlists={}",
+        page.playlists.len()
+    );
+    assert_eq!(page.albums.len(), 2, "albums={}", page.albums.len());
+    assert_eq!(page.artists.len(), 1, "artists={}", page.artists.len());
+    assert_eq!(page.songs.len(), 2, "songs={}", page.songs.len());
+    assert_eq!(page.continuation.as_deref(), Some("CONT_LANDING_1"));
+    assert!(page
+        .albums
+        .iter()
+        .any(|a| a.browse_id.as_deref() == Some("MPREb_MPU6eis6IlG")));
+    assert!(page
+        .albums
+        .iter()
+        .all(|a| a.page_type.as_deref() == Some("MUSIC_PAGE_TYPE_ALBUM")));
+    assert!(page.playlists.iter().all(|p| p
+        .browse_id
+        .as_deref()
+        .unwrap_or("")
+        .starts_with("VLMOCK_LANDING")));
+    println!(
+        "LIBRARY_LANDING playlists={} albums={} artists={} songs={} continuation={}",
+        page.playlists.len(),
+        page.albums.len(),
+        page.artists.len(),
+        page.songs.len(),
+        page.continuation.is_some()
+    );
+}
+
+fn h3m_album_card() -> Value {
+    // Album card (MPREb_…) whose subtitle embeds an artist chip with
+    // MUSIC_PAGE_TYPE_ARTIST — previously collect_page_types picked the chip.
+    json!({
+        "flexColumns": [
+            {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [{
+                "text": "H3M",
+                "navigationEndpoint": {"browseEndpoint": {
+                    "browseId": "MPREb_MPU6eis6IlG",
+                    "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {
+                        "pageType": "MUSIC_PAGE_TYPE_ALBUM"
+                    }}
+                }}
+            }]}}},
+            {"musicResponsiveListItemFlexColumnRenderer": {"text": {"runs": [
+                {"text": "专辑"},
+                {"text": " • "},
+                {"text": "歌手", "navigationEndpoint": {"browseEndpoint": {
+                    "browseId": "UCMOCK_H3M_ARTIST",
+                    "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {
+                        "pageType": "MUSIC_PAGE_TYPE_ARTIST"
+                    }}
+                }}},
+                {"text": " • "},
+                {"text": "2024"}
+            ]}}}
+        ],
+        "navigationEndpoint": {"browseEndpoint": {
+            "browseId": "MPREb_MPU6eis6IlG",
+            "browseEndpointContextSupportedConfigs": {"browseEndpointContextMusicConfig": {
+                "pageType": "MUSIC_PAGE_TYPE_ALBUM"
+            }}
+        }}
+    })
+}
+
+#[test]
+fn h3m_album_card_ignores_nested_artist_chip() {
+    let item = parse_responsive_item(&h3m_album_card(), &[]).expect("album card parses");
+    assert_eq!(item.title, "H3M");
+    assert_eq!(item.browse_id.as_deref(), Some("MPREb_MPU6eis6IlG"));
+    assert_eq!(item.page_type.as_deref(), Some("MUSIC_PAGE_TYPE_ALBUM"));
+    assert!(item.video_id.is_none());
+    // Through parse_search the card must land in albums, never artists.
+    let search = json!({
+        "contents": {"tabbedSearchResultsRenderer": {"tabs": [{"tabRenderer": {
+            "content": {"sectionListRenderer": {"contents": [{"itemSectionRenderer": {
+                "contents": [{"musicResponsiveListItemRenderer": h3m_album_card()}]
+            }}]}}
+        }}]}}
+    });
+    let res = parse_search(&search);
+    assert_eq!(
+        res.albums.len(),
+        1,
+        "albums={} artists={}",
+        res.albums.len(),
+        res.artists.len()
+    );
+    assert_eq!(res.artists.len(), 0);
+    assert_eq!(
+        res.albums[0].browse_id.as_deref(),
+        Some("MPREb_MPU6eis6IlG")
+    );
+    println!("H3M_CARD kind=album browse_id=MPREb_MPU6eis6IlG albums=1 artists=0 PASS");
 }

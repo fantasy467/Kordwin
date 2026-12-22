@@ -97,6 +97,18 @@ impl SearchResults {
 pub struct LibraryPage {
     pub playlists: Vec<TrackItem>,
     pub liked_songs: Vec<TrackItem>,
+    /// Landing-page album shelf/tiles (if present).
+    #[serde(default)]
+    pub albums: Vec<TrackItem>,
+    /// Landing-page artist shelf/tiles (if present).
+    #[serde(default)]
+    pub artists: Vec<TrackItem>,
+    /// Landing-page songs shelf/rows (if present; liked songs stay separate).
+    #[serde(default)]
+    pub songs: Vec<TrackItem>,
+    /// Continuation token for the library landing (if present).
+    #[serde(default)]
+    pub continuation: Option<String>,
     pub skipped_renderers: usize,
 }
 

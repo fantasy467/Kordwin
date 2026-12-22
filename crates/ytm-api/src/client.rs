@@ -18,6 +18,24 @@ pub const WEB_REMIX_CLIENT_VERSION: &str = "1.20261213.16.00";
 /// Public WEB_REMIX web key (not a secret); override via `ClientConfig::api_key`.
 pub const WEB_REMIX_WEB_KEY: &str = "AIzaSyC9XL3ZjWddXya6X74dJoCTL-WEYFDNX30";
 pub const DEFAULT_HL: &str = "zh-CN";
+/// P7-F1b: legal YouTube Music Web library endpoints, verified against
+/// ytmusicapi's LibraryMixin (master, 2026-12): playlists=`FEmusic_liked_playlists`,
+/// liked songs=`FEmusic_liked_videos`, albums=`FEmusic_liked_albums`,
+/// artists=`FEmusic_library_corpus_track_artists`, uploads=`FEmusic_library_privately_owned_tracks`.
+/// The old single `FEmusic_library_corpus` browseId is rejected with HTTP 400.
+pub const LIBRARY_SECTIONS: &[(&str, &str)] = &[
+    ("playlists", "FEmusic_liked_playlists"),
+    ("liked_songs", "FEmusic_liked_videos"),
+    ("albums", "FEmusic_liked_albums"),
+    ("artists", "FEmusic_library_corpus_track_artists"),
+    ("songs", "FEmusic_library_privately_owned_tracks"),
+];
+/// Fallback landing/legacy ids probed only when every section request failed.
+pub const LIBRARY_FALLBACK_BROWSE_IDS: &[&str] = &[
+    "FEmusic_library_landing",
+    "FEmusic_library_playlists",
+    "FEmusic_library_corpus",
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientConfig {
@@ -271,13 +289,116 @@ impl YtmClient {
         Ok(parse::parse_track_detail(&v, video_id))
     }
 
-    /// Signed-in personal library browse (playlists + liked songs).
-    /// A 401 surfaces as `ApiError::Auth` → the app maps it to `Expired`.
+    /// Signed-in personal library: fetch the legal Web library sections
+    /// (playlists, liked songs, albums, artists, uploads) and merge them into
+    /// one `LibraryPage`. Logs each section's HTTP status/counts without
+    /// response bodies or credentials. 401/407 surfaces as `ApiError::Auth`.
+    /// Fallback landing/legacy browseIds are only probed if every section
+    /// request failed, so one bad endpoint cannot blank the whole library.
     pub async fn library(&self) -> Result<LibraryPage, ApiError> {
-        let v = self
-            .post("browse", json!({ "browseId": "FEmusic_library_corpus" }))
-            .await?;
-        Ok(parse::parse_library(&v))
+        fn merge(into: &mut LibraryPage, part: LibraryPage) {
+            into.playlists.extend(part.playlists);
+            into.liked_songs.extend(part.liked_songs);
+            into.albums.extend(part.albums);
+            into.artists.extend(part.artists);
+            into.songs.extend(part.songs);
+            into.skipped_renderers += part.skipped_renderers;
+            if into.continuation.is_none() {
+                into.continuation = part.continuation;
+            }
+        }
+        fn status_label(e: &ApiError) -> String {
+            match e {
+                ApiError::Http(code) => format!("status={code}"),
+                ApiError::Network(_) => "status=network".to_string(),
+                ApiError::Parse(_) => "status=parse".to_string(),
+                ApiError::SessionExpired => "status=session_expired".to_string(),
+                ApiError::Auth => "status=auth".to_string(),
+            }
+        }
+        let mut merged = LibraryPage::default();
+        let mut any_ok = false;
+        let mut last_err: Option<ApiError> = None;
+        for (section, bid) in LIBRARY_SECTIONS {
+            match self.post("browse", json!({ "browseId": bid })).await {
+                Ok(v) => {
+                    any_ok = true;
+                    let page = parse::parse_library_hint(&v, Some(section));
+                    log::info!(
+                        "library probe section={} browseId={} status=200 playlists={} liked={} albums={} artists={} songs={} skipped={} continuation={}",
+                        section,
+                        bid,
+                        page.playlists.len(),
+                        page.liked_songs.len(),
+                        page.albums.len(),
+                        page.artists.len(),
+                        page.songs.len(),
+                        page.skipped_renderers,
+                        page.continuation.is_some()
+                    );
+                    merge(&mut merged, page);
+                }
+                Err(ApiError::Auth) => {
+                    log::warn!(
+                        "library probe section={} browseId={} status=auth auth=true",
+                        section,
+                        bid
+                    );
+                    return Err(ApiError::Auth);
+                }
+                Err(e) => {
+                    log::warn!(
+                        "library probe section={} browseId={} {} auth=false error={}",
+                        section,
+                        bid,
+                        status_label(&e),
+                        e
+                    );
+                    last_err = Some(e);
+                }
+            }
+        }
+        if any_ok {
+            return Ok(merged);
+        }
+        for bid in LIBRARY_FALLBACK_BROWSE_IDS {
+            match self.post("browse", json!({ "browseId": bid })).await {
+                Ok(v) => {
+                    let page = parse::parse_library(&v);
+                    log::info!(
+                        "library fallback probe browseId={} status=200 playlists={} liked={} albums={} artists={} songs={} skipped={} continuation={}",
+                        bid,
+                        page.playlists.len(),
+                        page.liked_songs.len(),
+                        page.albums.len(),
+                        page.artists.len(),
+                        page.songs.len(),
+                        page.skipped_renderers,
+                        page.continuation.is_some()
+                    );
+                    return Ok(page);
+                }
+                Err(ApiError::Auth) => {
+                    log::warn!(
+                        "library fallback probe browseId={} status=auth auth=true",
+                        bid
+                    );
+                    return Err(ApiError::Auth);
+                }
+                Err(e) => {
+                    log::warn!(
+                        "library fallback probe browseId={} {} auth=false error={}",
+                        bid,
+                        status_label(&e),
+                        e
+                    );
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            ApiError::Parse("library: no library section succeeded".to_string())
+        }))
     }
 
     /// `player` request (P0 spike recipe, D13 table row C): session cookies +
@@ -474,6 +595,28 @@ mod tests {
         // Two fallbacks differ (per-process randomness).
         assert_ne!(generate_visitor_data(), generate_visitor_data());
         println!("VISITOR_FALLBACK shape_ok len={}", fb.len());
+    }
+
+    #[test]
+    fn library_sections_use_verified_web_browse_ids() {
+        let ids: Vec<&str> = LIBRARY_SECTIONS.iter().map(|(_, id)| *id).collect();
+        for want in [
+            "FEmusic_liked_playlists",
+            "FEmusic_liked_videos",
+            "FEmusic_liked_albums",
+            "FEmusic_library_corpus_track_artists",
+            "FEmusic_library_privately_owned_tracks",
+        ] {
+            assert!(
+                ids.contains(&want),
+                "missing section browseId {want}: {ids:?}"
+            );
+        }
+        assert!(
+            !ids.contains(&"FEmusic_library_corpus"),
+            "legacy 400 id must not be primary"
+        );
+        assert!(LIBRARY_FALLBACK_BROWSE_IDS.contains(&"FEmusic_library_corpus"));
     }
 
     #[test]

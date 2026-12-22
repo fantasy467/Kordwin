@@ -325,13 +325,14 @@ fun main(args: Array<String>) {
                 appendDiag(cfg, "DIAG_LAUNCHED_EFFECT_BEGIN")
                 withFrameNanos { }
                 val epoch = System.currentTimeMillis()
+                // java.lang.ProcessHandle is in java.base; do NOT use java.lang.management here because
+                // jlink runtime intentionally excludes the java.management module.
                 val processStart = ProcessHandle.current().info().startInstant().map { it.toEpochMilli() }.orElse(0L)
-                val jvmStart = java.lang.management.ManagementFactory.getRuntimeMXBean().startTime
                 cfg.firstFrameOut?.let { path ->
                     val f = File(path)
                     f.parentFile?.mkdirs()
                     f.writeText(
-                        "FIRST_FRAME epoch_ms=$epoch process_start_ms=$processStart jvm_start_ms=$jvmStart cold_from_process_ms=${epoch - processStart} cold_from_jvm_ms=${epoch - jvmStart}\n"
+                        "FIRST_FRAME epoch_ms=$epoch process_start_ms=$processStart cold_from_process_ms=${epoch - processStart}\n"
                     )
                 }
                 appendDiag(cfg, "DIAG_FIRST_FRAME_WRITTEN path=${cfg.firstFrameOut}")

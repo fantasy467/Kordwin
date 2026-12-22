@@ -49,11 +49,10 @@ function Measure-ColdStart([string]$exe, [string]$label, [int]$runs = 3) {
         $txt = Get-Content $ff -Raw
         $epoch = [long]([regex]::Match($txt, 'epoch_ms=(\d+)').Groups[1].Value)
         $procStart = [long]([regex]::Match($txt, 'process_start_ms=(\d+)').Groups[1].Value)
-        $jvmStart = [long]([regex]::Match($txt, 'jvm_start_ms=(\d+)').Groups[1].Value)
         $coldInternal = $epoch - $procStart
         $coldExternal = $epoch - $t0
         $vals += $coldInternal
-        Write-Log "COLD_START label=$label run=$i cold_process_to_first_frame_ms=$coldInternal launch_to_first_frame_ms=$coldExternal jvm_start_to_first_frame_ms=$($epoch - $jvmStart) wall_ms=$($t1 - $t0)"
+        Write-Log "COLD_START label=$label run=$i cold_process_to_first_frame_ms=$coldInternal launch_to_first_frame_ms=$coldExternal wall_ms=$($t1 - $t0)"
     }
     $ok = @($vals | Where-Object { $_ -ge 0 })
     if ($ok.Count -gt 0) {

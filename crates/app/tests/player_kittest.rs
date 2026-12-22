@@ -114,6 +114,12 @@ fn playbar_paused_shows_play_glyph() {
 fn now_playing_error_state_shows_retry_and_settings() {
     let dir = temp_dir("error");
     let mut ui = make_ui(&dir);
+    // P7-F1c: real playback progress now auto-recovers Error → Playing, so use
+    // a non-ticking mock here to hold the genuine error state for UI assertions.
+    ui.player = kordwin_engine::PlayerController::new(
+        Box::new(kordwin_engine::backend::MockBackend::new()),
+        kordwin_core::events::EventBus::new(),
+    );
     ui.player
         .handle_op(QueueOp::Enqueue(vec![tr("v1")]))
         .unwrap();

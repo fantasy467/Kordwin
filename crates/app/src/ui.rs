@@ -54,7 +54,18 @@ pub enum DetailData {
     Track(TrackDetail),
 }
 
-/// Explore page state (P2-D).
+/// One opened explore category view (moods list, mood playlists, charts, …).
+#[derive(Clone, Default)]
+pub struct ExploreCategoryView {
+    pub title: String,
+    pub browse_id: String,
+    pub params: Option<String>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub page: Option<HomePage>,
+}
+
+/// Explore page state (P2-D; P7-F1c: category drill-down).
 #[derive(Default)]
 pub struct ExploreState {
     pub page: Option<HomePage>,
@@ -62,6 +73,8 @@ pub struct ExploreState {
     pub loading: bool,
     pub error: Option<String>,
     pub from_cache: bool,
+    pub category: Option<ExploreCategoryView>,
+    pub category_stack: Vec<ExploreCategoryView>,
 }
 
 /// Search page state (P2-D).
@@ -123,9 +136,14 @@ enum BgMsg {
     Diagnostics(DiagnosisReport),
     Home(Result<HomeLoadOk, HomeLoadErr>),
     Explore(Result<(HomePage, i64, bool), String>),
+    ExploreCategoryDone {
+        browse_id: String,
+        params: Option<String>,
+        result: Result<HomePage, String>,
+    },
     SearchDone {
         query: String,
-        result: Result<SearchResults, String>,
+        result: Result<Box<SearchResults>, String>,
     },
     Detail(Result<(DetailData, i64, bool), String>),
     /// Personal library load. Err: (message, is_auth_error).
@@ -300,6 +318,7 @@ pub struct KordwinUi {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RetryAction {
     Explore,
+    ExploreCategory,
     Search,
     Detail,
     Library,
@@ -974,29 +993,21 @@ impl KordwinUi {
             // P7-F1b: `FEmusic_*` are explore/mood categories, not playlist
             // details. Map mood/genre categories to the Explore mood filter.
             if id.starts_with("FEmusic_")
-                || item
+                || (item
                     .page_type
                     .as_deref()
                     .map(|p| p.contains("MOOD"))
                     .unwrap_or(false)
+                    && item.params.is_some())
             {
-                if id.contains("moods_and_genres")
-                    || id.contains("moods")
-                    || id.contains("genres")
-                    || item
-                        .page_type
-                        .as_deref()
-                        .map(|p| p.contains("MOOD"))
-                        .unwrap_or(false)
-                {
-                    self.explore_filter = 1;
-                }
                 log::info!(
-                    "open_item explore_category id={} page_type={}",
+                    "open_item explore_category title_len={} id={} params={} page_type={}",
+                    item.title.chars().count(),
                     id,
+                    item.params.is_some(),
                     item.page_type.as_deref().unwrap_or("")
                 );
-                self.state.navigate(Route::Explore);
+                self.open_explore_category(item.title.clone(), id.clone(), item.params.clone());
                 return;
             }
             if let Some(kind) = crate::shell::detail_kind_for_browse(id, item.page_type.as_deref())
@@ -1521,6 +1532,68 @@ impl KordwinUi {
         });
     }
 
+    /// Open an explore category (moods/genres, charts, new releases, or a
+    /// specific mood with its params). Pushes the previous category so Back
+    /// returns one level up instead of looping on the root page.
+    fn open_explore_category(&mut self, title: String, browse_id: String, params: Option<String>) {
+        if let Some(cur) = self.explore.category.take() {
+            self.explore.category_stack.push(cur);
+        }
+        self.explore.category = Some(ExploreCategoryView {
+            title,
+            browse_id: browse_id.clone(),
+            params: params.clone(),
+            loading: true,
+            error: None,
+            page: None,
+        });
+        self.spawn_explore_category_load(browse_id, params);
+    }
+
+    fn retry_explore_category(&mut self) {
+        let Some(cat) = self.explore.category.clone() else {
+            return;
+        };
+        self.explore.category = Some(ExploreCategoryView {
+            loading: true,
+            error: None,
+            ..cat.clone()
+        });
+        self.spawn_explore_category_load(cat.browse_id, cat.params);
+    }
+
+    fn spawn_explore_category_load(&mut self, browse_id: String, params: Option<String>) {
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        let mut client = self.make_client_with_session();
+        let store = self.store.clone();
+        let tx = self.tx.clone();
+        handle.spawn(async move {
+            Self::ensure_visitor(&mut client, &store).await;
+            let result = match client.explore_browse(&browse_id, params.as_deref()).await {
+                Ok(p) => Ok(p),
+                Err(e) => {
+                    let (reason, suggestion) = ytm_api::error::explain_error(&e);
+                    Err(format!("{reason} {suggestion}"))
+                }
+            };
+            let _ = tx.send(BgMsg::ExploreCategoryDone {
+                browse_id,
+                params,
+                result,
+            });
+        });
+    }
+
+    fn explore_category_back(&mut self) {
+        if let Some(prev) = self.explore.category_stack.pop() {
+            self.explore.category = Some(prev);
+        } else {
+            self.explore.category = None;
+        }
+    }
+
     fn start_search_load(&mut self, query: String) {
         self.search.active_query = query.clone();
         self.search.loading = true;
@@ -1535,7 +1608,7 @@ impl KordwinUi {
         handle.spawn(async move {
             Self::ensure_visitor(&mut client, &store).await;
             let result = match client.search(&q2).await {
-                Ok(r) => Ok(r),
+                Ok(r) => Ok(Box::new(r)),
                 Err(e) => {
                     let (reason, suggestion) = ytm_api::error::explain_error(&e);
                     Err(format!("{reason} {suggestion}"))
@@ -1839,6 +1912,40 @@ impl KordwinUi {
                     self.explore.loading = false;
                     self.explore.error = Some(e);
                 }
+                BgMsg::ExploreCategoryDone {
+                    browse_id,
+                    params,
+                    result,
+                } => {
+                    let current = self
+                        .explore
+                        .category
+                        .as_ref()
+                        .map(|c| c.browse_id == browse_id && c.params == params)
+                        .unwrap_or(false);
+                    if current {
+                        if let Some(cat) = self.explore.category.as_mut() {
+                            cat.loading = false;
+                            match result {
+                                Ok(page) => {
+                                    log::info!(
+                                        "explore category loaded browse_id={} sections={} items={}",
+                                        browse_id,
+                                        page.sections.len(),
+                                        page.total_items()
+                                    );
+                                    cat.page = Some(page);
+                                    cat.error = None;
+                                }
+                                Err(e) => {
+                                    log::warn!("explore category load failed: {e}");
+                                    cat.error = Some(e);
+                                }
+                            }
+                        }
+                        self.record_page_perf(false);
+                    }
+                }
                 BgMsg::SearchDone { query, result } => {
                     if query != self.search.active_query {
                         continue; // stale result from a debounced-away query
@@ -1846,7 +1953,7 @@ impl KordwinUi {
                     self.search.loading = false;
                     match result {
                         Ok(res) => {
-                            self.search.results = Some(res);
+                            self.search.results = Some(*res);
                             self.search.error = None;
                             if let Some(s) = &self.store {
                                 let s2 = s.clone();
@@ -2070,6 +2177,12 @@ impl KordwinUi {
             || self.pending_save
             || self.pending_probe
             || self.explore.loading
+            || self
+                .explore
+                .category
+                .as_ref()
+                .map(|c| c.loading)
+                .unwrap_or(false)
             || self.search.loading
             || self.detail.loading
             || self.search.debounce_at.is_some()
@@ -2357,7 +2470,9 @@ impl KordwinUi {
                         search_resp.request_focus();
                     }
                     // D23-3⑦: 顶栏是唯一的快速搜索入口（Ctrl+K 聚焦，Enter 进入搜索页并查询）。
-                    if search_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    if (search_resp.lost_focus() || search_resp.has_focus())
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
                         let q = self.search_text.trim().to_string();
                         if !q.is_empty() {
                             self.search.input = q;
@@ -2631,13 +2746,23 @@ impl KordwinUi {
     ) -> bool {
         let roles = roles_ctx(ui.ctx());
         let mut open = false;
+        let is_category = item
+            .browse_id
+            .as_deref()
+            .map(|b| b.starts_with("FEmusic_"))
+            .unwrap_or(false)
+            || item.page_type.as_deref() == Some("MUSIC_PAGE_TYPE_MOOD_CATEGORY");
         let resp = card(ui, id, size, false, reduced_motion, |ui| {
-            self.cover_ui(
-                ui,
-                item.thumbnails.first().map(|t| t.url.as_str()),
-                ThumbSize::W226,
-                cover,
-            );
+            if item.thumbnails.is_empty() && is_category {
+                icon_placeholder(ui, category_icon(item), cover);
+            } else {
+                self.cover_ui(
+                    ui,
+                    item.thumbnails.first().map(|t| t.url.as_str()),
+                    ThumbSize::W226,
+                    cover,
+                );
+            }
             ui.add_space(2.0);
             let w = ui.available_width();
             let display = truncate_chars(&item.title, title_chars);
@@ -4901,6 +5026,10 @@ impl KordwinUi {
     // ---------------- P2-R2: page renderers (Explore / Search / Detail / Library) ----------------
 
     fn render_explore(&mut self, ui: &mut egui::Ui) {
+        if let Some(cat) = self.explore.category.clone() {
+            self.render_explore_category(ui, &cat);
+            return;
+        }
         let roles = roles_ctx(ui.ctx());
         let reduced = self.theme.reduced_motion;
         ui.label(
@@ -5003,6 +5132,104 @@ impl KordwinUi {
         }
     }
 
+    /// Explore category view (P7-F1c): back + title + category grid or content
+    /// sections, reusing the existing M3E cards/shelves (no new visual system).
+    fn render_explore_category(&mut self, ui: &mut egui::Ui, cat: &ExploreCategoryView) {
+        let roles = roles_ctx(ui.ctx());
+        let reduced = self.theme.reduced_motion;
+        ui.horizontal(|ui| {
+            let back = m3e_btn(
+                ui,
+                "explore_cat_back",
+                t(Key::NowPlayingBack),
+                Some(Icon::Prev),
+                ButtonKind::Text,
+                false,
+                true,
+            );
+            if Self::activated(ui, &back) {
+                self.explore_category_back();
+                ui.ctx().request_repaint();
+            }
+            ui.label(
+                egui::RichText::new(&cat.title)
+                    .font(font_id(TypeRole::HeadlineMedium, true))
+                    .color(roles.on_surface),
+            );
+        });
+        ui.add_space(8.0);
+        if let Some(err) = cat.error.clone() {
+            self.render_error_state(
+                ui,
+                t(Key::PageLoadFailed),
+                t(Key::ExploreErrorBody),
+                t(Key::ExploreErrorNext),
+                Some(err),
+                Some(RetryAction::ExploreCategory),
+            );
+            return;
+        }
+        let Some(page) = cat.page.clone() else {
+            if cat.loading {
+                loading_block(ui, t(Key::ExploreLoading));
+            } else {
+                StateBlock::empty(t(Key::ExploreEmptyTitle), t(Key::ExploreEmptyHint))
+                    .show(ui, |_| {});
+            }
+            return;
+        };
+        if page.sections.is_empty() {
+            StateBlock::empty(t(Key::ExploreEmptyTitle), t(Key::ExploreEmptyHint)).show(ui, |_| {});
+            return;
+        }
+        for sec in &page.sections {
+            ui.add_space(6.0);
+            if !sec.title.trim().is_empty() {
+                ui.label(
+                    egui::RichText::new(&sec.title)
+                        .font(font_id(TypeRole::TitleLarge, true))
+                        .color(roles.on_surface),
+                );
+                ui.add_space(4.0);
+            }
+            match sec.shelf_kind {
+                ytm_api::ShelfKind::Grid => {
+                    let mut clicked: Option<TrackItem> = None;
+                    egui::ScrollArea::horizontal()
+                        .id_salt(("explore_cat_grid", &cat.browse_id, &sec.title))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                for (i, item) in sec.items.iter().enumerate() {
+                                    let id = egui::Id::new((
+                                        "explore_cat_card",
+                                        &cat.browse_id,
+                                        &sec.title,
+                                        i,
+                                    ));
+                                    if self.media_card(
+                                        ui,
+                                        id,
+                                        item,
+                                        egui::vec2(150.0, 154.0),
+                                        72.0,
+                                        8,
+                                        false,
+                                        reduced,
+                                    ) {
+                                        clicked = Some(item.clone());
+                                    }
+                                }
+                            });
+                        });
+                    if let Some(item) = clicked {
+                        self.open_item(&item);
+                    }
+                }
+                _ => self.render_shelf(ui, &sec.title, &sec.items),
+            }
+        }
+    }
+
     fn render_shelf(&mut self, ui: &mut egui::Ui, title: &str, items: &[TrackItem]) {
         let reduced = self.theme.reduced_motion;
         egui::ScrollArea::horizontal()
@@ -5080,6 +5307,15 @@ impl KordwinUi {
                 Some(Instant::now() + std::time::Duration::from_millis(300))
             };
         }
+        // Enter submits immediately on the Search page (no waiting for debounce).
+        if (resp.has_focus() || resp.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter))
+        {
+            let q = self.search.input.trim().to_string();
+            if !q.is_empty() {
+                self.search.debounce_at = None;
+                self.start_search_load(q);
+            }
+        }
         if self.state.search_focus_pending {
             resp.request_focus();
             self.state.take_search_focus();
@@ -5155,11 +5391,42 @@ impl KordwinUi {
             return;
         }
         if let Some(top) = &res.top_result {
-            ui.label(
-                egui::RichText::new(&top.title)
-                    .font(font_id(TypeRole::TitleLarge, true))
-                    .color(roles.on_surface),
-            );
+            let mut open = false;
+            let row_w = ui.available_width().min(760.0);
+            let top_id = egui::Id::new("search_top_result");
+            let resp = card(ui, top_id, egui::vec2(row_w, 76.0), false, reduced, |ui| {
+                ui.horizontal_centered(|ui| {
+                    self.cover_ui(
+                        ui,
+                        top.thumbnails.first().map(|x| x.url.as_str()),
+                        ThumbSize::W60,
+                        40.0,
+                    );
+                    let display = truncate_chars(&top.title, 28);
+                    let tb = Self::card_title_button(
+                        ui,
+                        top_id.with("title"),
+                        &top.title,
+                        &display,
+                        (ui.available_width() - 220.0).max(120.0),
+                        reduced,
+                    );
+                    if Self::activated(ui, &tb) {
+                        open = true;
+                    }
+                    let sub = truncate_chars(&top.subtitle_text(), 28);
+                    if !sub.is_empty() {
+                        ui.label(
+                            egui::RichText::new(sub)
+                                .font(font_id(TypeRole::LabelSmall, false))
+                                .color(roles.on_surface_variant),
+                        );
+                    }
+                });
+            });
+            if open || resp.clicked() {
+                self.open_item(top);
+            }
             ui.add_space(4.0);
         }
         self.render_search_section(ui, t(Key::SongsSection), &res.songs);
@@ -5819,7 +6086,11 @@ impl KordwinUi {
                                 |ui| {
                                     ui.vertical(|ui| {
                                         let thumb = it.thumbnails.first().map(|x| x.url.as_str());
-                                        self.cover_ui(ui, thumb, ThumbSize::W226, 174.0);
+                                        if thumb.is_some() {
+                                            self.cover_ui(ui, thumb, ThumbSize::W226, 174.0);
+                                        } else {
+                                            icon_placeholder(ui, Icon::Library, 174.0);
+                                        }
                                         ui.add_space(4.0);
                                         let display = truncate_chars(&it.title, 22);
                                         let tb = Self::card_title_button(
@@ -6350,8 +6621,10 @@ impl KordwinUi {
                         });
                     });
                     if retry {
-                        let _ = self.player.core_mut().retry();
-                        self.push_backend_started();
+                        match self.player.retry() {
+                            Ok(()) => log::info!("player retry requested backend_reset=true"),
+                            Err(e) => log::warn!("player retry rejected: {e}"),
+                        }
                     }
                     if open_settings {
                         self.state.navigate(Route::Settings(SettingsTab::Network));
@@ -6852,12 +7125,6 @@ impl KordwinUi {
     }
 
     /// Push the current track to the backend (retry path).
-    fn push_backend_started(&mut self) {
-        if let Some(track) = self.player.core().queue.current().cloned() {
-            self.player.backend_load_and_play(&track);
-        }
-    }
-
     /// Unified error state: what happened + next step + collapsible diagnostics.
     fn render_error_state(
         &mut self,
@@ -6889,6 +7156,7 @@ impl KordwinUi {
         if retry_clicked {
             match retry {
                 Some(RetryAction::Explore) => self.start_explore_load(),
+                Some(RetryAction::ExploreCategory) => self.retry_explore_category(),
                 Some(RetryAction::Search) => {
                     let q = self.search.active_query.trim().to_string();
                     if !q.is_empty() {
@@ -6915,6 +7183,40 @@ fn track_ref_from_item(item: &TrackItem) -> Option<TrackRef> {
         TrackRef::new(&vid, &item.title, &item.subtitle_text(), item.duration_secs)
             .with_thumb(thumb),
     )
+}
+
+fn category_icon(item: &TrackItem) -> Icon {
+    let hint = item.icon.as_deref().unwrap_or("");
+    let bid = item.browse_id.as_deref().unwrap_or("");
+    if hint.contains("NEW_RELEASE") || bid.contains("new_releases") {
+        Icon::Sparkle
+    } else if hint.contains("TRENDING") || bid.contains("charts") {
+        Icon::Explore
+    } else if hint.contains("EMOTICON") || bid.contains("moods") {
+        Icon::Heart
+    } else {
+        Icon::Explore
+    }
+}
+
+/// Neutral tonal tile with a Material-style icon (used for explore category
+/// cards that have no artwork; avoids a blank "封面" text block).
+fn icon_placeholder(ui: &mut egui::Ui, icon: Icon, dim: f32) {
+    let roles = roles_ctx(ui.ctx());
+    egui::Frame::new()
+        .fill(roles.surface_container_high)
+        .corner_radius(20)
+        .show(ui, |ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(dim, dim), egui::Sense::hover());
+            let side = (dim * 0.38).max(16.0);
+            kordwin_ui_kit::components::paint_icon(
+                ui.painter(),
+                egui::Rect::from_center_size(rect.center(), egui::vec2(side, side)),
+                icon,
+                roles.on_surface_variant,
+                2.0,
+            );
+        });
 }
 
 fn placeholder_box(ui: &mut egui::Ui, dim: f32) {
@@ -6971,6 +7273,8 @@ fn demo_track_item(
         page_type: Some(page_type.to_string()),
         subtitle: None,
         plays_text: None,
+        params: None,
+        icon: None,
     }
 }
 

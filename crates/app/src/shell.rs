@@ -284,4 +284,34 @@ mod tests {
             assert!(!kordwin_ui_kit::t(tab.label_key()).is_empty());
         }
     }
+    #[test]
+    fn h3m_search_album_result_routes_to_album_detail() {
+        const SEARCH_H3M: &str = include_str!("../../ytm-api/tests/fixtures/search_h3m.json");
+        let raw: serde_json::Value = serde_json::from_str(SEARCH_H3M).unwrap();
+        let res = ytm_api::parse::parse_search(&raw);
+        let top = res.top_result.as_ref().expect("H3M top result");
+        assert_eq!(
+            top.browse_id.as_deref(),
+            Some("MPREb_MPU6eis6IlG"),
+            "top result must carry the album browseId"
+        );
+        assert_eq!(
+            detail_kind_for_browse(top.browse_id.as_deref().unwrap(), top.page_type.as_deref()),
+            Some(DetailKind::Album),
+            "clicking the H3M top result must open the Album layout"
+        );
+        let album = res
+            .albums
+            .iter()
+            .find(|a| a.browse_id.as_deref() == Some("MPREb_MPU6eis6IlG"))
+            .expect("H3M album bucket");
+        assert_eq!(
+            detail_kind_for_browse(
+                album.browse_id.as_deref().unwrap(),
+                album.page_type.as_deref()
+            ),
+            Some(DetailKind::Album)
+        );
+        println!("H3M_SEARCH_ROUTE top=album albums=1 click=Album PASS");
+    }
 }

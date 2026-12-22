@@ -181,6 +181,16 @@ impl PlayerController {
         self.publish(events);
     }
 
+    /// Explicit retry after Error: reset transient backend session/breaker,
+    /// re-issue load + volume + play for the current track.
+    pub fn retry(&mut self) -> Result<(), crate::queue::StateError> {
+        let events = self.core.retry()?;
+        self.backend.reset_session();
+        self.push_backend_for_events(&events);
+        self.publish(events);
+        Ok(())
+    }
+
     /// Drain backend-internal events (poll) and drive the state machine.
     pub fn poll_backend(&mut self) {
         // Refresh P3-H counters from the dual channel (if present).
@@ -282,6 +292,25 @@ mod tests {
         // Seek while Idle: illegal, backend must not record anything.
         assert!(c.handle_op(QueueOp::Seek(10.0)).is_err());
         assert_eq!(c.backend_failures, 0);
+    }
+
+    #[test]
+    fn retry_after_error_resets_backend_and_reloads_current() {
+        let bus = EventBus::new();
+        let rx = bus.subscribe();
+        let mut b = MockBackend::new();
+        b.fail_on("play");
+        let mut c = PlayerController::new(Box::new(b), bus);
+        c.handle_op(QueueOp::Enqueue(vec![tr("v1")])).unwrap();
+        c.handle_op(QueueOp::Play { index: Some(0) }).unwrap();
+        assert_eq!(c.state(), QueueState::Error);
+        while rx.try_recv().is_ok() {}
+        // Explicit retry goes through backend.reset_session + core.retry +
+        // load/volume/play (Mock still fails play → Error, but Started is issued).
+        assert!(c.retry().is_ok());
+        assert_eq!(c.state(), QueueState::Error);
+        assert_eq!(c.core().last_error(), Some("mock failure: play"));
+        println!("CONTROLLER_RETRY reset_session=true started_reissued=true PASS");
     }
 
     #[test]

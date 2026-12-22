@@ -65,6 +65,13 @@ impl BridgeHealthTracker {
         self.consecutive_failures
     }
 
+    /// Force the breaker back to Healthy (explicit retry / bridge restart).
+    pub fn force_reset(&mut self) {
+        self.consecutive_failures = 0;
+        self.opened_at = None;
+        self.health = BridgeHealth::Healthy;
+    }
+
     /// Record a command success.
     pub fn record_success(&mut self) {
         self.consecutive_failures = 0;

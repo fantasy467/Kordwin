@@ -42,6 +42,9 @@ pub trait PlayerBackend: Send {
     /// Release any external process/window owned by this backend (login window
     /// opening / proxy hot-switch / app shutdown). Default no-op.
     fn shutdown(&mut self) {}
+    /// Drop transient session state (pending commands, breaker, child process)
+    /// before an explicit retry. Default no-op.
+    fn reset_session(&mut self) {}
     /// Current position in seconds, if the backend reports it.
     fn position(&self) -> Option<f64>;
     fn state(&self) -> QueueState;

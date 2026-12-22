@@ -43,6 +43,15 @@ impl RealBridgeBackend {
     }
 
     fn ensure(&mut self) -> Result<&mut LiveBridge, BackendError> {
+        if let Some(live) = self.inner.as_mut() {
+            if let Ok(Some(status)) = live.child.try_wait() {
+                log::warn!(
+                    "bridge child exited pid={} status={status}",
+                    live.child.id()
+                );
+                self.inner = None;
+            }
+        }
         if self.inner.is_none() {
             let Some(relay_addr) = self.manager.relay_addr() else {
                 return Err(BackendError(
@@ -159,6 +168,12 @@ impl PlayerBackend for RealBridgeBackend {
     }
 
     fn shutdown(&mut self) {
+        self.reset();
+    }
+
+    fn reset_session(&mut self) {
+        // Explicit retry: kill the hidden bridge and respawn with fresh
+        // health/pending state (keeps the shared WebView2 profile).
         self.reset();
     }
 }

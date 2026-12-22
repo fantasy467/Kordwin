@@ -393,6 +393,26 @@ impl QueueCore {
     }
 
     fn op_seek(&mut self, secs: f64) -> Result<Vec<PlayerEvent>, StateError> {
+        if self.state == QueueState::Error {
+            if self.queue.is_empty() {
+                return Err(StateError("queue is empty".into()));
+            }
+            let i = self.queue.pos.unwrap_or(0);
+            let track = self.queue.jump(i)?;
+            self.state = QueueState::Loading;
+            self.last_error = None;
+            let clamped = secs.max(0.0);
+            return Ok(vec![
+                PlayerEvent::Started { track },
+                PlayerEvent::Progress {
+                    position_secs: clamped,
+                    duration_secs: self
+                        .queue
+                        .current()
+                        .and_then(|t| t.duration_secs.map(f64::from)),
+                },
+            ]);
+        }
         if !matches!(
             self.state,
             QueueState::Playing | QueueState::Paused | QueueState::Buffering
@@ -450,6 +470,18 @@ impl QueueCore {
                 self.state = QueueState::Playing;
                 Ok(vec![PlayerEvent::Playing])
             }
+            QueueState::Error => {
+                // Never lock the transport in Error: pressing play retries the
+                // current track (same flow as retry, without resetting the UI).
+                if self.queue.is_empty() {
+                    return Err(StateError("queue is empty".into()));
+                }
+                let i = self.queue.pos.unwrap_or(0);
+                let track = self.queue.jump(i)?;
+                self.state = QueueState::Loading;
+                self.last_error = None;
+                Ok(vec![PlayerEvent::Started { track }])
+            }
             s => Err(StateError(format!("play/pause illegal in state {s:?}"))),
         }
     }
@@ -459,9 +491,13 @@ impl QueueCore {
     pub fn apply_event(&mut self, ev: PlayerEvent) -> Vec<PlayerEvent> {
         match ev {
             PlayerEvent::Playing => {
+                self.last_error = None;
                 if matches!(
                     self.state,
-                    QueueState::Loading | QueueState::Buffering | QueueState::Paused
+                    QueueState::Loading
+                        | QueueState::Buffering
+                        | QueueState::Paused
+                        | QueueState::Error
                 ) {
                     self.state = QueueState::Playing;
                     vec![PlayerEvent::Playing]
@@ -486,11 +522,19 @@ impl QueueCore {
                 }
             }
             PlayerEvent::Progress { .. } => {
-                // Progress is legal only while audible/loaded states.
-                if matches!(
+                // Progress is legal while audible/loaded; real playback progress
+                // also proves the bridge recovered from a transient Error.
+                if self.state == QueueState::Error {
+                    self.state = QueueState::Playing;
+                    self.last_error = None;
+                    vec![PlayerEvent::Playing, ev]
+                } else if matches!(
                     self.state,
                     QueueState::Playing | QueueState::Paused | QueueState::Buffering
                 ) {
+                    if self.state == QueueState::Playing {
+                        self.last_error = None;
+                    }
                     vec![ev]
                 } else {
                     vec![]
@@ -513,8 +557,14 @@ impl QueueCore {
                 }
             }
             PlayerEvent::Error { message } => {
-                // Any audible/loading state + backend error → Error.
-                if !matches!(self.state, QueueState::Idle | QueueState::Stopped) {
+                // While actually Playing, a transient command/bridge error must
+                // not lock the page: keep Playing and remember the message; the
+                // next Playing/Progress tick clears it. Other audible/loading
+                // states still surface the error UI.
+                if self.state == QueueState::Playing {
+                    self.last_error = Some(message);
+                    vec![]
+                } else if !matches!(self.state, QueueState::Idle | QueueState::Stopped) {
                     self.set_error(&message);
                     vec![PlayerEvent::Error { message }]
                 } else {
@@ -776,10 +826,83 @@ mod tests {
         );
         assert_eq!(c.state, QueueState::Error);
         assert_eq!(c.last_error(), Some("backend boom"));
-        // Error is a sink until retry.
+        // P7-F1c: real playback (Playing/Progress) auto-recovers from Error.
         let evs = c.apply_event(PlayerEvent::Playing);
-        assert!(evs.is_empty(), "Playing must not rescue Error state");
+        assert_eq!(evs, vec![PlayerEvent::Playing]);
+        assert_eq!(c.state, QueueState::Playing);
+        assert_eq!(c.last_error(), None);
+    }
+
+    #[test]
+    fn t13b_progress_recovers_from_error_and_playing_ignores_transient_error() {
+        let (mut c, _) = seed3();
+        start_playing(&mut c);
+        // A transient command failure while already Playing must not lock UI.
+        let evs = c.apply_event(PlayerEvent::Error {
+            message: "transient command failure".into(),
+        });
+        assert!(
+            evs.is_empty(),
+            "Playing must not enter Error on transient error"
+        );
+        assert_eq!(c.state, QueueState::Playing);
+        assert_eq!(c.last_error(), Some("transient command failure"));
+        let evs = c.apply_event(PlayerEvent::Progress {
+            position_secs: 12.0,
+            duration_secs: Some(180.0),
+        });
+        assert_eq!(evs.len(), 1);
+        assert_eq!(c.state, QueueState::Playing);
+        assert_eq!(c.last_error(), None, "Progress clears transient error");
+
+        // Progress from Error clears last_error and resumes Playing.
+        let (mut c2, _) = seed3();
+        let _ = c2.apply_op(QueueOp::Play { index: Some(0) }).unwrap();
+        let _ = c2.apply_event(PlayerEvent::Error {
+            message: "boom".into(),
+        });
+        assert_eq!(c2.state, QueueState::Error);
+        let evs = c2.apply_event(PlayerEvent::Progress {
+            position_secs: 3.0,
+            duration_secs: Some(180.0),
+        });
+        assert_eq!(evs[0], PlayerEvent::Playing);
+        assert_eq!(c2.state, QueueState::Playing);
+        assert_eq!(c2.last_error(), None);
+    }
+
+    #[test]
+    fn t13c_transport_controls_are_usable_from_error() {
+        let (mut c, tracks) = seed3();
+        let _ = c.apply_op(QueueOp::Play { index: Some(1) }).unwrap();
+        let _ = c.apply_event(PlayerEvent::Error {
+            message: "boom".into(),
+        });
         assert_eq!(c.state, QueueState::Error);
+        // Play/Pause in Error retries the current track instead of rejecting.
+        let evs = c.apply_op(QueueOp::PlayPause).unwrap();
+        assert_eq!(
+            evs,
+            vec![PlayerEvent::Started {
+                track: tracks[1].clone()
+            }]
+        );
+        assert_eq!(c.state, QueueState::Loading);
+        assert_eq!(c.last_error(), None);
+        // Seek in Error also re-issues load + seek instead of locking.
+        let _ = c.apply_event(PlayerEvent::Error {
+            message: "boom2".into(),
+        });
+        let evs = c.apply_op(QueueOp::Seek(30.0)).unwrap();
+        assert!(matches!(evs[0], PlayerEvent::Started { .. }));
+        assert_eq!(
+            evs[1],
+            PlayerEvent::Progress {
+                position_secs: 30.0,
+                duration_secs: Some(200.0)
+            }
+        );
+        println!("TRANSPORT_FROM_ERROR play_pause=retry seek=retry PASS");
     }
 
     #[test]

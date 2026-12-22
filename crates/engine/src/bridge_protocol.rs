@@ -201,6 +201,39 @@ impl BridgeState {
 pub fn bridge_init_script() -> String {
     r#"(function(){
   var DESIRED_KEY = '__kordwin_desired';
+  // P7-F1e: pages like YTM register beforeunload/unload handlers that open a
+  // native confirmation dialog and block host WebView::load_url. This script
+  // is injected only into the hidden bridge WebView (never the login window)
+  // at document-start, so block those registrations before page scripts run.
+  function installBeforeUnloadGuard(){
+    if (!window.__kordwinBeforeUnloadAddPatched) {
+      window.__kordwinBeforeUnloadAddPatched = true;
+      try {
+        var nativeAdd = EventTarget.prototype.addEventListener;
+        EventTarget.prototype.addEventListener = function(type, listener, options){
+          if (type === 'beforeunload' || type === 'unload') {
+            window.__kordwinDialogBlocked = (window.__kordwinDialogBlocked || 0) + 1;
+            return;
+          }
+          return nativeAdd.call(this, type, listener, options);
+        };
+      } catch(e) {}
+    }
+    try {
+      Object.defineProperty(window, 'onbeforeunload', {
+        get: function(){ return null; },
+        set: function(v){ if (v) window.__kordwinDialogBlocked = (window.__kordwinDialogBlocked || 0) + 1; },
+        configurable: true
+      });
+    } catch(e) {
+      try { window.onbeforeunload = null; } catch(e2) {}
+    }
+  }
+  function disarmBeforeUnload(){
+    try { window.onbeforeunload = null; } catch(e) {}
+    installBeforeUnloadGuard();
+  }
+  installBeforeUnloadGuard();
   // Stable per-document id: freshState() during a same-document load/save
   // keeps it, while a new navigation from Rust (WebView::load_url) runs the
   // init script again and gets a new id. The parent only confirms `load` after
@@ -517,8 +550,8 @@ pub fn bridge_init_script() -> String {
         setError('unhandled_rejection', '未处理异常：' + String((r && r.message) || r));
       }
     });
-    window.addEventListener('DOMContentLoaded', function(){ pageLog('dom_content_loaded', {}); });
-    window.addEventListener('load', function(){ pageLog('page_loaded', {}); pageLog('nav_done', {}); });
+    window.addEventListener('DOMContentLoaded', function(){ disarmBeforeUnload(); pageLog('dom_content_loaded', {}); });
+    window.addEventListener('load', function(){ disarmBeforeUnload(); pageLog('page_loaded', {}); pageLog('nav_done', {}); });
   } catch(e) {}
   if (isYtm()) {
     var initVid = urlVideoId();
@@ -533,6 +566,12 @@ pub fn bridge_init_script() -> String {
   }
   setInterval(function(){
     refreshMeta();
+    try {
+      if (window.__kordwinDialogBlocked && window.__kordwinDialogLogged !== window.__kordwinDialogBlocked) {
+        window.__kordwinDialogLogged = window.__kordwinDialogBlocked;
+        pageLog('beforeunload_blocked', { count: window.__kordwinDialogBlocked });
+      }
+    } catch(e) {}
     if (isYtm()) {
       var v = window.__kordwinVideo();
       var s = window.__kordwinState;
@@ -1437,5 +1476,29 @@ mod tests {
         b.clear_nav_watchdog();
         assert!(!b.nav_watchdog_expired());
         println!("NAV_WATCHDOG wait/restart/giveup=8s/9s/2retries expiry=PASS PASS");
+    }
+
+    #[test]
+    fn init_script_blocks_beforeunload_and_unload_dialogs() {
+        let s = bridge_init_script();
+        for token in [
+            "EventTarget.prototype.addEventListener",
+            "type === 'beforeunload' || type === 'unload'",
+            "Object.defineProperty(window, 'onbeforeunload'",
+            "window.__kordwinBeforeUnloadAddPatched",
+            "disarmBeforeUnload",
+            "beforeunload_blocked",
+        ] {
+            assert!(s.contains(token), "beforeunload guard missing: {token}");
+        }
+        // Guard must run before page listeners and re-arm on DOMContentLoaded/load.
+        let guard_pos = s.find("installBeforeUnloadGuard();").unwrap();
+        let dcl = s
+            .find("window.addEventListener('DOMContentLoaded'")
+            .unwrap();
+        assert!(guard_pos < dcl, "guard must install at document-start");
+        assert!(s.contains("disarmBeforeUnload(); pageLog('dom_content_loaded'"));
+        assert!(s.contains("disarmBeforeUnload(); pageLog('page_loaded'"));
+        println!("BEFOREUNLOAD_GUARD addEventListener_blocked=true onbeforeunload_blocked=true rearm_on_load=true PASS");
     }
 }

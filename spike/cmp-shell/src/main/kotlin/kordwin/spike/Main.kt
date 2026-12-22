@@ -7,10 +7,6 @@
 
 package kordwin.spike
 
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -30,11 +26,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ButtonGroup
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -46,6 +40,7 @@ import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.LoadingIndicator
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialExpressiveTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MotionScheme
@@ -82,7 +77,6 @@ import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalContentColor
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.ExperimentalTextApi
 import androidx.compose.ui.text.font.FontFamily
@@ -91,10 +85,10 @@ import androidx.compose.ui.text.font.FontVariation
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.platform.LoadedFont
 import androidx.compose.ui.text.platform.SystemFont
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -681,9 +675,10 @@ private fun MainPage(cfg: SpikeConfig, dark: Boolean, onOpenFonts: () -> Unit) {
                             val cur = (progress * total).roundToInt().coerceIn(0, total)
                             Text(
                                 "${cur / 60}:${(cur % 60).toString().padStart(2, '0')}",
-                                fontFamily = FontStore.roboto(500),
-                                fontFeatureSettings = "tnum",
-                                style = MaterialTheme.typography.labelMedium,
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontFamily = FontStore.roboto(500),
+                                    fontFeatureSettings = "tnum",
+                                ),
                             )
                             Spacer(Modifier.weight(1f))
                             Text(
@@ -953,9 +948,11 @@ private fun FontsPage(dark: Boolean) {
                             text = s,
                             modifier = Modifier.padding(vertical = 8.dp),
                             textAlign = TextAlign.Center,
-                            fontFamily = FontStore.roboto(700),
-                            fontSize = 22.sp,
-                            fontFeatureSettings = "tnum",
+                            style = TextStyle(
+                                fontFamily = FontStore.roboto(700),
+                                fontSize = 22.sp,
+                                fontFeatureSettings = "tnum",
+                            ),
                             onTextLayout = { l ->
                                 val list = tnumWidths.toMutableList()
                                 list[idx] = l.size.width
@@ -1113,15 +1110,3 @@ private fun generateCovers(count: Int): List<ImageBitmap> {
         bmp
     }
 }
-
-// Keep imports used by API-compat helpers (avoid accidental unused warnings in some setups)
-@Suppress("unused")
-private val keepImports = listOf(
-    AnimatedContent::class,
-    AnimatedVisibility::class,
-    ButtonDefaults,
-    animateContentSize,
-    tween<Float>(),
-    IntSize(0, 0),
-    widthIn(0.dp),
-)

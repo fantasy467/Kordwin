@@ -148,7 +148,13 @@ fn download_goes_through_egress_and_disk_hit_avoids_redownload() {
     // Tiering + key sanity (these are the w60/w226/w544 contract).
     let base = MockImg::start(false);
     let url = base.url();
-    assert!(ytm_api::image_cache::thumb_url(&url, ThumbSize::W60).contains("=w60"));
+    // P7-F1f: non-Google image hosts (this local mock server) are left as-is.
+    assert_eq!(ytm_api::image_cache::thumb_url(&url, ThumbSize::W60), url);
+    assert!(ytm_api::image_cache::thumb_url(
+        "https://lh3.googleusercontent.com/abc=w226-h226-l90-rj",
+        ThumbSize::W60
+    )
+    .contains("=w60"));
     assert_eq!(cache_key(&url).len(), 64);
 
     let rt = tokio::runtime::Builder::new_current_thread()

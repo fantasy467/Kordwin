@@ -58,12 +58,30 @@ fn looks_like_google_size_suffix(tail: &str) -> bool {
     !tail.contains('/') && !tail.chars().any(|c| c.is_whitespace())
 }
 
-/// Rewrite a thumbnail URL to the requested tier. Googleusercontent URLs end
-/// in an `=wNNN-hNNN...` / `=sNNN-c-k-...` / `=wNNN...` suffix (possibly before
-/// a `?sqp=...` query); that suffix is replaced by the requested tier while
-/// preserving the query. URLs without such a suffix get the tier suffix
-/// appended before the query. Never double-appends a suffix.
+/// Only these Google image CDN hosts understand the `=wNNN-hNNN...` /
+/// `=sNNN...` size directives. Static images on other hosts (www.gstatic.com,
+/// music.youtube.com, i.ytimg.com path-style thumbnails) must be left
+/// untouched — appending a directive there produces a 404.
+pub fn host_supports_google_size_suffix(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "googleusercontent.com"
+        || h.ends_with(".googleusercontent.com")
+        || h == "ggpht.com"
+        || h.ends_with(".ggpht.com")
+}
+
+/// Rewrite a thumbnail URL to the requested tier. Only Google image CDN hosts
+/// (lh3/lh4/lh5/lh6/yt3.googleusercontent.com, *.ggpht.com) support the
+/// `=wNNN-hNNN...` / `=sNNN-c-k-...` / `=wNNN...` suffix (possibly before a
+/// `?sqp=...` query); there the suffix is replaced by the requested tier while
+/// preserving the query, and a suffix-less URL gets the tier appended before
+/// the query. Other hosts (www.gstatic.com static PNGs, i.ytimg.com path
+/// images, music.youtube.com) are returned unchanged.
 pub fn thumb_url(base: &str, size: ThumbSize) -> String {
+    let host = url_host_for_log(base);
+    if !host_supports_google_size_suffix(&host) {
+        return base.to_string();
+    }
     let (path, query) = match base.find('?') {
         Some(i) => (&base[..i], &base[i..]),
         None => (base, ""),
@@ -375,21 +393,50 @@ mod tests {
             thumb_url("https://lh3.googleusercontent.com/p=w120", ThumbSize::W60),
             "https://lh3.googleusercontent.com/p=w60-h60-l90-rj"
         );
-        // No suffix: append before query.
-        let plain = "https://i.ytimg.com/vi/abc/hqdefault.jpg";
+        // Static gstatic PNG (auto-generated "Liked music"/"Recap" playlists):
+        // returned verbatim, never with an appended =w226 suffix.
+        let gstatic =
+            "https://www.gstatic.com/youtube/media/ytm/images/pbx/playlist_liked_music.png";
+        assert_eq!(thumb_url(gstatic, ThumbSize::W226), gstatic);
+        let gstatic_q = "https://www.gstatic.com/ytm/recap_2025.png?v=2";
+        assert_eq!(thumb_url(gstatic_q, ThumbSize::W226), gstatic_q);
+        // Path-style i.ytimg.com thumbnails are also returned unchanged.
+        let ytimg = "https://i.ytimg.com/vi/xxx/hqdefault.jpg";
+        assert_eq!(thumb_url(ytimg, ThumbSize::W226), ytimg);
         assert_eq!(
-            thumb_url(plain, ThumbSize::W60),
-            "https://i.ytimg.com/vi/abc/hqdefault.jpg=w60-h60-l90-rj"
+            thumb_url(
+                "https://i.ytimg.com/vi/abc/hqdefault.jpg?sig=abc=",
+                ThumbSize::W60
+            ),
+            "https://i.ytimg.com/vi/abc/hqdefault.jpg?sig=abc="
         );
-        let plain_q = "https://i.ytimg.com/vi/abc/hqdefault.jpg?sig=abc=";
         assert_eq!(
-            thumb_url(plain_q, ThumbSize::W226),
-            "https://i.ytimg.com/vi/abc/hqdefault.jpg=w226-h226-l90-rj?sig=abc="
+            thumb_url("https://music.youtube.com/static/logo.png", ThumbSize::W544),
+            "https://music.youtube.com/static/logo.png"
         );
-        // A non-size '=' in the path is not treated as a Google suffix.
+        // A non-Google host without suffix is left untouched too.
         assert_eq!(
             thumb_url("https://example.com/a=b/cover.jpg", ThumbSize::W60),
-            "https://example.com/a=b/cover.jpg=w60-h60-l90-rj"
+            "https://example.com/a=b/cover.jpg"
+        );
+        // Supported host without suffix still gets the tier appended before query.
+        assert_eq!(
+            thumb_url("https://lh4.googleusercontent.com/abc", ThumbSize::W226),
+            "https://lh4.googleusercontent.com/abc=w226-h226-l90-rj"
+        );
+        assert_eq!(
+            thumb_url(
+                "https://lh5.googleusercontent.com/abc?sqp=keep",
+                ThumbSize::W60
+            ),
+            "https://lh5.googleusercontent.com/abc=w60-h60-l90-rj?sqp=keep"
+        );
+        assert_eq!(
+            thumb_url(
+                "https://yt3.ggpht.com/abc=s176-c-k-c0x00ffffff-no-rj",
+                ThumbSize::W226
+            ),
+            "https://yt3.ggpht.com/abc=w226-h226-l90-rj"
         );
         // Host redaction for failure logs drops path/query/userinfo.
         assert_eq!(
@@ -397,7 +444,7 @@ mod tests {
             "yt3.googleusercontent.com"
         );
         assert_eq!(url_host_for_log("not a url?token=x"), "not a url");
-        println!("THUMB_URL lh3/yt3_s576/query/w_only/plain/query_only_equals PASS");
+        println!("THUMB_URL lh3/yt3_s576/query/w_only/gstatic_static/ytimg_path/plain PASS");
         let k = cache_key("https://x/y");
         assert_eq!(k.len(), 64);
         assert_eq!(k, cache_key("https://x/y"));

@@ -42,6 +42,8 @@ struct Args {
     lang: Option<String>,
     /// P4-D: DPI scale override for screenshots/smoke (`1.0`–`2.0`, not persisted).
     dpi: Option<f32>,
+    /// P6-R3: force reduced-motion for screenshots/smoke (not persisted).
+    reduced_motion: bool,
     /// P5-C: export a local diagnostics bundle and exit (no UI / no DB).
     export_diag: bool,
     /// P5-C: explicit output path for `--export-diag`.
@@ -73,6 +75,7 @@ fn parse_args() -> Args {
             "--open-help" => args.open_help = true,
             "--lang" => args.lang = it.next(),
             "--dpi" => args.dpi = it.next().and_then(|v| v.parse::<f32>().ok()),
+            "--reduced-motion" => args.reduced_motion = true,
             "--export-diag" => args.export_diag = true,
             "--diag-out" => args.diag_out = it.next().map(PathBuf::from),
             "--crash-smoke" => args.crash_smoke = true,
@@ -153,6 +156,9 @@ impl ShellApp {
         {
             kordwin_ui_kit::set_lang(l);
         }
+        if args.reduced_motion {
+            ui.theme.reduced_motion = true;
+        }
         if let Some(demo) = args.demo.as_deref() {
             ui.seed_demo(demo);
         }
@@ -162,6 +168,9 @@ impl ShellApp {
         match args.screen.as_deref() {
             Some("main") => {
                 ui.show_welcome = false;
+                if ui.home_page.is_none() {
+                    ui.seed_demo_home();
+                }
                 ui.state.navigate(Route::Home);
             }
             Some("network") => {
@@ -175,19 +184,69 @@ impl ShellApp {
             }
             Some("explore") => {
                 ui.show_welcome = false;
+                ui.seed_demo_explore();
                 ui.state.navigate(Route::Explore);
             }
             Some("search") => {
                 ui.show_welcome = false;
-                ui.state.navigate(Route::Search);
-                if let Some(q) = &args.route_value {
-                    ui.search.input = q.clone();
+                if let Some(q) = args.route_value.as_deref() {
+                    ui.seed_demo_search(q);
+                } else {
+                    ui.search.input = "夜航星图".into();
                     ui.search.debounce_at = Some(Instant::now() + Duration::from_millis(50));
                 }
+                ui.state.navigate(Route::Search);
             }
-            Some("library") => {
+            Some("library") | Some("library-authed") => {
                 ui.show_welcome = false;
+                ui.seed_demo_library(kordwin_ytm_auth::SessionState::Authenticated);
                 ui.state.navigate(Route::Library);
+            }
+            Some("library-anon") => {
+                ui.show_welcome = false;
+                ui.session = kordwin_ytm_auth::SessionState::Anonymous;
+                ui.library = None;
+                ui.state.navigate(Route::Library);
+            }
+            Some("library-expired") => {
+                ui.show_welcome = false;
+                ui.seed_demo_library(kordwin_ytm_auth::SessionState::Expired);
+                ui.state.navigate(Route::Library);
+            }
+            Some("queue-open") => {
+                ui.show_welcome = false;
+                if ui.home_page.is_none() {
+                    ui.seed_demo_home();
+                }
+                ui.state.navigate(Route::Home);
+                ui.queue_open = true;
+            }
+            Some("settings-account") => {
+                ui.show_welcome = false;
+                ui.state.navigate(Route::Settings(SettingsTab::Account));
+            }
+            Some("settings-playback") => {
+                ui.show_welcome = false;
+                ui.state.navigate(Route::Settings(SettingsTab::Playback));
+            }
+            Some("detail-playlist") => {
+                ui.show_welcome = false;
+                ui.seed_demo_detail(kordwin_app::shell::DetailKind::Playlist);
+                ui.state.navigate(Route::Detail(
+                    kordwin_app::shell::DetailKind::Playlist,
+                    "demo-playlist".to_string(),
+                ));
+            }
+            Some("detail-album") => {
+                ui.show_welcome = false;
+                ui.seed_demo_detail(kordwin_app::shell::DetailKind::Album);
+                ui.state.navigate(Route::Detail(
+                    kordwin_app::shell::DetailKind::Album,
+                    "demo-album".to_string(),
+                ));
+            }
+            Some("onboard-welcome") => {
+                ui.goto_onboard_step(kordwin_app::ui::OnboardStep::Welcome);
             }
             Some("nowplaying") => {
                 ui.show_welcome = false;
@@ -606,6 +665,7 @@ fn main() -> anyhow::Result<()> {
         open_help: args.open_help,
         lang: args.lang.clone(),
         dpi: args.dpi,
+        reduced_motion: args.reduced_motion,
         export_diag: args.export_diag,
         diag_out: args.diag_out.clone(),
         crash_smoke: args.crash_smoke,

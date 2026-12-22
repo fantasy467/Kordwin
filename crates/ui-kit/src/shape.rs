@@ -296,53 +296,110 @@ fn dedupe_closed(points: Vec<Pos2>) -> Vec<Pos2> {
     out
 }
 
-/// Sample a convex outline radially from its center at `n` evenly spaced
-/// angles, starting at the top (screen -90°) and going clockwise. Using a
-/// shared polar parameterization keeps morphing shapes aligned (no twisting
-/// between a flat-top rounded rect and a curved squircle) and yields a clean
-/// convex polygon for egui's path tessellator.
-pub fn sample_morph_outline(rect: Rect, kind: ShapeKind, ppp: f32, n: usize) -> Vec<Pos2> {
-    let pts = dedupe_closed(sample_outline(rect, kind, ppp));
+/// Resample a closed clockwise polygon uniformly by arc length, starting at
+/// the top-center intersection so distinct shape families share a consistent
+/// morph parameterization without coarse polar-angle chamfers on wide rects.
+fn resample_closed(pts: &[Pos2], rect: Rect, ppp: f32, n: usize) -> Vec<Pos2> {
     if pts.len() < 3 || n < 3 {
-        return pts;
+        return pts.to_vec();
     }
-    let center = rect.center();
-    let mut out = Vec::with_capacity(n);
-    let cross = |a: Vec2, b: Vec2| a.x * b.y - a.y * b.x;
-    for k in 0..n {
-        let theta = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * (k as f32) / (n as f32);
-        let d = Vec2::new(theta.cos(), theta.sin());
-        let mut best_t = f32::INFINITY;
-        for i in 0..pts.len() {
-            let a = pts[i];
-            let b = pts[(i + 1) % pts.len()];
-            let e = b - a;
-            let denom = cross(d, e);
-            if denom.abs() < 1e-6 {
-                continue;
-            }
-            let ao = a - center;
-            let t = cross(ao, e) / denom;
-            let u = cross(ao, d) / denom;
-            if t > 0.0 && (-1e-4..=1.0 + 1e-4).contains(&u) && t < best_t {
-                best_t = t;
-            }
+    let cx = rect.center().x;
+    let cy = rect.center().y;
+    // Locate the upward crossing at top-center, then start walking clockwise
+    // from the following vertex while keeping the crossing as the first point.
+    let mut best: Option<(Pos2, usize, f32)> = None;
+    for i in 0..pts.len() {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        let (lo, hi) = if a.x <= b.x { (a.x, b.x) } else { (b.x, a.x) };
+        if cx < lo - 1e-4 || cx > hi + 1e-4 || (b.x - a.x).abs() < 1e-6 {
+            continue;
         }
-        let p = if best_t.is_finite() {
-            center + d * best_t
+        let u = ((cx - a.x) / (b.x - a.x)).clamp(0.0, 1.0);
+        let y = a.y + (b.y - a.y) * u;
+        if y > cy + 1e-3 {
+            continue;
+        }
+        if best.is_none_or(|(_, _, by)| y < by) {
+            best = Some((Pos2::new(cx, y), i, u));
+        }
+    }
+    let start = match best {
+        Some((p, i, u)) => (p, i, u),
+        None => {
+            let i = pts
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)))
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            (pts[i], i, 0.0)
+        }
+    };
+    // Build the perimeter polyline starting from `start` at vertex `i` + `u`.
+    let mut ring: Vec<Pos2> = Vec::with_capacity(pts.len() + 2);
+    let (sp, si, su) = start;
+    if su < 1.0 - 1e-4 {
+        ring.push(sp);
+        ring.push(pts[(si + 1) % pts.len()]);
+        for k in 2..=pts.len() {
+            ring.push(pts[(si + k) % pts.len()]);
+        }
+    } else {
+        ring.push(sp);
+        for k in 1..pts.len() {
+            ring.push(pts[(si + k) % pts.len()]);
+        }
+    }
+    // Cumulative arc length along the open polyline (closed by last -> first).
+    let mut cum: Vec<f32> = Vec::with_capacity(ring.len() + 1);
+    cum.push(0.0);
+    for w in ring.windows(2) {
+        let d = (w[1] - w[0]).length();
+        cum.push(cum.last().copied().unwrap_or(0.0) + d);
+    }
+    let perimeter = cum.last().copied().unwrap_or(0.0) + (ring[0] - *ring.last().unwrap()).length();
+    if perimeter <= 1e-4 {
+        return pts.to_vec();
+    }
+    let mut out = Vec::with_capacity(n);
+    let mut seg = 0usize;
+    for k in 0..n {
+        let target = perimeter * (k as f32) / (n as f32);
+        let p = if target <= cum[cum.len() - 1] {
+            while seg + 1 < cum.len() && cum[seg + 1] < target {
+                seg += 1;
+            }
+            let a = ring[seg];
+            let b = ring[(seg + 1) % ring.len()];
+            let span = (cum[seg + 1] - cum[seg]).max(1e-6);
+            let f = ((target - cum[seg]) / span).clamp(0.0, 1.0);
+            a + (b - a) * f
         } else {
-            center
+            let a = ring[ring.len() - 1];
+            let b = ring[0];
+            let span = (perimeter - cum[cum.len() - 1]).max(1e-6);
+            let f = ((target - cum[cum.len() - 1]) / span).clamp(0.0, 1.0);
+            a + (b - a) * f
         };
         out.push(Pos2::new(snap(p.x, ppp), snap(p.y, ppp)));
     }
     out
 }
 
+/// Sample a convex outline uniformly by arc length (clockwise from top-center)
+/// for morphing. Both shapes use identical vertex counts so vertex
+/// interpolation stays convex and free of coarse angular chamfers.
+pub fn sample_morph_outline(rect: Rect, kind: ShapeKind, ppp: f32, n: usize) -> Vec<Pos2> {
+    let pts = dedupe_closed(sample_outline(rect, kind, ppp));
+    resample_closed(&pts, rect, ppp, n)
+}
+
 /// Interpolated outline between two shapes, sampled to a common duplicate-free
-/// vertex count (64) by arc length for clean convex tessellation.
+/// vertex count (128) by arc length for clean convex tessellation.
 pub fn morph_points(rect: Rect, from: ShapeKind, to: ShapeKind, t: f32, ppp: f32) -> Vec<Pos2> {
     let t = t.clamp(0.0, 1.0);
-    const N: usize = 64;
+    const N: usize = 128;
     let a = sample_morph_outline(rect, from, ppp, N);
     let b = sample_morph_outline(rect, to, ppp, N);
     a.iter()
@@ -388,6 +445,16 @@ pub fn paint_morph_shape(
     ppp: f32,
 ) {
     if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    // Static endpoints use the exact dense vector outline; morph resampling is
+    // only needed while a spring is actually in flight.
+    if t <= 1e-4 {
+        paint_shape(painter, rect, from, fill, stroke, ppp);
+        return;
+    }
+    if t >= 1.0 - 1e-4 {
+        paint_shape(painter, rect, to, fill, stroke, ppp);
         return;
     }
     let points = morph_points(rect, from, to, t, ppp);
@@ -483,9 +550,9 @@ mod tests {
         let p0 = morph_points(r, ShapeKind::Capsule, ShapeKind::Squircle, 0.0, 1.0);
         let p1 = morph_points(r, ShapeKind::Capsule, ShapeKind::Squircle, 1.0, 1.0);
         let pm = morph_points(r, ShapeKind::Capsule, ShapeKind::Squircle, 0.5, 1.0);
-        assert_eq!(p0.len(), 64);
-        assert_eq!(p1.len(), 64);
-        assert_eq!(pm.len(), 64);
+        assert_eq!(p0.len(), 128);
+        assert_eq!(p1.len(), 128);
+        assert_eq!(pm.len(), 128);
         for ((x, y), m) in p0.iter().zip(p1.iter()).zip(pm.iter()) {
             assert!((m.x - (x.x + y.x) * 0.5).abs() < 0.001);
             assert!((m.y - (x.y + y.y) * 0.5).abs() < 0.001);

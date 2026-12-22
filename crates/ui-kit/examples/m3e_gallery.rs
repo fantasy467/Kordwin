@@ -651,7 +651,7 @@ impl eframe::App for GalleryApp {
                                 paint_text(
                                     ui.painter(),
                                     ui.cursor().min + egui::vec2(0.0, 12.0),
-                                    "多边形 Morph Loading（非圆环 Spinner）",
+                                    "多边形 Morph Loading（非圆环加载指示器）",
                                     TypeRole::LabelMedium,
                                     false,
                                     r.on_surface_variant,
@@ -726,7 +726,7 @@ impl eframe::App for GalleryApp {
                 let track_w = 386.0;
                 let tracks = [
                     ("Neon Skyline", "Kordwin Sessions", "3:42"),
-                    ("Glass Bloom", "Tonal Dreams", "4:08"),
+                    ("Dew Bloom", "Tonal Dreams", "4:08"),
                 ];
                 for (i, (title, artist, dur)) in tracks.iter().enumerate() {
                     let selected = self.selected_card == i;

@@ -36,7 +36,8 @@ pub fn m3e_visuals(roles: &ColorRoles, dark: bool) -> Visuals {
             weak_bg_fill: roles.surface_container_high,
             bg_stroke: Stroke::NONE,
             corner_radius: CornerRadius::same(16),
-            fg_stroke: Stroke::new(1.0_f32, roles.on_surface),
+            // egui paints scrollbar handles from the inactive widget fg.
+            fg_stroke: Stroke::new(1.0_f32, roles.on_surface_variant),
             expansion: 0.0,
         },
         hovered: WidgetVisuals {
@@ -128,7 +129,21 @@ pub fn apply_style(ctx: &Context, roles: &ColorRoles, dark: bool) {
         menu_spacing: 6.0,
         indent_ends_with_horizontal_line: false,
         combo_height: 280.0,
-        scroll: egui::style::ScrollStyle::default(),
+        // Formal M3E scrollbar: 8pt rounded handle, always allocated when needed,
+        // high-contrast handle color taken from the active ColorRoles.
+        scroll: egui::style::ScrollStyle {
+            floating: false,
+            bar_width: 6.0,
+            handle_min_length: 32.0,
+            bar_inner_margin: 3.0,
+            bar_outer_margin: 2.0,
+            floating_width: 6.0,
+            floating_allocated_width: 0.0,
+            foreground_color: true,
+            dormant_background_opacity: 0.0,
+            dormant_handle_opacity: 0.48,
+            ..egui::style::ScrollStyle::default()
+        },
     };
     style.interaction = egui::style::Interaction {
         interact_radius: 4.0,

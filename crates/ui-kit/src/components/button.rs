@@ -301,18 +301,23 @@ pub fn card(
 ) -> Response {
     let roles = roles_ui(ui);
     let ppp = ui.ctx().pixels_per_point();
-    let (rect, resp) = allocate_interactive(ui, size, id, Sense::click());
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    // Pointer state is derived from the card rect so child labels never steal
+    // hover/press feedback; the interactive `Response` is registered after the
+    // children so the whole card surface is clickable (labels included).
+    let hovered = ui.rect_contains_pointer(rect);
+    let pressed = hovered && ui.input(|i| i.pointer.primary_down());
     let hover = spring01(
         ui,
         id.with("hover"),
-        resp.hovered(),
+        hovered,
         MotionKind::Effect,
         reduced_motion,
     );
     let press = spring01(
         ui,
         id.with("press"),
-        resp.is_pointer_button_down_on(),
+        pressed,
         MotionKind::Spatial,
         reduced_motion,
     );
@@ -324,9 +329,6 @@ pub fn card(
         reduced_motion,
     )
     .clamp(0.0, 1.06);
-    if resp.clicked() {
-        resp.request_focus();
-    }
     // Tonal fill cross-fades smoothly with hover/selection springs instead of
     // snapping at a threshold.
     let hover_fill = lerp_color(
@@ -337,11 +339,18 @@ pub fn card(
     let fill = lerp_color(hover_fill, roles.secondary_container, sel.clamp(0.0, 1.0));
     let painter = ui.painter_at(rect.expand(2.0));
     let t = (hover * 0.16 + press * 0.55 + sel * 0.30).clamp(0.0, 1.0);
+    // Wide list rows read as capsules, not squircles: morph corner radius
+    // toward Capsule instead of tapering a 10:1 surface into a lens.
+    let target_shape = if rect.width() > rect.height() * 2.8 {
+        ShapeKind::Capsule
+    } else {
+        ShapeKind::Squircle
+    };
     paint_morph_shape(
         &painter,
         rect.shrink(press.clamp(0.0, 1.0) * 1.5),
         ShapeKind::RoundedRect(26.0),
-        ShapeKind::Squircle,
+        target_shape,
         t,
         fill,
         Stroke::NONE,
@@ -362,9 +371,6 @@ pub fn card(
             ppp,
         );
     }
-    if resp.has_focus() {
-        paint_focus(&painter, rect, ShapeKind::RoundedRect(26.0), &roles, ppp);
-    }
     let inner = rect.shrink(18.0);
     let mut child = ui.new_child(
         egui::UiBuilder::new()
@@ -373,5 +379,12 @@ pub fn card(
     );
     child.set_clip_rect(rect);
     add_contents(&mut child);
+    let resp = ui.interact(rect, id, Sense::click());
+    if resp.clicked() {
+        resp.request_focus();
+    }
+    if resp.has_focus() {
+        paint_focus(&painter, rect, ShapeKind::RoundedRect(26.0), &roles, ppp);
+    }
     resp
 }

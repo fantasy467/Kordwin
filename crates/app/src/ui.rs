@@ -19,8 +19,9 @@ use kordwin_proxy::{
 };
 use kordwin_store::Store;
 use kordwin_ui_kit::components::{
-    button_group, card, expressive_button, floating_toolbar_in, icon_button, wavy_progress,
-    ButtonKind, Icon, NavItem,
+    button_group, card, expressive_button, floating_toolbar_in, icon_button, loading_indicator,
+    m3e_slider, split_button, text_field, wavy_progress, ButtonKind, Icon, NavItem,
+    SplitButtonAction,
 };
 use kordwin_ui_kit::i18n::Lang;
 use kordwin_ui_kit::i18n::{lang, set_lang, state_tip, status_label, t, Key};
@@ -197,6 +198,11 @@ pub struct KordwinUi {
     pub player: PlayerController,
     /// Queue drawer visibility (playback bar).
     pub queue_open: bool,
+    /// Locally remembered favourites (current session; structural track ids only).
+    pub favorite_ids: std::collections::HashSet<String>,
+    /// Muted flag + last non-zero volume for the now-playing volume control.
+    pub muted: bool,
+    pub last_volume: f32,
     /// P3-G lyrics for the current track (None = none/hidden).
     pub lyrics: Option<String>,
     pub lyrics_loading: bool,
@@ -330,6 +336,75 @@ fn diag_suggest_text(failure: Option<kordwin_proxy::FailureKind>) -> String {
     }
 }
 
+/// Shared M3E button helper: stable id from a key string, current theme
+/// reduced-motion flag, and press/hover/focus semantics handled by ui-kit.
+fn m3e_btn(
+    ui: &mut egui::Ui,
+    key: &str,
+    label: &str,
+    icon: Option<Icon>,
+    kind: ButtonKind,
+    selected: bool,
+    enabled: bool,
+) -> egui::Response {
+    let reduced = kordwin_ui_kit::theme::theme_state(ui.ctx()).reduced_motion;
+    expressive_button(
+        ui,
+        egui::Id::new(("m3e-btn", key)),
+        label,
+        icon,
+        kind,
+        selected,
+        enabled,
+        reduced,
+    )
+}
+
+/// M3E toggle expressed as a tonal expressive button with selected state.
+fn m3e_toggle(ui: &mut egui::Ui, key: &str, label: &str, on: &mut bool, enabled: bool) -> bool {
+    let resp = m3e_btn(
+        ui,
+        key,
+        label,
+        Some(if *on { Icon::Check } else { Icon::Sparkle }),
+        if *on {
+            ButtonKind::Tonal
+        } else {
+            ButtonKind::Outlined
+        },
+        *on,
+        enabled,
+    );
+    let mut changed = false;
+    if enabled
+        && (resp.clicked() || kordwin_ui_kit::components::common::keyboard_activate(ui, &resp))
+    {
+        *on = !*on;
+        changed = true;
+    }
+    changed
+}
+
+/// M3E text field helper with a stable id.
+fn m3e_field(
+    ui: &mut egui::Ui,
+    key: &str,
+    value: &mut String,
+    hint: &str,
+    width: f32,
+    password: bool,
+) -> egui::Response {
+    text_field(
+        ui,
+        egui::Id::new(("m3e-field", key)),
+        value,
+        hint,
+        width,
+        password,
+        1,
+    )
+}
+
 impl KordwinUi {
     /// App entry: constructs UI state and starts the home load in the background.
     pub fn new(boot: Boot, process_start: Instant) -> Self {
@@ -461,6 +536,9 @@ impl KordwinUi {
                 EventBus::new(),
             ),
             queue_open: false,
+            favorite_ids: std::collections::HashSet::new(),
+            muted: false,
+            last_volume: 0.8,
             lyrics: None,
             lyrics_loading: false,
             lyrics_requested: None,
@@ -909,17 +987,23 @@ impl KordwinUi {
         if let Some(store) = &self.store {
             let dir = self.data_dir.join("images");
             let _ = std::fs::create_dir_all(&dir);
-            let full_url = ytm_api::image_cache::thumb_url(base, ThumbSize::W544);
-            let key = ytm_api::image_cache::cache_key(&full_url);
-            let path = dir.join(format!("{key}.png"));
-            if !path.exists() {
-                if let Ok(img) = demo_cover_image(512) {
-                    if img.save(&path).is_ok() {
-                        let bytes = std::fs::metadata(&path)
-                            .map(|m| m.len() as i64)
-                            .unwrap_or(0);
-                        let _ =
-                            store.put_image(&full_url, &path.to_string_lossy(), bytes, now_secs());
+            for size in [ThumbSize::W60, ThumbSize::W226, ThumbSize::W544] {
+                let full_url = ytm_api::image_cache::thumb_url(base, size);
+                let key = ytm_api::image_cache::cache_key(&full_url);
+                let path = dir.join(format!("{key}.png"));
+                if !path.exists() {
+                    if let Ok(img) = demo_cover_image(512) {
+                        if img.save(&path).is_ok() {
+                            let bytes = std::fs::metadata(&path)
+                                .map(|m| m.len() as i64)
+                                .unwrap_or(0);
+                            let _ = store.put_image(
+                                &full_url,
+                                &path.to_string_lossy(),
+                                bytes,
+                                now_secs(),
+                            );
+                        }
                     }
                 }
             }
@@ -952,6 +1036,60 @@ impl KordwinUi {
             }
         }
         self.state.navigate(Route::NowPlaying);
+    }
+
+    /// Deterministic offline demo data for Xvfb screenshots (`--screen ...`).
+    pub fn seed_demo_home(&mut self) {
+        self.home_page = Some(demo_home_page());
+        self.home_fetched_at = Some(now_secs());
+        self.home_loading = false;
+        self.home_error = None;
+        self.home_offline = false;
+        self.home_from_cache = true;
+    }
+
+    pub fn seed_demo_explore(&mut self) {
+        self.explore.page = Some(demo_explore_page());
+        self.explore.fetched_at = Some(now_secs());
+        self.explore.loading = false;
+        self.explore.error = None;
+        self.explore.from_cache = false;
+    }
+
+    pub fn seed_demo_search(&mut self, query: &str) {
+        self.search.input = query.to_string();
+        self.search.active_query = query.to_string();
+        self.search.debounce_at = None;
+        self.search.loading = false;
+        self.search.error = None;
+        self.search.results = Some(demo_search_results());
+    }
+
+    pub fn seed_demo_library(&mut self, session: SessionState) {
+        self.session = session;
+        self.library = Some(demo_library_page());
+        self.library_loading = false;
+        self.library_error = None;
+    }
+
+    pub fn seed_demo_detail(&mut self, kind: DetailKind) {
+        let id = match kind {
+            DetailKind::Album => "demo-album",
+            DetailKind::Playlist => "demo-playlist",
+            _ => "demo-artist",
+        };
+        let data = match kind {
+            DetailKind::Album => DetailData::Album(demo_album_detail()),
+            DetailKind::Playlist => DetailData::Playlist(demo_playlist_detail()),
+            _ => return,
+        };
+        self.detail.kind = Some(kind);
+        self.detail.id = id.to_string();
+        self.detail.data = Some(data);
+        self.detail.loading = false;
+        self.detail.error = None;
+        self.detail.from_cache = true;
+        self.detail.fetched_at = Some(now_secs());
     }
 
     /// Enqueue a track at the end and start playing it immediately.
@@ -1766,8 +1904,9 @@ impl KordwinUi {
         self.maybe_persist_queue();
         self.top_bar(ctx);
         self.side_bar(ctx);
-        self.render_queue_drawer(ctx);
+        let drawer_top = ctx.available_rect().top();
         self.central(ctx);
+        self.render_queue_drawer(ctx, drawer_top);
         self.render_playback_bar(ctx);
         self.render_help_overlay(ctx);
         if self.t_interactive_ms.is_none() {
@@ -1908,6 +2047,17 @@ impl KordwinUi {
         if !self.help_open {
             return;
         }
+        let roles = roles_ctx(ctx);
+        let screen = ctx.screen_rect();
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::new("help_overlay_scrim"),
+        ))
+        .rect_filled(
+            screen,
+            0.0,
+            kordwin_ui_kit::components::common::with_alpha(roles.scrim, 0.32),
+        );
         let mut open = true;
         let rows = [
             (t(Key::ShortcutsRowSearch), "Ctrl+K"),
@@ -1927,6 +2077,7 @@ impl KordwinUi {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .frame(kordwin_ui_kit::widgets::surface_frame(ctx))
             .show(ctx, |ui| {
+                let roles = roles_ctx(ui.ctx());
                 ui.set_min_width(380.0);
                 egui::Grid::new("kordwin_shortcuts_grid")
                     .num_columns(2)
@@ -1935,15 +2086,28 @@ impl KordwinUi {
                         for (desc, keys) in rows {
                             ui.label(
                                 egui::RichText::new(keys)
-                                    .strong()
-                                    .color(roles_ctx(ui.ctx()).primary),
+                                    .font(font_id(TypeRole::LabelLarge, true))
+                                    .color(roles.primary),
                             );
-                            ui.label(desc);
+                            ui.label(
+                                egui::RichText::new(desc)
+                                    .font(font_id(TypeRole::BodyMedium, false))
+                                    .color(roles.on_surface),
+                            );
                             ui.end_row();
                         }
                     });
                 ui.add_space(8.0);
-                if ui.button(t(Key::ShortcutsClose)).clicked() {
+                let close = m3e_btn(
+                    ui,
+                    "help_close",
+                    t(Key::ShortcutsClose),
+                    Some(Icon::Close),
+                    ButtonKind::Tonal,
+                    false,
+                    true,
+                );
+                if Self::activated(ui, &close) {
                     self.help_open = false;
                 }
             });
@@ -2000,7 +2164,7 @@ impl KordwinUi {
                     );
                     ui.add_space(20.0);
                     // M3E capsule quick-search field (Ctrl+K focuses; Enter opens Search).
-                    let search_resp = egui::Frame::new()
+                    let search_frame = egui::Frame::new()
                         .fill(roles.surface_container_high)
                         .corner_radius(24)
                         .inner_margin(egui::Margin::symmetric(16, 8))
@@ -2026,9 +2190,17 @@ impl KordwinUi {
                                         .desired_width(330.0),
                                 )
                             })
-                        })
-                        .inner
-                        .inner;
+                        });
+                    let search_resp = search_frame.inner.inner;
+                    if search_resp.has_focus() {
+                        kordwin_ui_kit::components::common::paint_focus(
+                            ui.painter(),
+                            search_frame.response.rect,
+                            kordwin_ui_kit::shape::ShapeKind::Capsule,
+                            &roles,
+                            ui.ctx().pixels_per_point(),
+                        );
+                    }
                     if self.state.take_search_focus() {
                         search_resp.request_focus();
                     }
@@ -2797,160 +2969,323 @@ impl KordwinUi {
     /// P5-F first-run onboarding (language → proxy → optional pear import).
     /// Keyboard: Tab moves focus, Enter activates buttons, Esc skips onboarding.
     fn welcome_page(&mut self, ui: &mut egui::Ui) {
+        let reduced = self.theme.reduced_motion;
+        let roles = roles_ctx(ui.ctx());
         let step = self.onboard_step;
-        ui.add_space(16.0);
+        ui.add_space(12.0);
         surface_frame(ui.ctx()).show(ui, |ui| {
             ui.set_min_width(620.0_f32.min(ui.available_width()));
-            ui.label(
-                egui::RichText::new(fmt_n(
-                    t(Key::OnboardStepFmt),
-                    &[&step.index().to_string(), &OnboardStep::TOTAL.to_string()],
-                ))
-                .size(12.0)
-                .color(roles_ctx(ui.ctx()).on_surface_variant),
-            );
-            ui.add_space(2.0);
+            // Step progress: expressive morph loading dots + label.
+            ui.horizontal(|ui| {
+                for i in 1..=OnboardStep::TOTAL {
+                    let active = i == step.index();
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
+                    kordwin_ui_kit::shape::paint_shape(
+                        ui.painter(),
+                        rect,
+                        if active {
+                            kordwin_ui_kit::shape::ShapeKind::Squircle
+                        } else {
+                            kordwin_ui_kit::shape::ShapeKind::Capsule
+                        },
+                        if active {
+                            roles.primary
+                        } else {
+                            roles.surface_container_highest
+                        },
+                        egui::Stroke::NONE,
+                        ui.ctx().pixels_per_point(),
+                    );
+                }
+                ui.label(
+                    egui::RichText::new(fmt_n(
+                        t(Key::OnboardStepFmt),
+                        &[&step.index().to_string(), &OnboardStep::TOTAL.to_string()],
+                    ))
+                    .font(font_id(TypeRole::LabelMedium, false))
+                    .color(roles.on_surface_variant),
+                );
+            });
+            ui.add_space(6.0);
             match step {
                 OnboardStep::Welcome => {
-                    ui.heading(t(Key::WelcomeTitle));
+                    ui.label(
+                        egui::RichText::new(t(Key::WelcomeTitle))
+                            .font(font_id(TypeRole::DisplaySmall, true))
+                            .color(roles.on_surface),
+                    );
                     ui.add_space(4.0);
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(t(Key::OnboardWelcomeBody))
-                                .color(roles_ctx(ui.ctx()).on_surface_variant),
+                                .font(font_id(TypeRole::BodyLarge, false))
+                                .color(roles.on_surface_variant),
                         )
                         .wrap(),
                     );
                     ui.add_space(12.0);
-                    ui.label(egui::RichText::new(t(Key::OnboardLangLabel)).strong());
-                    ui.horizontal(|ui| {
-                        for l in [Lang::Zh, Lang::En] {
-                            let lab = match l {
-                                Lang::Zh => t(Key::LanguageZh),
-                                Lang::En => t(Key::LanguageEn),
-                            };
-                            if ui.selectable_label(lang() == l, lab).clicked() && lang() != l {
-                                set_lang(l);
-                                self.persist_lang(l);
-                                ui.ctx().request_repaint();
-                            }
+                    ui.label(
+                        egui::RichText::new(t(Key::OnboardLangLabel))
+                            .font(font_id(TypeRole::TitleSmall, true))
+                            .color(roles.on_surface),
+                    );
+                    let opts = [t(Key::LanguageZh), t(Key::LanguageEn)];
+                    let mut sel = if lang() == Lang::En { 1 } else { 0 };
+                    if button_group(
+                        ui,
+                        egui::Id::new("onboard_lang_group"),
+                        &opts,
+                        &mut sel,
+                        reduced,
+                    ) {
+                        let l = if sel == 0 { Lang::Zh } else { Lang::En };
+                        if lang() != l {
+                            set_lang(l);
+                            self.persist_lang(l);
+                            ui.ctx().request_repaint();
                         }
-                    });
+                    }
                     ui.add_space(14.0);
                     ui.horizontal(|ui| {
-                        if ui.button(t(Key::OnboardNext)).clicked() {
+                        let next = m3e_btn(
+                            ui,
+                            "onboard_welcome_next",
+                            t(Key::OnboardNext),
+                            Some(Icon::Next),
+                            ButtonKind::Filled,
+                            false,
+                            true,
+                        );
+                        if Self::activated(ui, &next) {
                             self.goto_onboard_step(OnboardStep::Proxy);
                         }
-                        if ui.button(t(Key::OnboardSkip)).clicked() {
+                        let skip = m3e_btn(
+                            ui,
+                            "onboard_skip",
+                            t(Key::OnboardSkip),
+                            None,
+                            ButtonKind::Text,
+                            false,
+                            true,
+                        );
+                        if Self::activated(ui, &skip) {
                             self.skip_onboarding();
                         }
                     });
                 }
                 OnboardStep::Proxy => {
-                    ui.heading(t(Key::OnboardProxyTitle));
+                    ui.label(
+                        egui::RichText::new(t(Key::OnboardProxyTitle))
+                            .font(font_id(TypeRole::DisplaySmall, true))
+                            .color(roles.on_surface),
+                    );
                     ui.add_space(4.0);
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(t(Key::OnboardProxyBody))
-                                .color(roles_ctx(ui.ctx()).on_surface_variant),
+                                .font(font_id(TypeRole::BodyLarge, false))
+                                .color(roles.on_surface_variant),
                         )
                         .wrap(),
                     );
                     ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new(self.status_line_text())
-                            .color(roles_ctx(ui.ctx()).on_surface_variant),
+                            .font(font_id(TypeRole::BodySmall, false))
+                            .color(roles.on_surface_variant),
                     );
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        for (m, key) in [
-                            (ProxyMode::Direct, Key::ModeDirect),
-                            (ProxyMode::System, Key::ModeSystem),
-                            (ProxyMode::Manual, Key::ModeManual),
-                        ] {
-                            if ui.selectable_label(self.form.mode == m, t(key)).clicked() {
-                                self.form.mode = m;
-                                self.form.errors.clear();
-                            }
-                        }
-                    });
+                    let modes = [t(Key::ModeDirect), t(Key::ModeSystem), t(Key::ModeManual)];
+                    let mut msel = match self.form.mode {
+                        ProxyMode::Direct => 0,
+                        ProxyMode::System => 1,
+                        ProxyMode::Manual => 2,
+                    };
+                    if button_group(
+                        ui,
+                        egui::Id::new("onboard_mode_group"),
+                        &modes,
+                        &mut msel,
+                        reduced,
+                    ) {
+                        self.form.mode = match msel {
+                            0 => ProxyMode::Direct,
+                            1 => ProxyMode::System,
+                            _ => ProxyMode::Manual,
+                        };
+                        self.form.errors.clear();
+                    }
                     if self.form.mode == ProxyMode::Manual {
                         ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            for k in ManualKind::ALL {
-                                let lab = match k {
-                                    ManualKind::Socks5 => t(Key::ManualKindSocks5),
-                                    ManualKind::Http => t(Key::ManualKindHttp),
-                                    ManualKind::Https => t(Key::ManualKindHttps),
-                                };
-                                if ui.selectable_label(self.form.kind == k, lab).clicked() {
-                                    self.form.kind = k;
-                                    self.form.errors.clear();
-                                }
-                            }
-                        });
+                        let kinds = [
+                            t(Key::ManualKindSocks5),
+                            t(Key::ManualKindHttp),
+                            t(Key::ManualKindHttps),
+                        ];
+                        let mut ksel = ManualKind::ALL
+                            .iter()
+                            .position(|k| *k == self.form.kind)
+                            .unwrap_or(0);
+                        if button_group(
+                            ui,
+                            egui::Id::new("onboard_kind_group"),
+                            &kinds,
+                            &mut ksel,
+                            reduced,
+                        ) {
+                            self.form.kind = ManualKind::ALL[ksel.min(ManualKind::ALL.len() - 1)];
+                            self.form.errors.clear();
+                        }
                         ui.horizontal(|ui| {
                             let lab = ui.label(t(Key::FieldAddress));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.form.host)
-                                    .hint_text("127.0.0.1")
-                                    .desired_width(180.0),
+                            m3e_field(
+                                ui,
+                                "onboard_host",
+                                &mut self.form.host,
+                                "127.0.0.1",
+                                180.0,
+                                false,
                             )
                             .labelled_by(lab.id);
                             let plab = ui.label(t(Key::FieldPort));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.form.port)
-                                    .hint_text("1080")
-                                    .desired_width(70.0),
-                            )
-                            .labelled_by(plab.id);
+                            m3e_field(ui, "onboard_port", &mut self.form.port, "1080", 70.0, false)
+                                .labelled_by(plab.id);
                         });
                         if let Some(e) = self.error_for(FormField::Address) {
-                            ui.label(egui::RichText::new(e).color(roles_ctx(ui.ctx()).warning));
+                            ui.label(
+                                egui::RichText::new(e)
+                                    .font(font_id(TypeRole::BodySmall, false))
+                                    .color(roles.warning),
+                            );
                         }
                         if let Some(e) = self.error_for(FormField::Port) {
-                            ui.label(egui::RichText::new(e).color(roles_ctx(ui.ctx()).warning));
+                            ui.label(
+                                egui::RichText::new(e)
+                                    .font(font_id(TypeRole::BodySmall, false))
+                                    .color(roles.warning),
+                            );
+                        }
+                        if m3e_toggle(
+                            ui,
+                            "onboard_auth",
+                            t(Key::AuthToggle),
+                            &mut self.form.auth_on,
+                            true,
+                        ) {
+                            self.form.errors.clear();
+                        }
+                        if self.form.auth_on {
+                            ui.horizontal(|ui| {
+                                let ulab = ui.label(t(Key::FieldUsername));
+                                m3e_field(
+                                    ui,
+                                    "onboard_user",
+                                    &mut self.form.username,
+                                    "user",
+                                    140.0,
+                                    false,
+                                )
+                                .labelled_by(ulab.id);
+                                let pwlab = ui.label(t(Key::FieldPassword));
+                                m3e_field(
+                                    ui,
+                                    "onboard_pass",
+                                    &mut self.form.password,
+                                    "",
+                                    140.0,
+                                    true,
+                                )
+                                .labelled_by(pwlab.id);
+                            });
                         }
                     }
                     ui.add_space(4.0);
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(t(Key::OnboardTestHint))
-                                .size(12.0)
-                                .color(roles_ctx(ui.ctx()).on_surface_variant),
+                                .font(font_id(TypeRole::BodySmall, false))
+                                .color(roles.on_surface_variant),
                         )
                         .wrap(),
                     );
                     ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        if ui.button(t(Key::OnboardBack)).clicked() {
+                    ui.horizontal_wrapped(|ui| {
+                        let back = m3e_btn(
+                            ui,
+                            "onboard_proxy_back",
+                            t(Key::OnboardBack),
+                            Some(Icon::Prev),
+                            ButtonKind::Text,
+                            false,
+                            true,
+                        );
+                        if Self::activated(ui, &back) {
                             self.onboard_step = OnboardStep::Welcome;
                         }
                         let busy = self.pending_save || self.pending_probe;
-                        if ui
-                            .add_enabled(!busy, egui::Button::new(t(Key::BtnOnboardTest)))
-                            .clicked()
-                        {
+                        let test = m3e_btn(
+                            ui,
+                            "onboard_test",
+                            t(Key::BtnOnboardTest),
+                            Some(Icon::Sparkle),
+                            ButtonKind::Outlined,
+                            false,
+                            !busy,
+                        );
+                        if !busy && Self::activated(ui, &test) {
                             self.onboard_test_connection();
                         }
-                        if ui.button(t(Key::OnboardNext)).clicked() {
+                        let next = m3e_btn(
+                            ui,
+                            "onboard_proxy_next",
+                            t(Key::OnboardNext),
+                            Some(Icon::Next),
+                            ButtonKind::Filled,
+                            false,
+                            true,
+                        );
+                        if Self::activated(ui, &next) {
                             self.onboard_proxy_next();
                         }
-                        if ui.button(t(Key::OnboardSkipStep)).clicked() {
+                        let skip_step = m3e_btn(
+                            ui,
+                            "onboard_skip_step",
+                            t(Key::OnboardSkipStep),
+                            None,
+                            ButtonKind::Text,
+                            false,
+                            true,
+                        );
+                        if Self::activated(ui, &skip_step) {
                             self.onboard_step = OnboardStep::PearImport;
                         }
-                        if ui.button(t(Key::OnboardSkip)).clicked() {
+                        let skip = m3e_btn(
+                            ui,
+                            "onboard_proxy_skip",
+                            t(Key::OnboardSkip),
+                            None,
+                            ButtonKind::Text,
+                            false,
+                            true,
+                        );
+                        if Self::activated(ui, &skip) {
                             self.skip_onboarding();
                         }
                     });
                 }
                 OnboardStep::PearImport => {
-                    ui.heading(t(Key::OnboardImportTitle));
+                    ui.label(
+                        egui::RichText::new(t(Key::OnboardImportTitle))
+                            .font(font_id(TypeRole::DisplaySmall, true))
+                            .color(roles.on_surface),
+                    );
                     ui.add_space(4.0);
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(t(Key::OnboardImportBody))
-                                .color(roles_ctx(ui.ctx()).on_surface_variant),
+                                .font(font_id(TypeRole::BodyLarge, false))
+                                .color(roles.on_surface_variant),
                         )
                         .wrap(),
                     );
@@ -2959,7 +3294,8 @@ impl KordwinUi {
                         crate::pear_import::PearReadResult::NotFound => {
                             ui.label(
                                 egui::RichText::new(t(Key::OnboardImportNone))
-                                    .color(roles_ctx(ui.ctx()).on_surface_variant),
+                                    .font(font_id(TypeRole::BodyMedium, false))
+                                    .color(roles.on_surface_variant),
                             );
                         }
                         crate::pear_import::PearReadResult::Invalid(note) => {
@@ -2968,48 +3304,83 @@ impl KordwinUi {
                                     t(Key::PearImportInvalidFmt),
                                     &[Self::pear_note_text(note)],
                                 ))
-                                .color(roles_ctx(ui.ctx()).warning),
+                                .font(font_id(TypeRole::BodySmall, false))
+                                .color(roles.warning),
                             );
                         }
                         crate::pear_import::PearReadResult::Parsed(plan) => {
                             if let Some(p) = &self.pear_config_path {
                                 ui.label(
                                     egui::RichText::new(p.display().to_string())
-                                        .size(11.0)
-                                        .color(roles_ctx(ui.ctx()).on_surface_variant),
+                                        .font(font_id(TypeRole::LabelSmall, false))
+                                        .color(roles.on_surface_variant),
                                 );
                             }
                             ui.add_space(4.0);
                             self.render_pear_plan_summary(ui, &plan);
                             ui.add_space(6.0);
                             if plan.has_importable() {
-                                ui.checkbox(
-                                    &mut self.pear_import_enabled,
+                                m3e_toggle(
+                                    ui,
+                                    "onboard_pear_enabled",
                                     t(Key::OnboardPearEnabledCheck),
+                                    &mut self.pear_import_enabled,
+                                    true,
                                 );
                             }
                         }
                     }
                     ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        if ui.button(t(Key::OnboardBack)).clicked() {
+                    ui.horizontal_wrapped(|ui| {
+                        let back = m3e_btn(
+                            ui,
+                            "onboard_import_back",
+                            t(Key::OnboardBack),
+                            Some(Icon::Prev),
+                            ButtonKind::Text,
+                            false,
+                            true,
+                        );
+                        if Self::activated(ui, &back) {
                             self.goto_onboard_step(OnboardStep::Proxy);
                         }
-                        if ui.button(t(Key::OnboardSkipStep)).clicked() {
+                        let skip_step = m3e_btn(
+                            ui,
+                            "onboard_import_skip_step",
+                            t(Key::OnboardSkipStep),
+                            None,
+                            ButtonKind::Text,
+                            false,
+                            true,
+                        );
+                        if Self::activated(ui, &skip_step) {
                             self.skip_onboarding();
                         }
-                        if ui
-                            .add(egui::Button::new(
-                                egui::RichText::new(t(Key::OnboardFinish)).strong(),
-                            ))
-                            .clicked()
-                        {
+                        let finish = m3e_btn(
+                            ui,
+                            "onboard_finish",
+                            t(Key::OnboardFinish),
+                            Some(Icon::Check),
+                            ButtonKind::Filled,
+                            false,
+                            true,
+                        );
+                        if Self::activated(ui, &finish) {
                             if self.pear_import_enabled {
                                 let _ = self.apply_pear_import(ui.ctx());
                             }
                             self.skip_onboarding();
                         }
-                        if ui.button(t(Key::OnboardSkip)).clicked() {
+                        let skip = m3e_btn(
+                            ui,
+                            "onboard_import_skip",
+                            t(Key::OnboardSkip),
+                            None,
+                            ButtonKind::Text,
+                            false,
+                            true,
+                        );
+                        if Self::activated(ui, &skip) {
                             self.skip_onboarding();
                         }
                     });
@@ -3027,29 +3398,50 @@ impl KordwinUi {
     }
 
     fn settings_page(&mut self, ui: &mut egui::Ui, tab: SettingsTab) {
-        ui.heading(t(Key::SettingsTitle));
-        ui.add_space(6.0);
+        let roles = roles_ctx(ui.ctx());
+        ui.label(
+            egui::RichText::new(t(Key::SettingsTitle))
+                .font(font_id(TypeRole::HeadlineMedium, true))
+                .color(roles.on_surface),
+        );
+        ui.add_space(8.0);
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
-                ui.set_width(140.0);
+                ui.set_width(156.0);
                 for t_ in SettingsTab::ALL {
-                    if ui.selectable_label(tab == t_, t(t_.label_key())).clicked() {
+                    let btn = m3e_btn(
+                        ui,
+                        &format!("settings_tab_{:?}", t_),
+                        t(t_.label_key()),
+                        None,
+                        if tab == t_ {
+                            ButtonKind::Tonal
+                        } else {
+                            ButtonKind::Text
+                        },
+                        tab == t_,
+                        true,
+                    );
+                    if Self::activated(ui, &btn) && tab != t_ {
                         self.state.navigate(Route::Settings(t_));
                     }
                 }
             });
-            ui.separator();
+            ui.add_space(4.0);
             ui.vertical(|ui| {
                 ui.set_min_width(600.0_f32.min(ui.available_width()));
                 egui::ScrollArea::vertical()
                     .id_salt(("settings_scroll", format!("{tab:?}")))
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if tab == SettingsTab::Network {
                             self.network_page(ui);
                         } else if tab == SettingsTab::Appearance {
                             self.appearance_page(ui);
+                        } else if tab == SettingsTab::Account {
+                            self.account_page(ui);
+                        } else if tab == SettingsTab::Playback {
+                            self.playback_page(ui);
                         } else if tab == SettingsTab::About {
                             surface_frame(ui.ctx()).show(ui, |ui| {
                                 ui.label(format!("{} · MIT", crate::version_label()));
@@ -3086,11 +3478,16 @@ impl KordwinUi {
                                     .wrap(),
                                 );
                                 ui.add_space(6.0);
-                                let btn = ui.add_enabled(
+                                let btn = m3e_btn(
+                                    ui,
+                                    "about_export_diag",
+                                    t(Key::BtnExportDiag),
+                                    Some(Icon::Download),
+                                    ButtonKind::Tonal,
+                                    false,
                                     !self.diag_exporting,
-                                    egui::Button::new(t(Key::BtnExportDiag)),
                                 );
-                                if btn.clicked() {
+                                if Self::activated(ui, &btn) {
                                     self.start_diag_export();
                                 }
                                 if self.diag_exporting {
@@ -3161,17 +3558,26 @@ impl KordwinUi {
                                         | crate::update::UpdateUiState::Downloading { .. }
                                 );
                                 ui.horizontal(|ui| {
-                                    if ui
-                                        .add_enabled(
-                                            !busy,
-                                            egui::Button::new(t(Key::BtnCheckUpdate)),
-                                        )
-                                        .clicked()
-                                    {
+                                    let chk = m3e_btn(
+                                        ui,
+                                        "about_check_update",
+                                        t(Key::BtnCheckUpdate),
+                                        Some(Icon::Sparkle),
+                                        ButtonKind::Tonal,
+                                        false,
+                                        !busy,
+                                    );
+                                    if !busy && Self::activated(ui, &chk) {
                                         self.start_update_check();
                                     }
                                     let mut auto = self.update_auto_check;
-                                    if ui.checkbox(&mut auto, t(Key::UpdateAutoCheck)).changed() {
+                                    if m3e_toggle(
+                                        ui,
+                                        "about_auto_update",
+                                        t(Key::UpdateAutoCheck),
+                                        &mut auto,
+                                        true,
+                                    ) {
                                         self.set_update_auto_check(auto);
                                     }
                                 });
@@ -3221,10 +3627,16 @@ impl KordwinUi {
                                             );
                                         }
                                         ui.add_space(4.0);
-                                        if ui
-                                            .add(egui::Button::new(t(Key::BtnDownloadUpdate)))
-                                            .clicked()
-                                        {
+                                        let dl = m3e_btn(
+                                            ui,
+                                            "about_download_update",
+                                            t(Key::BtnDownloadUpdate),
+                                            Some(Icon::Download),
+                                            ButtonKind::Filled,
+                                            false,
+                                            true,
+                                        );
+                                        if Self::activated(ui, &dl) {
                                             self.start_update_download();
                                         }
                                     }
@@ -3251,10 +3663,16 @@ impl KordwinUi {
                                             .wrap(),
                                         );
                                         ui.add_space(4.0);
-                                        if ui
-                                            .add(egui::Button::new(t(Key::BtnInstallUpdate)))
-                                            .clicked()
-                                        {
+                                        let inst = m3e_btn(
+                                            ui,
+                                            "about_install_update",
+                                            t(Key::BtnInstallUpdate),
+                                            Some(Icon::Check),
+                                            ButtonKind::Filled,
+                                            false,
+                                            true,
+                                        );
+                                        if Self::activated(ui, &inst) {
                                             self.start_update_install();
                                         }
                                     }
@@ -3352,13 +3770,16 @@ impl KordwinUi {
                                     }
                                 }
                                 ui.add_space(6.0);
-                                if ui
-                                    .add_enabled(
-                                        can_import,
-                                        egui::Button::new(t(Key::BtnPearImport)),
-                                    )
-                                    .clicked()
-                                {
+                                let imp = m3e_btn(
+                                    ui,
+                                    "about_pear_import",
+                                    t(Key::BtnPearImport),
+                                    Some(Icon::Import),
+                                    ButtonKind::Tonal,
+                                    false,
+                                    can_import,
+                                );
+                                if can_import && Self::activated(ui, &imp) {
                                     let _ = self.apply_pear_import(ui.ctx());
                                 }
                                 if let Some(st) = self.pear_import_status.clone() {
@@ -3585,6 +4006,155 @@ impl KordwinUi {
     /// P6 Appearance tab: tonal theme tiers (DynamicDark / DynamicLight /
     /// HighContrast) + ReducedMotion overlay, language toggle, contrast
     /// numbers from ColorRoles, cover dynamic-color hint and live preview.
+    fn account_page(&mut self, ui: &mut egui::Ui) {
+        let roles = roles_ctx(ui.ctx());
+        surface_frame(ui.ctx()).show(ui, |ui| {
+            ui.set_min_width(ui.available_width().clamp(360.0, 620.0));
+            ui.label(
+                egui::RichText::new(t(Key::AccountStateTitle))
+                    .font(font_id(TypeRole::TitleLarge, true))
+                    .color(roles.on_surface),
+            );
+            ui.add_space(6.0);
+            let (label, color) = match self.session {
+                SessionState::Authenticated => (t(Key::AccountStateSignedIn), roles.success),
+                SessionState::Expired => (t(Key::AccountStateExpired), roles.warning),
+                SessionState::Anonymous => {
+                    (t(Key::AccountStateAnonymous), roles.on_surface_variant)
+                }
+            };
+            ui.label(
+                egui::RichText::new(label)
+                    .font(font_id(TypeRole::HeadlineSmall, true))
+                    .color(color),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(t(Key::AccountPrivacyHint))
+                    .font(font_id(TypeRole::BodyMedium, false))
+                    .color(roles.on_surface_variant),
+            );
+            ui.add_space(10.0);
+            if self.session != SessionState::Authenticated {
+                let login = m3e_btn(
+                    ui,
+                    "account_login",
+                    t(Key::LibraryLoginBtn),
+                    Some(Icon::Sparkle),
+                    ButtonKind::Filled,
+                    false,
+                    true,
+                );
+                if Self::activated(ui, &login) {
+                    self.spawn_login_window();
+                }
+            }
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} · {}",
+                    t(Key::StageLabelFmt).replace("{}", crate::APP_STAGE),
+                    crate::version_label()
+                ))
+                .font(font_id(TypeRole::LabelSmall, false))
+                .color(roles.on_surface_variant),
+            );
+        });
+    }
+
+    fn playback_page(&mut self, ui: &mut egui::Ui) {
+        let reduced = self.theme.reduced_motion;
+        let roles = roles_ctx(ui.ctx());
+        surface_frame(ui.ctx()).show(ui, |ui| {
+            ui.set_min_width(ui.available_width().clamp(360.0, 620.0));
+            ui.label(
+                egui::RichText::new(t(Key::PlaybackPrefsTitle))
+                    .font(font_id(TypeRole::TitleLarge, true))
+                    .color(roles.on_surface),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}：{}",
+                    t(Key::PlaybackQualityLabel),
+                    t(Key::PlaybackQualityAuto)
+                ))
+                .font(font_id(TypeRole::BodyMedium, false))
+                .color(roles.on_surface_variant),
+            );
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}：{}",
+                    t(Key::PlaybackCrossfadeLabel),
+                    t(Key::PlaybackCrossfadeOff)
+                ))
+                .font(font_id(TypeRole::BodyMedium, false))
+                .color(roles.on_surface_variant),
+            );
+            ui.add_space(8.0);
+            let core = self.player.core().clone();
+            let mut shuf = core.queue.shuffle;
+            if m3e_toggle(
+                ui,
+                "playback_shuffle",
+                t(Key::PlaybackShuffleLabel),
+                &mut shuf,
+                true,
+            ) {
+                let _ = self.player.handle_op(QueueOp::Shuffle(shuf));
+            }
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(t(Key::PlaybackRepeatLabel))
+                    .font(font_id(TypeRole::TitleSmall, true))
+                    .color(roles.on_surface),
+            );
+            let labels = [
+                t(Key::PlaybackRepeatOff),
+                t(Key::PlaybackRepeatAll),
+                t(Key::PlaybackRepeatOne),
+            ];
+            let mut sel = match core.queue.repeat {
+                kordwin_engine::queue::RepeatMode::Off => 0,
+                kordwin_engine::queue::RepeatMode::All => 1,
+                kordwin_engine::queue::RepeatMode::One => 2,
+            };
+            if button_group(
+                ui,
+                egui::Id::new("playback_repeat_group"),
+                &labels,
+                &mut sel,
+                reduced,
+            ) {
+                let mode = match sel {
+                    1 => kordwin_engine::queue::RepeatMode::All,
+                    2 => kordwin_engine::queue::RepeatMode::One,
+                    _ => kordwin_engine::queue::RepeatMode::Off,
+                };
+                let _ = self.player.handle_op(QueueOp::Repeat(mode));
+            }
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(t(Key::NowPlayingVolume))
+                    .font(font_id(TypeRole::TitleSmall, true))
+                    .color(roles.on_surface),
+            );
+            let mut vol = self.player.core().volume.clamp(0.0, 1.0);
+            if m3e_slider(
+                ui,
+                egui::Id::new("playback_volume_slider"),
+                &mut vol,
+                220.0,
+                reduced,
+            ) {
+                self.player.core_mut().volume = vol;
+                if vol > 0.0 {
+                    self.last_volume = vol;
+                }
+            }
+        });
+    }
+
     fn appearance_page(&mut self, ui: &mut egui::Ui) {
         let reduced = self.theme.reduced_motion;
         // --- Language (P4-C i18n): instant switch, persisted, no restart/state loss ---
@@ -3812,116 +4382,168 @@ impl KordwinUi {
     }
 
     fn network_page(&mut self, ui: &mut egui::Ui) {
+        let reduced = self.theme.reduced_motion;
+        let roles = roles_ctx(ui.ctx());
         ui.label(
             egui::RichText::new(self.status_line_text())
-                .color(roles_ctx(ui.ctx()).on_surface_variant),
+                .font(font_id(TypeRole::BodyMedium, false))
+                .color(roles.on_surface_variant),
         );
         ui.add_space(6.0);
 
-        // Mode segment
-        ui.horizontal(|ui| {
-            for (m, key) in [
-                (ProxyMode::Direct, Key::ModeDirect),
-                (ProxyMode::System, Key::ModeSystem),
-                (ProxyMode::Manual, Key::ModeManual),
-            ] {
-                if ui.selectable_label(self.form.mode == m, t(key)).clicked() {
-                    self.form.mode = m;
+        surface_frame(ui.ctx()).show(ui, |ui| {
+            // Mode segmented ButtonGroup (spring-reflowed selection).
+            let modes = [t(Key::ModeDirect), t(Key::ModeSystem), t(Key::ModeManual)];
+            let mut sel = match self.form.mode {
+                ProxyMode::Direct => 0,
+                ProxyMode::System => 1,
+                ProxyMode::Manual => 2,
+            };
+            if button_group(
+                ui,
+                egui::Id::new("network_mode_group"),
+                &modes,
+                &mut sel,
+                reduced,
+            ) {
+                self.form.mode = match sel {
+                    0 => ProxyMode::Direct,
+                    1 => ProxyMode::System,
+                    _ => ProxyMode::Manual,
+                };
+                self.form.errors.clear();
+            }
+
+            if self.form.mode == ProxyMode::Manual {
+                ui.add_space(6.0);
+                let kinds = [
+                    t(Key::ManualKindSocks5),
+                    t(Key::ManualKindHttp),
+                    t(Key::ManualKindHttps),
+                ];
+                let mut ksel = ManualKind::ALL
+                    .iter()
+                    .position(|k| *k == self.form.kind)
+                    .unwrap_or(0);
+                if button_group(
+                    ui,
+                    egui::Id::new("network_kind_group"),
+                    &kinds,
+                    &mut ksel,
+                    reduced,
+                ) {
+                    self.form.kind = ManualKind::ALL[ksel.min(ManualKind::ALL.len() - 1)];
                     self.form.errors.clear();
                 }
-            }
-        });
-
-        if self.form.mode == ProxyMode::Manual {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                for k in ManualKind::ALL {
-                    let lab = match k {
-                        ManualKind::Socks5 => t(Key::ManualKindSocks5),
-                        ManualKind::Http => t(Key::ManualKindHttp),
-                        ManualKind::Https => t(Key::ManualKindHttps),
-                    };
-                    if ui.selectable_label(self.form.kind == k, lab).clicked() {
-                        self.form.kind = k;
-                        self.form.errors.clear();
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
-                let lab = ui.label(t(Key::FieldAddress));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.form.host)
-                        .hint_text("127.0.0.1")
-                        .desired_width(180.0),
-                )
-                .labelled_by(lab.id);
-                let plab = ui.label(t(Key::FieldPort));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.form.port)
-                        .hint_text("1080")
-                        .desired_width(70.0),
-                )
-                .labelled_by(plab.id);
-            });
-            if let Some(e) = self.error_for(FormField::Address) {
-                ui.label(egui::RichText::new(e).color(roles_ctx(ui.ctx()).warning));
-            }
-            if let Some(e) = self.error_for(FormField::Port) {
-                ui.label(egui::RichText::new(e).color(roles_ctx(ui.ctx()).warning));
-            }
-            ui.checkbox(&mut self.form.auth_on, t(Key::AuthToggle));
-            if self.form.auth_on {
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    let ulab = ui.label(t(Key::FieldUsername));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.form.username)
-                            .hint_text("user")
-                            .desired_width(140.0),
+                    let lab = ui.label(t(Key::FieldAddress));
+                    m3e_field(
+                        ui,
+                        "net_host",
+                        &mut self.form.host,
+                        "127.0.0.1",
+                        190.0,
+                        false,
                     )
-                    .labelled_by(ulab.id);
-                    let pwlab = ui.label(t(Key::FieldPassword));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.form.password)
-                            .password(true)
-                            .desired_width(140.0),
-                    )
-                    .labelled_by(pwlab.id);
+                    .labelled_by(lab.id);
+                    let plab = ui.label(t(Key::FieldPort));
+                    m3e_field(ui, "net_port", &mut self.form.port, "1080", 76.0, false)
+                        .labelled_by(plab.id);
                 });
-                if self.form.has_saved_credential {
+                if let Some(e) = self.error_for(FormField::Address) {
                     ui.label(
-                        egui::RichText::new(t(Key::SavedCredHint))
-                            .color(roles_ctx(ui.ctx()).success)
-                            .size(12.0),
+                        egui::RichText::new(e)
+                            .font(font_id(TypeRole::BodySmall, false))
+                            .color(roles_ctx(ui.ctx()).warning),
                     );
                 }
-                if let Some(e) = self.error_for(FormField::Username) {
-                    ui.label(egui::RichText::new(e).color(roles_ctx(ui.ctx()).warning));
+                if let Some(e) = self.error_for(FormField::Port) {
+                    ui.label(
+                        egui::RichText::new(e)
+                            .font(font_id(TypeRole::BodySmall, false))
+                            .color(roles_ctx(ui.ctx()).warning),
+                    );
+                }
+                if m3e_toggle(
+                    ui,
+                    "net_auth_on",
+                    t(Key::AuthToggle),
+                    &mut self.form.auth_on,
+                    true,
+                ) {
+                    self.form.errors.clear();
+                }
+                if self.form.auth_on {
+                    ui.horizontal(|ui| {
+                        let ulab = ui.label(t(Key::FieldUsername));
+                        m3e_field(
+                            ui,
+                            "net_user",
+                            &mut self.form.username,
+                            "user",
+                            150.0,
+                            false,
+                        )
+                        .labelled_by(ulab.id);
+                        let pwlab = ui.label(t(Key::FieldPassword));
+                        m3e_field(ui, "net_pass", &mut self.form.password, "", 150.0, true)
+                            .labelled_by(pwlab.id);
+                    });
+                    if self.form.has_saved_credential {
+                        ui.label(
+                            egui::RichText::new(t(Key::SavedCredHint))
+                                .font(font_id(TypeRole::BodySmall, false))
+                                .color(roles_ctx(ui.ctx()).success),
+                        );
+                    }
+                    if let Some(e) = self.error_for(FormField::Username) {
+                        ui.label(
+                            egui::RichText::new(e)
+                                .font(font_id(TypeRole::BodySmall, false))
+                                .color(roles_ctx(ui.ctx()).warning),
+                        );
+                    }
                 }
             }
-        }
 
-        if let Some(e) = self.error_for(FormField::General) {
-            ui.label(egui::RichText::new(e).color(roles_ctx(ui.ctx()).warning));
-        }
+            if let Some(e) = self.error_for(FormField::General) {
+                ui.label(
+                    egui::RichText::new(e)
+                        .font(font_id(TypeRole::BodySmall, false))
+                        .color(roles_ctx(ui.ctx()).warning),
+                );
+            }
+        });
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            let save_btn = ui.add_enabled(
+            let save_btn = m3e_btn(
+                ui,
+                "net_save",
+                t(Key::BtnSaveApply),
+                Some(Icon::Check),
+                ButtonKind::Filled,
+                false,
                 !self.pending_save,
-                egui::Button::new(egui::RichText::new(t(Key::BtnSaveApply)).strong()),
             );
-            if save_btn.clicked() {
+            if !self.pending_save && Self::activated(ui, &save_btn) {
                 self.spawn_save();
             }
-            if ui.button(t(Key::BtnRetest)).clicked() {
-                if self.pending_save {
-                    // wait until save finishes
-                } else {
-                    self.spawn_retest();
-                }
+            let retest_btn = m3e_btn(
+                ui,
+                "net_retest",
+                t(Key::BtnRetest),
+                Some(Icon::Sparkle),
+                ButtonKind::Outlined,
+                false,
+                true,
+            );
+            if Self::activated(ui, &retest_btn) && !self.pending_save {
+                self.spawn_retest();
             }
         });
-        // D23-3⑥: 状态行独立在按钮下方，不再和按钮挤在同一行像「第三个按钮」。
+        // D23-3⑥: status row sits below the buttons, never inline as a third button.
         if let Some(st) = &self.save_status {
             ui.add_space(4.0);
             let color = if st.starts_with(t(Key::SaveOk)) {
@@ -3929,15 +4551,34 @@ impl KordwinUi {
             } else {
                 roles_ctx(ui.ctx()).warning
             };
-            ui.label(egui::RichText::new(st).size(12.0).color(color));
+            ui.label(
+                egui::RichText::new(st)
+                    .font(font_id(TypeRole::BodySmall, false))
+                    .color(color),
+            );
         }
 
         ui.add_space(8.0);
         surface_frame(ui.ctx()).show(ui, |ui| {
+            let pal = roles_ctx(ui.ctx());
+            ui.label(
+                egui::RichText::new(t(Key::DiagTitle))
+                    .font(font_id(TypeRole::TitleLarge, true))
+                    .color(pal.on_surface),
+            );
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(t(Key::DiagTitle)).strong());
                 if self.diagnostics.is_some() {
-                    if ui.button(t(Key::BtnCopyDiag)).clicked() {
+                    let copy_btn = m3e_btn(
+                        ui,
+                        "net_copy_diag",
+                        t(Key::BtnCopyDiag),
+                        Some(Icon::Download),
+                        ButtonKind::Tonal,
+                        false,
+                        true,
+                    );
+                    if Self::activated(ui, &copy_btn) {
                         if let Some(rep) = &self.diagnostics {
                             let text = rep.copy_text(&self.current_config);
                             ui.ctx().copy_text(text);
@@ -3947,7 +4588,8 @@ impl KordwinUi {
                     if self.copied_hint {
                         ui.label(
                             egui::RichText::new(t(Key::CopiedHint))
-                                .color(roles_ctx(ui.ctx()).success),
+                                .font(font_id(TypeRole::BodySmall, false))
+                                .color(pal.success),
                         );
                     }
                 }
@@ -3961,18 +4603,22 @@ impl KordwinUi {
                             t(Key::DiagFail)
                         };
                         let code = tgt.failure.map(|f| f.code()).unwrap_or("ok");
-                        ui.label(format!(
-                            "{} · {} · {} · HTTP {} · {} ms",
-                            tgt.name,
-                            status_word,
-                            code,
-                            tgt.http_status
-                                .map(|s| s.to_string())
-                                .unwrap_or_else(|| "-".into()),
-                            tgt.total_ms
-                        ));
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} · {} · {} · HTTP {} · {} ms",
+                                tgt.name,
+                                status_word,
+                                code,
+                                tgt.http_status
+                                    .map(|s| s.to_string())
+                                    .unwrap_or_else(|| "-".into()),
+                                tgt.total_ms
+                            ))
+                            .font(font_id(TypeRole::BodySmall, false))
+                            .color(pal.on_surface_variant),
+                        );
                     }
-                    // D23-3⑤: 按「原因」聚合去重（失败类型枚举），并把原因/建议本地化。
+                    // D23-3⑤: aggregate identical failure reasons/suggestions once.
                     let mut seen: Vec<Option<kordwin_proxy::FailureKind>> = Vec::new();
                     for tgt in &rep.targets {
                         if !seen.contains(&tgt.failure) {
@@ -3988,15 +4634,16 @@ impl KordwinUi {
                                 t(Key::DiagSuggestPrefix),
                                 diag_suggest_text(failure)
                             ))
-                            .size(12.0)
-                            .color(roles_ctx(ui.ctx()).on_surface_variant),
+                            .font(font_id(TypeRole::BodySmall, false))
+                            .color(pal.on_surface_variant),
                         );
                     }
                 }
                 None => {
                     ui.label(
                         egui::RichText::new(t(Key::DiagEmpty))
-                            .color(roles_ctx(ui.ctx()).on_surface_variant),
+                            .font(font_id(TypeRole::BodySmall, false))
+                            .color(pal.on_surface_variant),
                     );
                 }
             }
@@ -4004,33 +4651,52 @@ impl KordwinUi {
 
         ui.add_space(8.0);
         surface_frame(ui.ctx()).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(t(Key::RulesTitle)).strong());
-                ui.label(
-                    egui::RichText::new(t(Key::RulesDefaultNote))
-                        .color(roles_ctx(ui.ctx()).on_surface_variant),
-                );
-            });
+            let pal = roles_ctx(ui.ctx());
+            ui.label(
+                egui::RichText::new(t(Key::RulesTitle))
+                    .font(font_id(TypeRole::TitleLarge, true))
+                    .color(pal.on_surface),
+            );
+            ui.label(
+                egui::RichText::new(t(Key::RulesDefaultNote))
+                    .font(font_id(TypeRole::BodySmall, false))
+                    .color(pal.on_surface_variant),
+            );
             if self.form.has_direct_rule() {
                 ui.label(
                     egui::RichText::new(t(Key::DirectRuleRisk))
-                        .color(roles_ctx(ui.ctx()).warning)
-                        .strong(),
+                        .font(font_id(TypeRole::BodySmall, true))
+                        .color(pal.warning),
                 );
             }
             let mut remove_idx = None;
             for (i, rule) in self.form.rules.iter().enumerate() {
                 ui.horizontal(|ui| {
-                    ui.label(&rule.pattern);
+                    ui.label(
+                        egui::RichText::new(&rule.pattern)
+                            .font(font_id(TypeRole::BodyMedium, false))
+                            .color(pal.on_surface),
+                    );
                     let action = if rule.action == RuleAction::Direct {
                         t(Key::RuleDirect)
                     } else {
                         t(Key::RuleProxy)
                     };
                     ui.label(
-                        egui::RichText::new(action).color(roles_ctx(ui.ctx()).on_surface_variant),
+                        egui::RichText::new(action)
+                            .font(font_id(TypeRole::BodySmall, false))
+                            .color(pal.on_surface_variant),
                     );
-                    if ui.small_button(t(Key::RuleDelete)).clicked() {
+                    let del = m3e_btn(
+                        ui,
+                        &format!("rule_del_{i}"),
+                        t(Key::RuleDelete),
+                        Some(Icon::Close),
+                        ButtonKind::Text,
+                        false,
+                        true,
+                    );
+                    if Self::activated(ui, &del) {
                         remove_idx = Some(i);
                     }
                 });
@@ -4039,22 +4705,32 @@ impl KordwinUi {
                 self.form.rules.remove(i);
             }
             ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.form.rule_input)
-                        .hint_text(t(Key::RulePatternHint))
-                        .desired_width(180.0),
+                m3e_field(
+                    ui,
+                    "rule_pattern",
+                    &mut self.form.rule_input,
+                    t(Key::RulePatternHint),
+                    190.0,
+                    false,
                 );
-                ui.selectable_value(
-                    &mut self.form.rule_action,
-                    RuleAction::Proxy,
-                    t(Key::RuleProxy),
+                let mut action = self.form.rule_action == RuleAction::Direct;
+                if m3e_toggle(ui, "rule_direct", t(Key::RuleDirect), &mut action, true) {
+                    self.form.rule_action = if action {
+                        RuleAction::Direct
+                    } else {
+                        RuleAction::Proxy
+                    };
+                }
+                let add = m3e_btn(
+                    ui,
+                    "rule_add",
+                    t(Key::RuleAdd),
+                    Some(Icon::Plus),
+                    ButtonKind::Tonal,
+                    false,
+                    true,
                 );
-                ui.selectable_value(
-                    &mut self.form.rule_action,
-                    RuleAction::Direct,
-                    t(Key::RuleDirect),
-                );
-                if ui.button(t(Key::RuleAdd)).clicked() {
+                if Self::activated(ui, &add) {
                     self.form.add_rule();
                 }
             });
@@ -4063,7 +4739,7 @@ impl KordwinUi {
         ui.add_space(6.0);
         ui.label(
             egui::RichText::new(t(Key::NetworkBottomNote))
-                .size(12.0)
+                .font(font_id(TypeRole::BodySmall, false))
                 .color(roles_ctx(ui.ctx()).on_surface_variant),
         );
     }
@@ -4174,15 +4850,7 @@ impl KordwinUi {
     }
 
     fn render_shelf(&mut self, ui: &mut egui::Ui, title: &str, items: &[TrackItem]) {
-        let roles = roles_ctx(ui.ctx());
         let reduced = self.theme.reduced_motion;
-        ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new(title)
-                .font(font_id(TypeRole::TitleMedium, true))
-                .color(roles.on_surface_variant),
-        );
-        ui.add_space(4.0);
         egui::ScrollArea::horizontal()
             .id_salt(("shelf", title))
             .show(ui, |ui| {
@@ -4215,7 +4883,7 @@ impl KordwinUi {
                 .color(roles.on_surface),
         );
         ui.add_space(10.0);
-        let resp = egui::Frame::new()
+        let frame = egui::Frame::new()
             .fill(roles.surface_container_high)
             .corner_radius(24)
             .inner_margin(egui::Margin::symmetric(16, 8))
@@ -4239,9 +4907,17 @@ impl KordwinUi {
                             .desired_width(ui.available_width() - 8.0),
                     )
                 })
-            })
-            .inner
-            .inner;
+            });
+        let resp = frame.inner.inner;
+        if resp.has_focus() {
+            kordwin_ui_kit::components::common::paint_focus(
+                ui.painter(),
+                frame.response.rect,
+                kordwin_ui_kit::shape::ShapeKind::Capsule,
+                &roles,
+                ui.ctx().pixels_per_point(),
+            );
+        }
         if resp.changed() {
             let q = self.search.input.trim().to_string();
             self.search.debounce_at = if q.is_empty() {
@@ -4400,6 +5076,26 @@ impl KordwinUi {
         }
     }
 
+    fn play_all_tracks(&mut self, tracks: &[TrackItem]) {
+        let refs: Vec<TrackRef> = tracks.iter().filter_map(track_ref_from_item).collect();
+        if refs.is_empty() {
+            return;
+        }
+        let _ = self.player.handle_op(QueueOp::Enqueue(refs));
+        let idx = self.player.core().queue.len().saturating_sub(
+            tracks
+                .iter()
+                .filter(|t| track_ref_from_item(t).is_some())
+                .count(),
+        );
+        let _ = self.player.handle_op(QueueOp::Play { index: Some(idx) });
+        if let Some(first) = tracks.iter().find(|t| t.video_id.is_some()) {
+            if let Some(vid) = &first.video_id {
+                self.start_lyrics_load(vid);
+            }
+        }
+    }
+
     fn render_detail(&mut self, ui: &mut egui::Ui) {
         if let Some(err) = self.detail.error.clone() {
             self.render_error_state(
@@ -4421,66 +5117,237 @@ impl KordwinUi {
             }
             return;
         };
+        let reduced = self.theme.reduced_motion;
+        let roles = roles_ctx(ui.ctx());
+        ui.horizontal(|ui| {
+            let back = m3e_btn(
+                ui,
+                "detail_back",
+                t(Key::NowPlayingBack),
+                Some(Icon::Prev),
+                ButtonKind::Text,
+                false,
+                true,
+            );
+            if Self::activated(ui, &back) && !self.state.back() {
+                self.state.navigate(Route::Library);
+            }
+        });
+        ui.add_space(4.0);
         match data {
             DetailData::Album(a) => {
-                ui.heading(&a.title);
-                ui.horizontal(|ui| {
-                    self.cover_ui(
-                        ui,
-                        a.thumbnails.first().map(|x| x.url.as_str()),
-                        ThumbSize::W544,
-                        200.0,
-                    );
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new(&a.subtitle)
-                                .color(roles_ctx(ui.ctx()).on_surface_variant),
-                        );
-                        ui.label(format!("{} · {}", a.artist, a.track_count));
-                    });
-                });
+                let (play_clicked, shuffle_clicked) = surface_frame(ui.ctx())
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            self.cover_ui(
+                                ui,
+                                a.thumbnails.first().map(|x| x.url.as_str()),
+                                ThumbSize::W544,
+                                220.0,
+                            );
+                            ui.add_space(10.0);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    egui::RichText::new(&a.title)
+                                        .font(font_id(TypeRole::HeadlineMedium, true))
+                                        .color(roles.on_surface),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!("{} · {}", a.artist, a.subtitle))
+                                        .font(font_id(TypeRole::TitleSmall, false))
+                                        .color(roles.on_surface_variant),
+                                );
+                                ui.label(
+                                    egui::RichText::new(fmt_n(
+                                        t(Key::TrackCountFmt),
+                                        &[&a.track_count.to_string()],
+                                    ))
+                                    .font(font_id(TypeRole::LabelMedium, false))
+                                    .color(roles.on_surface_variant),
+                                );
+                                ui.add_space(10.0);
+                                let mut open = false;
+                                let items = [t(Key::DetailShuffle)];
+                                match split_button(
+                                    ui,
+                                    egui::Id::new("detail_album_play"),
+                                    t(Key::DetailPlayAll),
+                                    &items,
+                                    &mut open,
+                                    reduced,
+                                ) {
+                                    SplitButtonAction::Primary => (true, false),
+                                    SplitButtonAction::Item(0) => (false, true),
+                                    _ => (false, false),
+                                }
+                            })
+                            .inner
+                        })
+                        .inner
+                    })
+                    .inner;
+                if play_clicked {
+                    self.play_all_tracks(&a.tracks);
+                    self.state.navigate(Route::NowPlaying);
+                }
+                if shuffle_clicked {
+                    let _ = self.player.handle_op(QueueOp::Shuffle(true));
+                    self.play_all_tracks(&a.tracks);
+                    self.state.navigate(Route::NowPlaying);
+                }
                 ui.add_space(8.0);
-                ui.label(t(Key::DetailTracks));
+                ui.label(
+                    egui::RichText::new(t(Key::DetailTracks))
+                        .font(font_id(TypeRole::TitleLarge, true))
+                        .color(roles.on_surface),
+                );
                 self.render_virtual_tracks(ui, &a.tracks);
             }
             DetailData::Playlist(p) => {
-                ui.heading(&p.title);
-                ui.horizontal(|ui| {
-                    self.cover_ui(
-                        ui,
-                        p.thumbnails.first().map(|x| x.url.as_str()),
-                        ThumbSize::W544,
-                        200.0,
-                    );
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new(&p.subtitle)
-                                .color(roles_ctx(ui.ctx()).on_surface_variant),
-                        );
-                        ui.label(fmt_n(t(Key::TrackCountFmt), &[&p.track_count.to_string()]));
-                    });
-                });
+                let (play_clicked, shuffle_clicked) = surface_frame(ui.ctx())
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            self.cover_ui(
+                                ui,
+                                p.thumbnails.first().map(|x| x.url.as_str()),
+                                ThumbSize::W544,
+                                220.0,
+                            );
+                            ui.add_space(10.0);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    egui::RichText::new(&p.title)
+                                        .font(font_id(TypeRole::HeadlineMedium, true))
+                                        .color(roles.on_surface),
+                                );
+                                ui.label(
+                                    egui::RichText::new(&p.subtitle)
+                                        .font(font_id(TypeRole::TitleSmall, false))
+                                        .color(roles.on_surface_variant),
+                                );
+                                ui.label(
+                                    egui::RichText::new(fmt_n(
+                                        t(Key::TrackCountFmt),
+                                        &[&p.track_count.to_string()],
+                                    ))
+                                    .font(font_id(TypeRole::LabelMedium, false))
+                                    .color(roles.on_surface_variant),
+                                );
+                                ui.add_space(10.0);
+                                let mut open = false;
+                                let items = [t(Key::DetailShuffle)];
+                                match split_button(
+                                    ui,
+                                    egui::Id::new("detail_playlist_play"),
+                                    t(Key::DetailPlayAll),
+                                    &items,
+                                    &mut open,
+                                    reduced,
+                                ) {
+                                    SplitButtonAction::Primary => (true, false),
+                                    SplitButtonAction::Item(0) => (false, true),
+                                    _ => (false, false),
+                                }
+                            })
+                            .inner
+                        })
+                        .inner
+                    })
+                    .inner;
+                if play_clicked {
+                    self.play_all_tracks(&p.tracks);
+                    self.state.navigate(Route::NowPlaying);
+                }
+                if shuffle_clicked {
+                    let _ = self.player.handle_op(QueueOp::Shuffle(true));
+                    self.play_all_tracks(&p.tracks);
+                    self.state.navigate(Route::NowPlaying);
+                }
                 ui.add_space(8.0);
-                ui.label(t(Key::DetailTracks));
+                ui.label(
+                    egui::RichText::new(t(Key::DetailTracks))
+                        .font(font_id(TypeRole::TitleLarge, true))
+                        .color(roles.on_surface),
+                );
                 self.render_virtual_tracks(ui, &p.tracks);
             }
             DetailData::Artist(a) => {
-                ui.heading(&a.name);
-                ui.add_space(6.0);
-                ui.label(t(Key::DetailArtistTop));
+                surface_frame(ui.ctx()).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        self.cover_ui(
+                            ui,
+                            a.thumbnails.first().map(|x| x.url.as_str()),
+                            ThumbSize::W544,
+                            180.0,
+                        );
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new(&a.name)
+                                .font(font_id(TypeRole::HeadlineLarge, true))
+                                .color(roles.on_surface),
+                        );
+                    });
+                });
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(t(Key::DetailArtistTop))
+                        .font(font_id(TypeRole::TitleLarge, true))
+                        .color(roles.on_surface),
+                );
                 self.render_virtual_tracks(ui, &a.top_songs);
-                ui.label(t(Key::DetailAlbums));
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(t(Key::DetailAlbums))
+                        .font(font_id(TypeRole::TitleLarge, true))
+                        .color(roles.on_surface),
+                );
                 self.render_inline_shelf(ui, &a.albums);
-                ui.label(t(Key::DetailSingles));
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(t(Key::DetailSingles))
+                        .font(font_id(TypeRole::TitleLarge, true))
+                        .color(roles.on_surface),
+                );
                 self.render_inline_shelf(ui, &a.singles);
             }
         }
     }
 
     fn render_inline_shelf(&mut self, ui: &mut egui::Ui, items: &[TrackItem]) {
+        let reduced = self.theme.reduced_motion;
+        if items.is_empty() {
+            ui.label(
+                egui::RichText::new(t(Key::DetailEmptyHint))
+                    .font(font_id(TypeRole::BodySmall, false))
+                    .color(roles_ctx(ui.ctx()).on_surface_variant),
+            );
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
-            for item in items.iter().take(10) {
-                if ui.button(truncate_chars(&item.title, 16)).clicked() {
+            for (i, item) in items.iter().take(10).enumerate() {
+                let resp = card(
+                    ui,
+                    egui::Id::new(("detail_shelf_item", i)),
+                    egui::vec2(210.0, 68.0),
+                    false,
+                    reduced,
+                    |ui| {
+                        ui.label(
+                            egui::RichText::new(truncate_chars(&item.title, 18))
+                                .font(font_id(TypeRole::TitleSmall, true))
+                                .color(roles_ctx(ui.ctx()).on_surface),
+                        );
+                        ui.label(
+                            egui::RichText::new(truncate_chars(&item.subtitle_text(), 22))
+                                .font(font_id(TypeRole::BodySmall, false))
+                                .color(roles_ctx(ui.ctx()).on_surface_variant),
+                        );
+                    },
+                );
+                if Self::activated(ui, &resp) {
                     self.open_item(item);
                 }
             }
@@ -4488,88 +5355,154 @@ impl KordwinUi {
     }
 
     /// P2-E: virtualized track list using show_rows (only visible rows are built).
+    /// R3: M3E card rows with state-layer hover and selected (now playing) morph.
     fn render_virtual_tracks(&mut self, ui: &mut egui::Ui, tracks: &[TrackItem]) {
         if tracks.is_empty() {
+            StateBlock::empty(t(Key::DetailEmptyTitle), t(Key::DetailEmptyHint)).show(ui, |_| {});
             return;
         }
         let frame_start = Instant::now();
-        let row_h = 44.0;
+        let row_h = 60.0;
         let n = tracks.len();
+        let reduced = self.theme.reduced_motion;
+        let current = self
+            .player
+            .core()
+            .queue
+            .current()
+            .map(|c| c.video_id.clone());
+        let mut activate: Option<TrackItem> = None;
         egui::ScrollArea::vertical()
             .id_salt(("tracks", n))
-            .max_height(420.0)
+            .max_height(480.0)
             .show_rows(ui, row_h, n, |ui, row_range| {
                 for i in row_range {
-                    let t = &tracks[i];
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("{:>2}", i + 1))
-                                .size(11.0)
-                                .color(roles_ctx(ui.ctx()).on_surface_variant),
-                        );
-                        self.cover_ui(
-                            ui,
-                            t.thumbnails.first().map(|x| x.url.as_str()),
-                            ThumbSize::W60,
-                            32.0,
-                        );
-                        ui.label(truncate_chars(&t.title, 32));
-                        ui.label(
-                            egui::RichText::new(truncate_chars(&t.subtitle_text(), 24))
-                                .size(11.0)
-                                .color(roles_ctx(ui.ctx()).on_surface_variant),
-                        );
-                        if let Some(d) = t.duration_secs {
-                            ui.label(
-                                egui::RichText::new(format!("{}:{:02}", d / 60, d % 60))
-                                    .size(11.0)
-                                    .color(roles_ctx(ui.ctx()).on_surface_variant),
-                            );
-                        }
-                    });
+                    let item = tracks[i].clone();
+                    let item_id = item.video_id.clone().unwrap_or_default();
+                    let selected =
+                        current.as_deref() == Some(item_id.as_str()) && !item_id.is_empty();
+                    let width = ui.available_width().max(280.0);
+                    let roles = roles_ctx(ui.ctx());
+                    let resp = card(
+                        ui,
+                        egui::Id::new(("track_row", n, i)),
+                        egui::vec2(width, row_h - 4.0),
+                        selected,
+                        reduced,
+                        |ui| {
+                            ui.horizontal_centered(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("{:>2}", i + 1))
+                                        .font(font_id(TypeRole::LabelSmall, false))
+                                        .color(roles.on_surface_variant),
+                                );
+                                ui.label(
+                                    egui::RichText::new(truncate_chars(&item.title, 28))
+                                        .font(font_id(TypeRole::TitleSmall, selected))
+                                        .color(if selected {
+                                            roles.on_secondary_container
+                                        } else {
+                                            roles.on_surface
+                                        }),
+                                );
+                                ui.label(
+                                    egui::RichText::new(truncate_chars(&item.subtitle_text(), 20))
+                                        .font(font_id(TypeRole::BodySmall, false))
+                                        .color(if selected {
+                                            roles.on_secondary_container
+                                        } else {
+                                            roles.on_surface_variant
+                                        }),
+                                );
+                                if let Some(d) = item.duration_secs {
+                                    ui.label(
+                                        egui::RichText::new(format!("{}:{:02}", d / 60, d % 60))
+                                            .font(font_id(TypeRole::LabelSmall, false))
+                                            .color(roles.on_surface_variant),
+                                    );
+                                }
+                            });
+                        },
+                    );
+                    if Self::activated(ui, &resp) {
+                        activate = Some(item);
+                    }
                 }
             });
+        if let Some(item) = activate {
+            self.open_item(&item);
+        }
         let ms = frame_start.elapsed().as_secs_f64() * 1000.0;
         self.last_list_frame_ms = Some(ms);
     }
 
     fn render_library(&mut self, ui: &mut egui::Ui) {
-        ui.heading(t(Key::PageLibraryTitle));
-        ui.add_space(16.0);
+        let roles = roles_ctx(ui.ctx());
+        ui.label(
+            egui::RichText::new(t(Key::PageLibraryTitle))
+                .font(font_id(TypeRole::HeadlineMedium, true))
+                .color(roles.on_surface),
+        );
+        ui.add_space(10.0);
 
         match self.session {
             SessionState::Anonymous => {
                 surface_frame(ui.ctx()).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width().clamp(360.0, 520.0));
-                    ui.heading(t(Key::LibraryLoginTitle));
-                    ui.add_space(8.0);
+                    ui.set_min_width(ui.available_width().clamp(360.0, 560.0));
+                    ui.label(
+                        egui::RichText::new(t(Key::LibraryLoginTitle))
+                            .font(font_id(TypeRole::HeadlineSmall, true))
+                            .color(roles.on_surface),
+                    );
+                    ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(t(Key::LibraryLoginBody))
-                            .color(roles_ctx(ui.ctx()).on_surface_variant),
+                            .font(font_id(TypeRole::BodyMedium, false))
+                            .color(roles.on_surface_variant),
                     );
-                    ui.add_space(12.0);
-                    if ui.button(t(Key::LibraryLoginBtn)).clicked() {
+                    ui.add_space(10.0);
+                    let login = m3e_btn(
+                        ui,
+                        "lib_login",
+                        t(Key::LibraryLoginBtn),
+                        Some(Icon::Sparkle),
+                        ButtonKind::Filled,
+                        false,
+                        true,
+                    );
+                    if Self::activated(ui, &login) {
                         self.spawn_login_window();
                     }
                 });
             }
             SessionState::Expired => {
-                // Inline banner; cached library stays readable; no modal, no auto retry.
-                egui::Frame::new()
-                    .fill(roles_ctx(ui.ctx()).surface_container)
-                    .corner_radius(8)
-                    .inner_margin(egui::Margin::symmetric(12, 8))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(t(Key::SessionExpiredBar))
-                                    .color(roles_ctx(ui.ctx()).on_surface_variant),
-                            );
-                            if ui.button(t(Key::ReloginBtn)).clicked() {
-                                self.spawn_login_window();
-                            }
-                        });
+                surface_frame(ui.ctx()).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width().clamp(360.0, 620.0));
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(t(Key::SessionExpiredBar))
+                                .font(font_id(TypeRole::TitleMedium, true))
+                                .color(roles.warning),
+                        );
+                        let relogin = m3e_btn(
+                            ui,
+                            "lib_relogin",
+                            t(Key::ReloginBtn),
+                            Some(Icon::Import),
+                            ButtonKind::Tonal,
+                            false,
+                            true,
+                        );
+                        if Self::activated(ui, &relogin) {
+                            self.spawn_login_window();
+                        }
                     });
+                    ui.label(
+                        egui::RichText::new(t(Key::LibraryLoginBody))
+                            .font(font_id(TypeRole::BodySmall, false))
+                            .color(roles.on_surface_variant),
+                    );
+                });
                 ui.add_space(10.0);
                 self.render_library_cache(ui);
             }
@@ -4616,6 +5549,17 @@ impl KordwinUi {
     }
 
     fn render_library_page(&mut self, ui: &mut egui::Ui, page: &LibraryPage) {
+        egui::ScrollArea::vertical()
+            .id_salt("library_page_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.render_library_page_inner(ui, page);
+            });
+    }
+
+    fn render_library_page_inner(&mut self, ui: &mut egui::Ui, page: &LibraryPage) {
+        let reduced = self.theme.reduced_motion;
+        let roles = roles_ctx(ui.ctx());
         if page.playlists.is_empty() && page.liked_songs.is_empty() {
             StateBlock::empty(t(Key::LibraryEmpty), t(Key::LibraryEmptyHint)).show(ui, |_| {});
             return;
@@ -4625,48 +5569,150 @@ impl KordwinUi {
         let liked = page.liked_songs.clone();
         if !playlists.is_empty() {
             ui.add_space(4.0);
-            ui.heading(t(Key::LibraryPlaylistsTitle));
-            ui.add_space(6.0);
-            let rows = playlists.len();
-            egui::ScrollArea::vertical()
+            ui.label(
+                egui::RichText::new(t(Key::LibraryPlaylistsTitle))
+                    .font(font_id(TypeRole::TitleLarge, true))
+                    .color(roles.on_surface),
+            );
+            ui.add_space(4.0);
+            let mut open_playlist: Option<String> = None;
+            egui::ScrollArea::horizontal()
                 .id_salt("library_playlists")
-                .max_height(180.0)
-                .show_rows(ui, 26.0, rows, |ui, range| {
-                    for i in range {
-                        let it = &playlists[i];
-                        let label = format!("♪ {} · {}", it.title, it.subtitle_text());
-                        if ui.button(label).clicked() {
-                            if let Some(bid) = it.browse_id.clone() {
-                                self.state.navigate(Route::Detail(
-                                    crate::shell::DetailKind::Playlist,
-                                    bid,
-                                ));
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for (i, it) in playlists.iter().enumerate() {
+                            let card_id = egui::Id::new(("lib_playlist_card", i));
+                            let mut open = false;
+                            let resp = card(
+                                ui,
+                                card_id,
+                                egui::vec2(210.0, 268.0),
+                                false,
+                                reduced,
+                                |ui| {
+                                    ui.vertical(|ui| {
+                                        let thumb = it.thumbnails.first().map(|x| x.url.as_str());
+                                        self.cover_ui(ui, thumb, ThumbSize::W226, 174.0);
+                                        ui.add_space(4.0);
+                                        let display = truncate_chars(&it.title, 22);
+                                        let tb = Self::card_title_button(
+                                            ui,
+                                            card_id.with("title"),
+                                            &it.title,
+                                            &display,
+                                            174.0,
+                                            reduced,
+                                        );
+                                        if Self::activated(ui, &tb) {
+                                            open = true;
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(truncate_chars(
+                                                &it.subtitle_text(),
+                                                24,
+                                            ))
+                                            .font(font_id(TypeRole::BodySmall, false))
+                                            .color(roles.on_surface_variant),
+                                        );
+                                    });
+                                },
+                            );
+                            if open || Self::activated(ui, &resp) {
+                                if let Some(bid) = it.browse_id.clone() {
+                                    open_playlist = Some(bid);
+                                }
                             }
                         }
-                    }
+                    });
                 });
+            if let Some(bid) = open_playlist {
+                self.state
+                    .navigate(Route::Detail(crate::shell::DetailKind::Playlist, bid));
+            }
         }
         if !liked.is_empty() {
             ui.add_space(10.0);
-            ui.heading(t(Key::LibraryLikedTitle));
-            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(t(Key::LibraryLikedTitle))
+                    .font(font_id(TypeRole::TitleLarge, true))
+                    .color(roles.on_surface),
+            );
+            ui.add_space(4.0);
             let rows = liked.len();
-            egui::ScrollArea::vertical()
-                .id_salt("library_liked")
-                .max_height(320.0)
-                .show_rows(ui, 26.0, rows, |ui, range| {
-                    for i in range {
-                        let it = &liked[i];
-                        let artists = it.artists.join(", ");
-                        let label = format!("♥ {} — {}", it.title, artists);
-                        if ui.button(label).clicked() {
-                            if let Some(vid) = it.video_id.clone() {
-                                self.state
-                                    .navigate(Route::Detail(crate::shell::DetailKind::Track, vid));
-                            }
-                        }
+            let current = self
+                .player
+                .core()
+                .queue
+                .current()
+                .map(|c| c.video_id.clone());
+            let mut activate: Option<TrackItem> = None;
+            let width = ui.available_width().max(300.0);
+            let draw_row =
+                |this: &mut Self, ui: &mut egui::Ui, i: usize, activate: &mut Option<TrackItem>| {
+                    let it = liked[i].clone();
+                    let item_id = it.video_id.clone().unwrap_or_default();
+                    let selected =
+                        current.as_deref() == Some(item_id.as_str()) && !item_id.is_empty();
+                    let resp = card(
+                        ui,
+                        egui::Id::new(("lib_liked_row", rows, i)),
+                        egui::vec2(width, 54.0),
+                        selected,
+                        reduced,
+                        |ui| {
+                            ui.horizontal_centered(|ui| {
+                                let thumb = it.thumbnails.first().map(|x| x.url.as_str());
+                                this.cover_ui(ui, thumb, ThumbSize::W60, 32.0);
+                                ui.label(
+                                    egui::RichText::new(truncate_chars(&it.title, 30))
+                                        .font(font_id(TypeRole::TitleSmall, selected))
+                                        .color(if selected {
+                                            roles.on_secondary_container
+                                        } else {
+                                            roles.on_surface
+                                        }),
+                                );
+                                let artists = it.artists.join(", ");
+                                ui.label(
+                                    egui::RichText::new(truncate_chars(&artists, 22))
+                                        .font(font_id(TypeRole::BodySmall, false))
+                                        .color(if selected {
+                                            roles.on_secondary_container
+                                        } else {
+                                            roles.on_surface_variant
+                                        }),
+                                );
+                            });
+                        },
+                    );
+                    if Self::activated(ui, &resp) {
+                        *activate = Some(it);
                     }
-                });
+                };
+            if rows <= 30 {
+                egui::ScrollArea::vertical()
+                    .id_salt("library_liked")
+                    .max_height(380.0)
+                    .show(ui, |ui| {
+                        for i in 0..rows {
+                            draw_row(self, ui, i, &mut activate);
+                        }
+                    });
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("library_liked")
+                    .max_height(380.0)
+                    .show_rows(ui, 60.0, rows, |ui, range| {
+                        for i in range {
+                            draw_row(self, ui, i, &mut activate);
+                        }
+                    });
+            }
+            if let Some(it) = activate {
+                if let Some(tr) = track_ref_from_item(&it) {
+                    self.play_track_now(tr);
+                }
+            }
         }
     }
 
@@ -4857,31 +5903,8 @@ impl KordwinUi {
             });
     }
 
-    /// Tonal card: pure surface-container elevation (no shadow, no border).
-    fn themed_card<R>(
-        &mut self,
-        ui: &mut egui::Ui,
-        width: Option<f32>,
-        add: impl FnOnce(&mut Self, &mut egui::Ui) -> R,
-    ) -> R {
-        let roles = roles_ctx(ui.ctx());
-        let frame = egui::Frame::new()
-            .fill(roles.surface_container_low)
-            .stroke(egui::Stroke::NONE)
-            .corner_radius(26)
-            .inner_margin(18.0);
-        let res = frame.show(ui, |ui| {
-            if let Some(w) = width {
-                ui.set_width(w);
-            }
-            add(self, ui)
-        });
-        res.inner
-    }
-
-    /// Right-side queue drawer (list + jump).
-    fn render_queue_drawer(&mut self, ctx: &egui::Context) {
-        // M3E Spatial Spring drives drawer width; ReducesMotion snaps to end state.
+    /// Right-side queue drawer (M3E card rows + jump; width driven by Spatial Spring).
+    fn render_queue_drawer(&mut self, ctx: &egui::Context, top: f32) {
         let tq = kordwin_ui_kit::motion::spring_value(
             ctx,
             egui::Id::new("kordwin_queue_drawer"),
@@ -4894,129 +5917,175 @@ impl KordwinUi {
             return;
         }
         let roles = roles_ctx(ctx);
-        egui::SidePanel::right("queue_drawer")
-            .exact_width((260.0 * tq).max(1.0))
-            .frame(
+        let reduced = self.theme.reduced_motion;
+        let (items, cur) = {
+            let core = self.player.core();
+            (core.queue.items.clone(), core.queue.pos)
+        };
+        let mut jump: Option<usize> = None;
+        let mut close = false;
+        let screen = ctx.screen_rect();
+        let panel_w = (280.0 * tq).max(1.0);
+        let origin = egui::pos2(0.0, top);
+        egui::Area::new(egui::Id::new("queue_drawer_overlay"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(origin)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let full = egui::Rect::from_min_max(origin, screen.max);
+                let scrim = kordwin_ui_kit::components::common::with_alpha(roles.scrim, tq * 0.36);
+                let scrim_resp = ui.interact(
+                    full,
+                    egui::Id::new("queue_drawer_scrim"),
+                    egui::Sense::click(),
+                );
+                ui.painter().rect_filled(full, 0.0, scrim);
+                if scrim_resp.clicked() {
+                    close = true;
+                }
+                let panel = egui::Rect::from_min_max(
+                    egui::pos2(screen.max.x - panel_w, origin.y),
+                    screen.max,
+                );
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(panel)
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                child.set_clip_rect(panel);
                 egui::Frame::new()
                     .fill(roles.surface_container_low)
-                    .inner_margin(egui::Margin::symmetric(14, 16)),
-            )
-            .show(ctx, |ui| {
-                ui.heading(t(Key::QueueDrawerTitle));
-                ui.add_space(6.0);
-                let (items, cur) = {
-                    let core = self.player.core();
-                    (core.queue.items.clone(), core.queue.pos)
-                };
-                if items.is_empty() {
-                    ui.label(t(Key::QueueEmpty));
-                    return;
-                }
-                egui::ScrollArea::vertical()
-                    .id_salt("queue_drawer_list")
-                    .show_rows(ui, 24.0, items.len(), |ui, range| {
-                        for i in range {
-                            let it = &items[i];
-                            let marker = if Some(i) == cur { "▶ " } else { "" };
-                            let label = format!("{marker}{} · {}", it.title, it.artists);
-                            if ui.button(label).clicked() {
-                                let _ = self.player.handle_op(QueueOp::Play { index: Some(i) });
-                            }
+                    .corner_radius(egui::CornerRadius {
+                        nw: 24,
+                        sw: 24,
+                        ne: 0,
+                        se: 0,
+                    })
+                    .inner_margin(egui::Margin::symmetric(14, 16))
+                    .show(&mut child, |ui| {
+                        ui.set_min_size(panel.size());
+                        ui.label(
+                            egui::RichText::new(t(Key::QueueDrawerTitle))
+                                .font(font_id(TypeRole::TitleLarge, true))
+                                .color(roles.on_surface),
+                        );
+                        ui.add_space(6.0);
+                        if items.is_empty() {
+                            StateBlock::empty(t(Key::PlaybackEmptyTitle), t(Key::QueueEmpty))
+                                .show(ui, |_| {});
+                            return;
                         }
+                        let width = ui.available_width().max(200.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("queue_drawer_list")
+                            .show_rows(ui, 46.0, items.len(), |ui, range| {
+                                for i in range {
+                                    let it = &items[i];
+                                    let selected = Some(i) == cur;
+                                    let marker = if selected { "▶ " } else { "" };
+                                    let label = format!("{marker}{} · {}", it.title, it.artists);
+                                    let resp = card(
+                                        ui,
+                                        egui::Id::new(("queue_drawer_row", i)),
+                                        egui::vec2(width, 54.0),
+                                        selected,
+                                        reduced,
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new(label)
+                                                    .font(font_id(TypeRole::LabelLarge, selected))
+                                                    .color(if selected {
+                                                        roles.on_secondary_container
+                                                    } else {
+                                                        roles.on_surface
+                                                    }),
+                                            );
+                                        },
+                                    );
+                                    if Self::activated(ui, &resp) {
+                                        jump = Some(i);
+                                    }
+                                }
+                            });
                     });
             });
-    }
-
-    /// Immersive now-playing page (P4-B; M3E visual migration lands in R2/R3):
-    /// 544 cover (cover LRU) + tonal background + lyrics card (text scroll, hidden when unavailable) +
-    /// queue + controls; three states: loading / playing / failure.
-    /// Title / progress / transport buttons block of the immersive player.
-    fn now_playing_info_ui(&mut self, ui: &mut egui::Ui, current: Option<&TrackRef>) {
-        if let Some(track) = current {
-            ui.label(
-                egui::RichText::new(&track.title)
-                    .size(24.0)
-                    .strong()
-                    .color(roles_ctx(ui.ctx()).on_surface),
-            );
-            ui.label(
-                egui::RichText::new(&track.artists)
-                    .size(14.0)
-                    .color(roles_ctx(ui.ctx()).on_surface_variant),
-            );
+        if close {
+            self.queue_open = false;
         }
-        ui.add_space(10.0);
-        let dur = current.and_then(|t| t.duration_secs.map(f64::from));
-        let (p, d) = self.player.backend_position_dur(dur);
-        ui.add(
-            egui::ProgressBar::new(if d > 0.0 {
-                ((p / d).clamp(0.0, 1.0)) as f32
-            } else {
-                0.0
-            })
-            .text(format!("{} / {}", fmt_secs(p), fmt_secs(d))),
-        );
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if ui.button(t(Key::PlayerPrev)).clicked() {
-                let _ = self.player.handle_op(QueueOp::Prev);
-            }
-            if ui.button(t(Key::PlayerPlayPause)).clicked() {
-                let _ = self.player.handle_op(QueueOp::PlayPause);
-            }
-            if ui.button(t(Key::PlayerNext)).clicked() {
-                let _ = self.player.handle_op(QueueOp::Next);
-            }
-            let st = self.player.state();
-            let st_label = match st {
-                QueueState::Paused => t(Key::PlaybackStatePaused),
-                QueueState::Playing => t(Key::PlaybackStatePlaying),
-                _ => "",
-            };
-            ui.label(
-                egui::RichText::new(st_label)
-                    .size(12.0)
-                    .color(roles_ctx(ui.ctx()).on_surface),
-            );
-        });
+        if let Some(i) = jump {
+            let _ = self.player.handle_op(QueueOp::Play { index: Some(i) });
+        }
     }
 
+    /// Immersive M3E now-playing page: tonal dynamic background, 544 cover,
+    /// Emphasized typography, large Wavy Progress, repeat/shuffle ButtonGroup,
+    /// volume, favorite/add-to-queue, lyrics card (current line highlight +
+    /// Spatial Spring scroll) and queue list. Three states: idle/loading/error/playing.
     fn render_now_playing(&mut self, ui: &mut egui::Ui) {
+        let reduced = self.theme.reduced_motion;
+        let roles = roles_ctx(ui.ctx());
         ui.horizontal(|ui| {
-            if ui.button(t(Key::NowPlayingBack)).clicked() && !self.state.back() {
+            let back = m3e_btn(
+                ui,
+                "np_back",
+                t(Key::NowPlayingBack),
+                Some(Icon::Prev),
+                ButtonKind::Text,
+                false,
+                true,
+            );
+            if Self::activated(ui, &back) && !self.state.back() {
                 self.state.navigate(Route::Home);
             }
-            ui.heading(t(Key::PageNowPlayingTitle));
+            ui.label(
+                egui::RichText::new(t(Key::PageNowPlayingTitle))
+                    .font(font_id(TypeRole::HeadlineMedium, true))
+                    .color(roles.on_surface),
+            );
         });
-        ui.add_space(10.0);
+        ui.add_space(8.0);
         let core = self.player.core().clone();
         let state = core.state;
         let current = core.queue.current().cloned();
 
         match state {
             QueueState::Idle | QueueState::Stopped => {
-                self.themed_card(ui, None, |_, ui| {
+                surface_frame(ui.ctx()).show(ui, |ui| {
                     StateBlock::empty(t(Key::PlaybackEmptyTitle), t(Key::NowPlayingEmptyHint))
                         .body(ui, |_| {});
                 });
             }
             QueueState::Loading | QueueState::Buffering => {
-                self.themed_card(ui, None, |this, ui| {
-                    kordwin_ui_kit::widgets::loading_body(ui, t(Key::PlaybackLoading));
-                    if let Some(track) = &current {
+                surface_frame(ui.ctx()).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.vertical_centered(|ui| {
+                        loading_indicator(ui, egui::Id::new("np_loading_morph"), 56.0, reduced);
                         ui.add_space(8.0);
-                        this.cover_ui(ui, track.thumb_url.as_deref(), ThumbSize::W544, 300.0);
-                        ui.heading(&track.title);
                         ui.label(
-                            egui::RichText::new(&track.artists)
-                                .color(roles_ctx(ui.ctx()).on_surface_variant),
+                            egui::RichText::new(t(Key::PlaybackLoading))
+                                .font(font_id(TypeRole::TitleMedium, true))
+                                .color(roles.on_surface),
                         );
-                    }
+                        if let Some(track) = &current {
+                            ui.add_space(8.0);
+                            self.cover_ui(ui, track.thumb_url.as_deref(), ThumbSize::W544, 260.0);
+                            ui.label(
+                                egui::RichText::new(&track.title)
+                                    .font(font_id(TypeRole::TitleLarge, true))
+                                    .color(roles.on_surface),
+                            );
+                            ui.label(
+                                egui::RichText::new(&track.artists)
+                                    .font(font_id(TypeRole::BodyMedium, false))
+                                    .color(roles.on_surface_variant),
+                            );
+                        }
+                    });
                 });
             }
             QueueState::Error => {
                 let detail_err = core.last_error().map(|s| s.to_string());
-                self.themed_card(ui, None, |this, ui| {
+                surface_frame(ui.ctx()).show(ui, |ui| {
                     let block = StateBlock {
                         title: t(Key::PlaybackFailedTitle),
                         body: t(Key::PlaybackFailedHint),
@@ -5027,44 +6096,77 @@ impl KordwinUi {
                     let (mut retry, mut open_settings) = (false, false);
                     block.body(ui, |ui| {
                         ui.horizontal(|ui| {
-                            if ui.button(t(Key::PlaybackRetry)).clicked() {
+                            let r = m3e_btn(
+                                ui,
+                                "np_retry",
+                                t(Key::PlaybackRetry),
+                                Some(Icon::Play),
+                                ButtonKind::Filled,
+                                false,
+                                true,
+                            );
+                            if Self::activated(ui, &r) {
                                 retry = true;
                             }
-                            if ui.button(t(Key::PlaybackOpenNetSettings)).clicked() {
+                            let s = m3e_btn(
+                                ui,
+                                "np_open_net",
+                                t(Key::PlaybackOpenNetSettings),
+                                Some(Icon::Settings),
+                                ButtonKind::Outlined,
+                                false,
+                                true,
+                            );
+                            if Self::activated(ui, &s) {
                                 open_settings = true;
                             }
                         });
                     });
                     if retry {
-                        let _ = this.player.core_mut().retry();
-                        this.push_backend_started();
+                        let _ = self.player.core_mut().retry();
+                        self.push_backend_started();
                     }
                     if open_settings {
-                        this.state.navigate(Route::Settings(SettingsTab::Network));
+                        self.state.navigate(Route::Settings(SettingsTab::Network));
                     }
                 });
             }
             QueueState::Playing | QueueState::Paused => {
-                // P4-D: vertical scroll + adaptive cover so short/narrow logical
-                // viewports (e.g. 1920×1080 @ 200% → 960×540pt) keep transport
-                // controls reachable without overflowing.
+                let playing = state == QueueState::Playing;
+                let dur = current
+                    .as_ref()
+                    .and_then(|t| t.duration_secs.map(f64::from));
+                let (pos, dur) = self.player.backend_position_dur(dur);
+                let frac = if dur > 0.0 {
+                    (pos / dur).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
                 egui::ScrollArea::vertical()
                     .id_salt("now_playing_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let narrow = ui.available_width() < 760.0;
+                        let compact = ui.available_width() < 760.0;
+                        let narrow = ui.available_width() < 560.0;
+                        let short_viewport = ui.ctx().screen_rect().height() < 700.0;
                         let avail_h = ui.available_height();
-                        let cover = if avail_h < 420.0 {
+                        let cover = if short_viewport && compact {
+                            88.0
+                        } else if short_viewport {
+                            120.0
+                        } else if compact && !narrow {
+                            140.0
+                        } else if avail_h < 420.0 {
                             160.0
                         } else if avail_h < 560.0 {
                             220.0
                         } else {
                             300.0
                         };
-                        self.themed_card(ui, None, |this, ui| {
+                        surface_frame(ui.ctx()).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
                             let draw_cover = |this: &mut Self, ui: &mut egui::Ui| {
                                 if let Some(track) = &current {
-                                    // 544 cover through the cover LRU.
                                     this.cover_ui(
                                         ui,
                                         track.thumb_url.as_deref(),
@@ -5073,59 +6175,375 @@ impl KordwinUi {
                                     );
                                 }
                             };
-                            if narrow {
-                                // Keep the cover a square (placeholder frames would
-                                // otherwise stretch to the card width in a vertical UI).
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(cover, cover),
-                                    egui::Layout::left_to_right(egui::Align::Min),
-                                    |ui| {
-                                        draw_cover(this, ui);
-                                    },
-                                );
-                                ui.add_space(8.0);
-                                this.now_playing_info_ui(ui, current.as_ref());
-                            } else {
-                                ui.horizontal_top(|ui| {
-                                    draw_cover(this, ui);
-                                    ui.add_space(8.0);
-                                    ui.vertical(|ui| {
-                                        this.now_playing_info_ui(ui, current.as_ref());
-                                    });
-                                });
-                            }
-                            // Lyrics card: pure-text scroll; hidden entirely when unavailable
-                            // (no dead buttons / placeholder entries).
-                            let show_lyrics = this.lyrics_loading || this.lyrics.is_some();
-                            if show_lyrics {
-                                this.themed_card(ui, None, |this2, ui| {
+                            let draw_info = |this: &mut Self, ui: &mut egui::Ui| {
+                                if let Some(track) = &current {
                                     ui.label(
-                                        egui::RichText::new(t(Key::LyricsTitle))
-                                            .strong()
-                                            .size(14.0),
+                                        egui::RichText::new(&track.title)
+                                            .font(font_id(TypeRole::DisplaySmall, true))
+                                            .color(roles.on_surface),
                                     );
-                                    ui.add_space(4.0);
-                                    if this2.lyrics_loading {
-                                        ui.label(
-                                            egui::RichText::new(t(Key::LyricsLoading))
-                                                .size(12.0)
-                                                .color(roles_ctx(ui.ctx()).on_surface_variant),
-                                        );
-                                    } else if let Some(text) = this2.lyrics.clone() {
-                                        egui::ScrollArea::vertical()
-                                            .id_salt("now_playing_lyrics")
-                                            .max_height(180.0)
-                                            .show(ui, |ui| {
-                                                ui.label(egui::RichText::new(text).size(13.0));
-                                            });
+                                    ui.label(
+                                        egui::RichText::new(&track.artists)
+                                            .font(font_id(TypeRole::TitleMedium, false))
+                                            .color(roles.on_surface_variant),
+                                    );
+                                }
+                                ui.add_space(6.0);
+                                let wave_w = ui.available_width().clamp(240.0, 620.0);
+                                if let Some(v) = wavy_progress(
+                                    ui,
+                                    egui::Id::new("np_wavy_big"),
+                                    frac,
+                                    playing,
+                                    reduced,
+                                    wave_w,
+                                    Some(dur),
+                                ) {
+                                    if dur > 0.0 {
+                                        let _ =
+                                            this.player.handle_op(QueueOp::Seek(v as f64 * dur));
+                                    }
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(fmt_secs(pos))
+                                            .font(font_id(TypeRole::LabelSmall, false))
+                                            .color(roles.on_surface_variant),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(format!("/ {}", fmt_secs(dur)))
+                                            .font(font_id(TypeRole::LabelSmall, false))
+                                            .color(roles.on_surface_variant),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} · {}",
+                                            t(Key::NowPlayingQuality),
+                                            t(Key::PlaybackQualityAuto)
+                                        ))
+                                        .font(font_id(TypeRole::LabelSmall, false))
+                                        .color(roles.on_surface_variant),
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    let prev_id = egui::Id::new("np_prev");
+                                    let prev = icon_button(
+                                        ui,
+                                        prev_id,
+                                        Icon::Prev,
+                                        false,
+                                        true,
+                                        reduced,
+                                        48.0,
+                                    );
+                                    Self::nav_labeled(ui, &prev, t(Key::PlayerPrev), true);
+                                    if Self::activated(ui, &prev) {
+                                        let _ = this.player.handle_op(QueueOp::Prev);
+                                    }
+                                    let (pp_icon, pp_label) = if playing {
+                                        (Icon::Pause, "⏸")
+                                    } else {
+                                        (Icon::Play, "▶")
+                                    };
+                                    let pp_id = egui::Id::new("np_play_pause");
+                                    let pp =
+                                        icon_button(ui, pp_id, pp_icon, true, true, reduced, 60.0);
+                                    Self::nav_labeled(ui, &pp, t(Key::PlayerPlayPause), true);
+                                    let _ = pp_label;
+                                    if Self::activated(ui, &pp) {
+                                        let _ = this.player.handle_op(QueueOp::PlayPause);
+                                    }
+                                    let next_id = egui::Id::new("np_next");
+                                    let next = icon_button(
+                                        ui,
+                                        next_id,
+                                        Icon::Next,
+                                        false,
+                                        true,
+                                        reduced,
+                                        48.0,
+                                    );
+                                    Self::nav_labeled(ui, &next, t(Key::PlayerNext), true);
+                                    if Self::activated(ui, &next) {
+                                        let _ = this.player.handle_op(QueueOp::Next);
                                     }
                                 });
+                                ui.add_space(6.0);
+                                // Repeat mode ButtonGroup + shuffle toggle.
+                                ui.horizontal_wrapped(|ui| {
+                                    let repeat_labels = [
+                                        t(Key::PlaybackRepeatOff),
+                                        t(Key::PlaybackRepeatAll),
+                                        t(Key::PlaybackRepeatOne),
+                                    ];
+                                    let mut rsel = match core.queue.repeat {
+                                        kordwin_engine::queue::RepeatMode::Off => 0,
+                                        kordwin_engine::queue::RepeatMode::All => 1,
+                                        kordwin_engine::queue::RepeatMode::One => 2,
+                                    };
+                                    if button_group(
+                                        ui,
+                                        egui::Id::new("np_repeat_group"),
+                                        &repeat_labels,
+                                        &mut rsel,
+                                        reduced,
+                                    ) {
+                                        let mode = match rsel {
+                                            1 => kordwin_engine::queue::RepeatMode::All,
+                                            2 => kordwin_engine::queue::RepeatMode::One,
+                                            _ => kordwin_engine::queue::RepeatMode::Off,
+                                        };
+                                        let _ = this.player.handle_op(QueueOp::Repeat(mode));
+                                    }
+                                    let mut shuf = core.queue.shuffle;
+                                    if m3e_toggle(
+                                        ui,
+                                        "np_shuffle",
+                                        t(Key::PlaybackShuffleLabel),
+                                        &mut shuf,
+                                        true,
+                                    ) {
+                                        let _ = this.player.handle_op(QueueOp::Shuffle(shuf));
+                                    }
+                                });
+                                // Volume + mute + favourite + add to queue.
+                                ui.horizontal_wrapped(|ui| {
+                                    let mut vol = this.player.core().volume.clamp(0.0, 1.0);
+                                    let mute_lbl = if this.muted {
+                                        t(Key::NowPlayingUnmute)
+                                    } else {
+                                        t(Key::NowPlayingMute)
+                                    };
+                                    let vol_btn = m3e_btn(
+                                        ui,
+                                        "np_volume_toggle",
+                                        t(Key::NowPlayingVolume),
+                                        Some(Icon::Volume),
+                                        ButtonKind::Text,
+                                        false,
+                                        true,
+                                    );
+                                    let _ = vol_btn;
+                                    let mute = m3e_btn(
+                                        ui,
+                                        "np_mute",
+                                        mute_lbl,
+                                        Some(if this.muted {
+                                            Icon::Volume
+                                        } else {
+                                            Icon::Check
+                                        }),
+                                        ButtonKind::Text,
+                                        this.muted,
+                                        true,
+                                    );
+                                    if Self::activated(ui, &mute) {
+                                        this.muted = !this.muted;
+                                        if this.muted {
+                                            this.last_volume = vol.max(0.05);
+                                            this.player.core_mut().volume = 0.0;
+                                        } else {
+                                            this.player.core_mut().volume = this.last_volume;
+                                        }
+                                    }
+                                    let vol_w = (ui.available_width() - 190.0).clamp(80.0, 180.0);
+                                    if m3e_slider(
+                                        ui,
+                                        egui::Id::new("np_volume_slider"),
+                                        &mut vol,
+                                        vol_w,
+                                        reduced,
+                                    ) {
+                                        this.player.core_mut().volume = vol;
+                                        if vol > 0.0 {
+                                            this.muted = false;
+                                            this.last_volume = vol;
+                                        }
+                                    }
+                                    let fav_id = current
+                                        .as_ref()
+                                        .map(|t| t.video_id.clone())
+                                        .unwrap_or_default();
+                                    let is_fav = this.favorite_ids.contains(&fav_id);
+                                    let fav = m3e_btn(
+                                        ui,
+                                        "np_fav",
+                                        t(Key::NowPlayingFavorite),
+                                        Some(Icon::Heart),
+                                        if is_fav {
+                                            ButtonKind::Tonal
+                                        } else {
+                                            ButtonKind::Outlined
+                                        },
+                                        is_fav,
+                                        !fav_id.is_empty(),
+                                    );
+                                    if Self::activated(ui, &fav) {
+                                        if is_fav {
+                                            this.favorite_ids.remove(&fav_id);
+                                        } else {
+                                            this.favorite_ids.insert(fav_id);
+                                        }
+                                    }
+                                    let addq = m3e_btn(
+                                        ui,
+                                        "np_add_queue",
+                                        t(Key::AddToQueue),
+                                        Some(Icon::Plus),
+                                        ButtonKind::Outlined,
+                                        false,
+                                        current.is_some(),
+                                    );
+                                    if Self::activated(ui, &addq) {
+                                        if let Some(track) = current.clone() {
+                                            let _ = this
+                                                .player
+                                                .handle_op(QueueOp::Enqueue(vec![track]));
+                                        }
+                                    }
+                                });
+                            };
+                            let draw_lyrics = |this: &mut Self, ui: &mut egui::Ui| {
+                                if this.lyrics_loading || this.lyrics.is_some() {
+                                    surface_frame(ui.ctx()).show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.label(
+                                            egui::RichText::new(t(Key::LyricsTitle))
+                                                .font(font_id(TypeRole::TitleMedium, true))
+                                                .color(roles.on_surface),
+                                        );
+                                        ui.add_space(4.0);
+                                        if this.lyrics_loading {
+                                            loading_indicator(
+                                                ui,
+                                                egui::Id::new("lyrics_morph"),
+                                                28.0,
+                                                reduced,
+                                            );
+                                        } else if let Some(text) = this.lyrics.clone() {
+                                            let lines: Vec<&str> = text
+                                                .lines()
+                                                .filter(|l| !l.trim().is_empty())
+                                                .collect();
+                                            if lines.is_empty() {
+                                                ui.label(
+                                                    egui::RichText::new(t(Key::LyricsEmptyHint))
+                                                        .font(font_id(TypeRole::BodySmall, false))
+                                                        .color(roles.on_surface_variant),
+                                                );
+                                            } else {
+                                                let cur_idx = ((frac * lines.len() as f32)
+                                                    as usize)
+                                                    .min(lines.len() - 1);
+                                                let target =
+                                                    (cur_idx as f32 * 28.0 - 40.0).max(0.0);
+                                                let offset = kordwin_ui_kit::motion::spring_value(
+                                                    ui.ctx(),
+                                                    egui::Id::new("np_lyrics_scroll"),
+                                                    target,
+                                                    kordwin_ui_kit::motion::MotionScheme::EXPRESSIVE
+                                                        .spatial,
+                                                    reduced,
+                                                );
+                                                egui::ScrollArea::vertical()
+                                                    .id_salt("now_playing_lyrics")
+                                                    .max_height(200.0)
+                                                    .vertical_scroll_offset(offset.max(0.0))
+                                                    .show(ui, |ui| {
+                                                        for (i, line) in lines.iter().enumerate() {
+                                                            let active = i == cur_idx;
+                                                            ui.label(
+                                                                egui::RichText::new(*line)
+                                                                    .font(font_id(
+                                                                        if active {
+                                                                            TypeRole::TitleSmall
+                                                                        } else {
+                                                                            TypeRole::BodyMedium
+                                                                        },
+                                                                        active,
+                                                                    ))
+                                                                    .color(if active {
+                                                                        roles.primary
+                                                                    } else {
+                                                                        roles.on_surface_variant
+                                                                    }),
+                                                            );
+                                                        }
+                                                    });
+                                            }
+                                        }
+                                    });
+                                }
+                            };
+                            if short_viewport && compact {
+                                let total_w = ui.available_width();
+                                let left_w = (total_w * 0.58).clamp(300.0, 420.0);
+                                let right_w = (total_w - left_w - 12.0).max(160.0);
+                                let info_w = (left_w - cover - 8.0).max(280.0);
+                                let col_h = 340.0;
+                                ui.horizontal_top(|ui| {
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(left_w, col_h),
+                                        egui::Layout::top_down(egui::Align::Min),
+                                        |ui| {
+                                            ui.set_width(left_w);
+                                            ui.horizontal_top(|ui| {
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(cover, cover),
+                                                    egui::Layout::left_to_right(egui::Align::Min),
+                                                    |ui| draw_cover(self, ui),
+                                                );
+                                                ui.add_space(8.0);
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(info_w, col_h),
+                                                    egui::Layout::top_down(egui::Align::Min),
+                                                    |ui| {
+                                                        ui.set_width(info_w);
+                                                        draw_info(self, ui);
+                                                    },
+                                                );
+                                            });
+                                        },
+                                    );
+                                    ui.add_space(12.0);
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(right_w, col_h),
+                                        egui::Layout::top_down(egui::Align::Min),
+                                        |ui| {
+                                            ui.set_width(right_w);
+                                            draw_lyrics(self, ui);
+                                            ui.add_space(8.0);
+                                            surface_frame(ui.ctx()).show(ui, |ui| {
+                                                ui.set_min_width(ui.available_width());
+                                                self.now_playing_queue_ui(ui);
+                                            });
+                                        },
+                                    );
+                                });
+                            } else {
+                                if narrow {
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(cover, cover),
+                                        egui::Layout::left_to_right(egui::Align::Min),
+                                        |ui| draw_cover(self, ui),
+                                    );
+                                    ui.add_space(8.0);
+                                    draw_info(self, ui);
+                                } else {
+                                    ui.horizontal_top(|ui| {
+                                        draw_cover(self, ui);
+                                        ui.add_space(12.0);
+                                        ui.vertical(|ui| draw_info(self, ui));
+                                    });
+                                }
+                                draw_lyrics(self, ui);
                                 ui.add_space(8.0);
+                                surface_frame(ui.ctx()).show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    self.now_playing_queue_ui(ui);
+                                });
                             }
-                            // Queue merged into the immersive page.
-                            this.themed_card(ui, None, |this2, ui| {
-                                this2.now_playing_queue_ui(ui);
-                            });
                         });
                     });
             }
@@ -5134,34 +6552,64 @@ impl KordwinUi {
 
     /// Queue list used by the immersive page (current track marked with ▶).
     fn now_playing_queue_ui(&mut self, ui: &mut egui::Ui) {
+        let reduced = self.theme.reduced_motion;
+        let roles = roles_ctx(ui.ctx());
         let (items, cur) = {
             let core = self.player.core();
             (core.queue.items.clone(), core.queue.pos)
         };
         ui.label(
             egui::RichText::new(t(Key::QueueDrawerTitle))
-                .strong()
-                .size(14.0),
+                .font(font_id(TypeRole::TitleLarge, true))
+                .color(roles.on_surface),
         );
         ui.add_space(4.0);
         if items.is_empty() {
             ui.label(
                 egui::RichText::new(t(Key::NowPlayingQueueEmpty))
-                    .size(12.0)
-                    .color(roles_ctx(ui.ctx()).on_surface_variant),
+                    .font(font_id(TypeRole::BodySmall, false))
+                    .color(roles.on_surface_variant),
             );
             return;
         }
         let mut jump: Option<usize> = None;
+        let width = ui.available_width().max(120.0);
         egui::ScrollArea::vertical()
             .id_salt("np_queue_list")
-            .max_height(280.0)
-            .show(ui, |ui| {
-                for (i, it) in items.iter().enumerate() {
+            .max_height(260.0)
+            .show_rows(ui, 46.0, items.len(), |ui, range| {
+                for i in range {
+                    let it = &items[i];
                     let selected = Some(i) == cur;
                     let marker = if selected { "▶ " } else { "" };
                     let label = format!("{marker}{} · {}", it.title, it.artists);
-                    if ui.selectable_label(selected, label).clicked() {
+                    let mut row_clicked = false;
+                    let resp = card(
+                        ui,
+                        egui::Id::new(("np_queue_row", i)),
+                        egui::vec2(width, 44.0),
+                        selected,
+                        reduced,
+                        |ui| {
+                            let lr = ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(label)
+                                        .font(font_id(TypeRole::LabelLarge, selected))
+                                        .color(if selected {
+                                            roles.on_secondary_container
+                                        } else {
+                                            roles.on_surface
+                                        }),
+                                )
+                                .truncate()
+                                .sense(egui::Sense::click()),
+                            );
+                            if Self::activated(ui, &lr) {
+                                row_clicked = true;
+                            }
+                        },
+                    );
+                    if row_clicked || Self::activated(ui, &resp) {
                         jump = Some(i);
                     }
                 }
@@ -5227,6 +6675,16 @@ impl KordwinUi {
     }
 }
 
+/// Convert a catalog track item into a playable queue reference.
+fn track_ref_from_item(item: &TrackItem) -> Option<TrackRef> {
+    let vid = item.video_id.clone()?;
+    let thumb = item.best_thumbnail().map(|t| t.url.clone());
+    Some(
+        TrackRef::new(&vid, &item.title, &item.subtitle_text(), item.duration_secs)
+            .with_thumb(thumb),
+    )
+}
+
 fn placeholder_box(ui: &mut egui::Ui, dim: f32) {
     egui::Frame::new()
         .fill(roles_ctx(ui.ctx()).surface_container)
@@ -5253,6 +6711,243 @@ fn fmt_secs(secs: f64) -> String {
 }
 
 /// Multi-line demo lyrics (longer than the Lyrics card, to prove scroll).
+const DEMO_COVER_BASE: &str = "https://kordwin.invalid/demo-cover-gradient";
+
+fn demo_thumbnails() -> Vec<ytm_api::Thumbnail> {
+    vec![ytm_api::Thumbnail {
+        url: DEMO_COVER_BASE.to_string(),
+        width: Some(544),
+        height: Some(544),
+    }]
+}
+
+fn demo_track_item(
+    id: &str,
+    title: &str,
+    artists: &str,
+    duration_secs: u32,
+    page_type: &str,
+) -> TrackItem {
+    TrackItem {
+        video_id: Some(id.to_string()),
+        browse_id: None,
+        title: title.to_string(),
+        artists: vec![artists.to_string()],
+        album: None,
+        duration_secs: Some(duration_secs),
+        thumbnails: demo_thumbnails(),
+        page_type: Some(page_type.to_string()),
+        subtitle: None,
+        plays_text: None,
+    }
+}
+
+fn demo_home_page() -> HomePage {
+    let tracks = [
+        ("夜航星图", "Kordwin 演示", 214),
+        ("玻璃海", "Kordwin 演示", 187),
+        ("石墨晨光", "Kordwin 演示", 241),
+        ("潮汐电台", "夜行频道", 198),
+        ("极光信笺", "夜行频道", 226),
+        ("城市回声", "Kordwin 演示", 205),
+    ];
+    let items: Vec<TrackItem> = tracks
+        .iter()
+        .enumerate()
+        .map(|(i, (title, artist, dur))| {
+            demo_track_item(&format!("demo-home-{i}"), title, artist, *dur, "song")
+        })
+        .collect();
+    let featured = items[..3].to_vec();
+    HomePage {
+        sections: vec![
+            ytm_api::HomeSection {
+                title: "为你推荐".to_string(),
+                shelf_kind: ytm_api::ShelfKind::Carousel,
+                items: featured,
+            },
+            ytm_api::HomeSection {
+                title: "最近播放".to_string(),
+                shelf_kind: ytm_api::ShelfKind::Grid,
+                items,
+            },
+        ],
+        skipped_renderers: 0,
+    }
+}
+
+fn demo_explore_page() -> HomePage {
+    let moods: Vec<TrackItem> = [
+        "流行", "爵士", "电子", "独立", "摇滚", "民谣", "R&B", "古典",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, name)| {
+        let mut it = demo_track_item(&format!("demo-mood-{i}"), name, "探索分类", 0, "playlist");
+        it.browse_id = Some(format!("mood-{i}"));
+        it.subtitle = Some("歌单".to_string());
+        it
+    })
+    .collect();
+    let new_tracks: Vec<TrackItem> = [
+        ("新作一：微光", "探索艺人"),
+        ("新作二：远岸", "探索艺人"),
+        ("新作三：雨幕", "探索艺人"),
+        ("新作四：潮声", "探索艺人"),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, (title, artist))| {
+        demo_track_item(
+            &format!("demo-new-{i}"),
+            title,
+            artist,
+            180 + i as u32 * 17,
+            "song",
+        )
+    })
+    .collect();
+    HomePage {
+        sections: vec![
+            ytm_api::HomeSection {
+                title: "心情与场景".to_string(),
+                shelf_kind: ytm_api::ShelfKind::Grid,
+                items: moods,
+            },
+            ytm_api::HomeSection {
+                title: "新发行".to_string(),
+                shelf_kind: ytm_api::ShelfKind::Carousel,
+                items: new_tracks,
+            },
+        ],
+        skipped_renderers: 0,
+    }
+}
+
+fn demo_search_results() -> SearchResults {
+    let rows = [
+        ("夜航星图", "Kordwin 演示", 214),
+        ("夜航星图（现场版）", "Kordwin 演示", 236),
+        ("玻璃海", "Kordwin 演示", 187),
+        ("石墨晨光", "夜行频道", 241),
+    ];
+    let songs: Vec<TrackItem> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, (title, artist, dur))| {
+            demo_track_item(&format!("demo-search-{i}"), title, artist, *dur, "song")
+        })
+        .collect();
+    let album = demo_track_item("demo-search-album", "星图纪事", "Kordwin 演示", 0, "album");
+    SearchResults {
+        songs,
+        videos: Vec::new(),
+        albums: vec![album],
+        artists: vec![demo_track_item(
+            "demo-search-artist",
+            "Kordwin 演示",
+            "艺人",
+            0,
+            "artist",
+        )],
+        playlists: Vec::new(),
+        top_result: None,
+        skipped_unknown: 0,
+    }
+}
+
+fn demo_library_page() -> LibraryPage {
+    let playlists: Vec<TrackItem> = [
+        ("深夜巡航", "私人歌单 · 18 首"),
+        ("晨间清醒", "私人歌单 · 24 首"),
+        ("周末公路", "私人歌单 · 12 首"),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, (title, sub))| {
+        let mut it = demo_track_item(
+            &format!("demo-pl-{i}"),
+            title,
+            "Kordwin 演示",
+            0,
+            "playlist",
+        );
+        it.browse_id = Some(format!("demo-playlist-{i}"));
+        it.subtitle = Some((*sub).to_string());
+        it
+    })
+    .collect();
+    let liked: Vec<TrackItem> = [
+        ("夜航星图", "Kordwin 演示", 214),
+        ("玻璃海", "Kordwin 演示", 187),
+        ("石墨晨光", "夜行频道", 241),
+        ("潮汐电台", "夜行频道", 198),
+        ("极光信笺", "夜行频道", 226),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, (title, artist, dur))| {
+        demo_track_item(&format!("demo-liked-{i}"), title, artist, *dur, "song")
+    })
+    .collect();
+    LibraryPage {
+        playlists,
+        liked_songs: liked,
+        skipped_renderers: 0,
+    }
+}
+
+fn demo_detail_tracks() -> Vec<TrackItem> {
+    [
+        ("夜航星图", "Kordwin 演示", 214),
+        ("玻璃海", "Kordwin 演示", 187),
+        ("石墨晨光", "Kordwin 演示", 241),
+        ("潮汐电台", "夜行频道", 198),
+        ("极光信笺", "夜行频道", 226),
+        ("城市回声", "Kordwin 演示", 205),
+        ("午夜航线", "Kordwin 演示", 192),
+        ("星河渡口", "夜行频道", 233),
+        ("雾中灯塔", "Kordwin 演示", 176),
+        ("漫长告别", "夜行频道", 248),
+        ("海风来信", "Kordwin 演示", 201),
+        ("终点之前", "Kordwin 演示", 219),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, (title, artist, dur))| {
+        demo_track_item(&format!("demo-detail-{i}"), title, artist, *dur, "song")
+    })
+    .collect()
+}
+
+fn demo_playlist_detail() -> PlaylistDetail {
+    let tracks = demo_detail_tracks();
+    PlaylistDetail {
+        browse_id: "demo-playlist".to_string(),
+        title: "深夜巡航".to_string(),
+        subtitle: "Kordwin 演示 · 私人歌单".to_string(),
+        description: Some("适合夜晚工作的低频旋律与合成器氛围。".to_string()),
+        thumbnails: demo_thumbnails(),
+        track_count: tracks.len(),
+        tracks,
+        skipped_renderers: 0,
+    }
+}
+
+fn demo_album_detail() -> AlbumDetail {
+    let tracks = demo_detail_tracks();
+    AlbumDetail {
+        browse_id: "demo-album".to_string(),
+        title: "星图纪事".to_string(),
+        subtitle: "2026 · 录音室专辑".to_string(),
+        artist: "Kordwin 演示".to_string(),
+        thumbnails: demo_thumbnails(),
+        track_count: tracks.len(),
+        tracks,
+        skipped_renderers: 0,
+    }
+}
+
 fn demo_lyrics() -> String {
     let mut out = Vec::new();
     for i in 1..=28 {

@@ -6,6 +6,7 @@
 pub mod button;
 pub mod button_group;
 pub mod common;
+pub mod controls;
 pub mod fab;
 pub mod floating_toolbar;
 pub mod icons;
@@ -16,6 +17,7 @@ pub mod wavy_progress;
 
 pub use button::{card, expressive_button, icon_button, ButtonKind};
 pub use button_group::button_group;
+pub use controls::{m3e_slider, text_field};
 pub use fab::{fab_menu, fab_menu_in, toggle_fab, FabAction};
 pub use floating_toolbar::{floating_toolbar, floating_toolbar_in};
 pub use icons::{paint_icon, Icon};

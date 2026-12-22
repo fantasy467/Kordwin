@@ -30,16 +30,35 @@ pub fn button_group(
     let height = 46.0;
     let pad = 16.0;
     let sel = (*selected).min(options.len() - 1);
-    let natural: Vec<f32> = options
+    let mut natural: Vec<f32> = options
         .iter()
         .map(|o| {
             let g = text_galley(ui, o, TypeRole::LabelLarge, true, roles.on_surface);
             (g.size().x + 38.0).max(76.0)
         })
         .collect();
+    let avail = ui.available_width();
+    let sum: f32 = natural.iter().sum();
+    let tight = sum + pad * 2.0 > avail && avail > 150.0;
+    if tight {
+        let scale = ((avail - pad * 2.0) / sum).clamp(0.62, 1.0);
+        for w in &mut natural {
+            *w = (*w * scale).max(48.0);
+        }
+    }
     let mut widths = Vec::with_capacity(options.len());
     for (i, w) in natural.iter().enumerate() {
-        let target = if i == sel { w * 1.18 + 10.0 } else { *w };
+        let target = if tight {
+            if i == sel {
+                w * 1.06 + 2.0
+            } else {
+                *w
+            }
+        } else if i == sel {
+            w * 1.18 + 10.0
+        } else {
+            *w
+        };
         let animated = spring_value(
             ui.ctx(),
             id.with(("width", i)),

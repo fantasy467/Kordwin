@@ -40,6 +40,13 @@ pub fn split_button(
     let trig_rect = Rect::from_min_max(Pos2::new(rect.max.x - trigger_w, rect.min.y), rect.max);
     let main_resp = ui.interact(main_rect, id.with("main"), Sense::click());
     let trig_resp = ui.interact(trig_rect, id.with("trigger"), Sense::click());
+    main_resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label.to_string())
+    });
+    let trig_label = format!("{label} ▾");
+    trig_resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, trig_label.clone())
+    });
     let open_p = spring01(
         ui,
         id.with("open"),

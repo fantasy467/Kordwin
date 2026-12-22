@@ -37,16 +37,59 @@ impl ThumbSize {
     }
 }
 
-/// Rewrite a thumbnail URL to the requested tier. Googleusercontent URLs end in
-/// an `=wNNN-hNNN...` suffix; other URLs get the tier suffix appended.
+/// True when `tail` (the part after the last `=` in the URL path segment)
+/// looks like a Google image size directive: `w226-h226-l90-rj`, `w60`,
+/// `s576-c-k-c0x00ffffff-no-rj`, `h90`, etc. Query parameters are stripped
+/// before this check so `?sqp=...` is never mistaken for an image suffix.
+fn looks_like_google_size_suffix(tail: &str) -> bool {
+    let bytes = tail.as_bytes();
+    if bytes.len() < 2 {
+        return false;
+    }
+    let first = bytes[0].to_ascii_lowercase();
+    if !matches!(first, b'w' | b's' | b'h') {
+        return false;
+    }
+    if !bytes[1].is_ascii_digit() {
+        return false;
+    }
+    // Only path-safe characters are valid in the size directive; anything
+    // containing a slash or whitespace means this `=` was something else.
+    !tail.contains('/') && !tail.chars().any(|c| c.is_whitespace())
+}
+
+/// Rewrite a thumbnail URL to the requested tier. Googleusercontent URLs end
+/// in an `=wNNN-hNNN...` / `=sNNN-c-k-...` / `=wNNN...` suffix (possibly before
+/// a `?sqp=...` query); that suffix is replaced by the requested tier while
+/// preserving the query. URLs without such a suffix get the tier suffix
+/// appended before the query. Never double-appends a suffix.
 pub fn thumb_url(base: &str, size: ThumbSize) -> String {
-    if let Some(pos) = base.rfind('=') {
-        let tail = &base[pos + 1..];
-        if tail.starts_with("w") && tail.contains("-h") {
-            return format!("{}{}", &base[..pos], size.suffix());
+    let (path, query) = match base.find('?') {
+        Some(i) => (&base[..i], &base[i..]),
+        None => (base, ""),
+    };
+    if let Some(slash) = path.rfind('/') {
+        let seg = &path[slash + 1..];
+        if let Some(eq) = seg.rfind('=') {
+            let tail = &seg[eq + 1..];
+            if looks_like_google_size_suffix(tail) {
+                let prefix_end = slash + 1 + eq;
+                return format!("{}{}{}", &path[..prefix_end], size.suffix(), query);
+            }
         }
     }
-    format!("{}{}", base, size.suffix())
+    format!("{}{}{}", path, size.suffix(), query)
+}
+
+/// Host-only redaction for logs: never includes path, query or credentials.
+pub fn url_host_for_log(url: &str) -> String {
+    let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    host.split(':').next().unwrap_or(host).to_string()
 }
 
 /// Stable sha256 hex cache key for a URL.
@@ -155,23 +198,49 @@ impl ImageCache {
                     self.disk_hits.fetch_add(1, Ordering::Relaxed);
                     return Ok(img);
                 }
+                log::warn!(
+                    "cover decode failed source=disk host={} reason=decode bytes={}",
+                    url_host_for_log(url),
+                    bytes.len()
+                );
             }
             // Stale index row / unreadable file: drop it and fall through to network.
             let _ = self.store.delete_image(url);
         }
 
         // 3) network through Egress (single outbound entry point).
-        let resp = self
-            .egress
-            .get(url)
-            .await
-            .map_err(|_| ImageError::Placeholder)?;
+        let host = url_host_for_log(url);
+        let resp = match self.egress.get(url).await {
+            Ok(resp) => resp,
+            Err(_) => {
+                // Deliberately do not log the raw error/URL: it may contain
+                // proxy endpoints or query parameters.
+                log::warn!("cover fetch failed host={host} reason=network");
+                return Err(ImageError::Placeholder);
+            }
+        };
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
+            log::warn!("cover fetch failed host={host} reason=http status={status}");
             return Err(ImageError::Placeholder);
         }
-        let bytes = resp.bytes().await.map_err(|_| ImageError::Placeholder)?;
-        let img = decode(&bytes).map_err(|_| ImageError::Placeholder)?;
+        let bytes = match resp.bytes().await {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                log::warn!("cover fetch failed host={host} reason=body");
+                return Err(ImageError::Placeholder);
+            }
+        };
+        let img = match decode(&bytes) {
+            Ok(img) => img,
+            Err(e) => {
+                log::warn!(
+                    "cover decode failed source=network host={host} reason=decode bytes={} error={e}",
+                    bytes.len()
+                );
+                return Err(ImageError::Placeholder);
+            }
+        };
         self.downloads.fetch_add(1, Ordering::Relaxed);
 
         // Persist to disk + index (best effort; a failed write must not break the UI).
@@ -268,11 +337,67 @@ mod tests {
     #[test]
     fn tier_urls_and_sha256_keys() {
         let base = "https://lh3.googleusercontent.com/abc=w100-h100-l90-rj";
-        assert!(thumb_url(base, ThumbSize::W60).ends_with("=w60-h60-l90-rj"));
-        assert!(thumb_url(base, ThumbSize::W226).ends_with("=w226-h226-l90-rj"));
-        assert!(thumb_url(base, ThumbSize::W544).ends_with("=w544-h544-l90-rj"));
+        assert_eq!(
+            thumb_url(base, ThumbSize::W60),
+            "https://lh3.googleusercontent.com/abc=w60-h60-l90-rj"
+        );
+        assert_eq!(
+            thumb_url(base, ThumbSize::W226),
+            "https://lh3.googleusercontent.com/abc=w226-h226-l90-rj"
+        );
+        assert_eq!(
+            thumb_url(base, ThumbSize::W544),
+            "https://lh3.googleusercontent.com/abc=w544-h544-l90-rj"
+        );
+        // yt3 =sNNN-c-k-... suffix must be replaced, never double-appended.
+        let yt3 = "https://yt3.googleusercontent.com/xyz=s576-c-k-c0x00ffffff-no-rj";
+        let tiered = thumb_url(yt3, ThumbSize::W226);
+        assert_eq!(
+            tiered,
+            "https://yt3.googleusercontent.com/xyz=w226-h226-l90-rj"
+        );
+        assert!(!tiered.contains("=s576"));
+        assert!(!tiered.contains("=="));
+        // Already-tiered URL with ?sqp= query: replace suffix before query.
+        let with_q = "https://lh3.googleusercontent.com/pl=w226-h226-l90-rj?sqp=abc123&rs=def";
+        assert_eq!(
+            thumb_url(with_q, ThumbSize::W544),
+            "https://lh3.googleusercontent.com/pl=w544-h544-l90-rj?sqp=abc123&rs=def"
+        );
+        // yt3 with query.
+        let yt3_q = "https://yt3.googleusercontent.com/p=s576-c-k-c0x00ffffff-no-rj?sqp=xyz";
+        assert_eq!(
+            thumb_url(yt3_q, ThumbSize::W226),
+            "https://yt3.googleusercontent.com/p=w226-h226-l90-rj?sqp=xyz"
+        );
+        // wNNN-only suffix.
+        assert_eq!(
+            thumb_url("https://lh3.googleusercontent.com/p=w120", ThumbSize::W60),
+            "https://lh3.googleusercontent.com/p=w60-h60-l90-rj"
+        );
+        // No suffix: append before query.
         let plain = "https://i.ytimg.com/vi/abc/hqdefault.jpg";
-        assert!(thumb_url(plain, ThumbSize::W60).ends_with("=w60-h60-l90-rj"));
+        assert_eq!(
+            thumb_url(plain, ThumbSize::W60),
+            "https://i.ytimg.com/vi/abc/hqdefault.jpg=w60-h60-l90-rj"
+        );
+        let plain_q = "https://i.ytimg.com/vi/abc/hqdefault.jpg?sig=abc=";
+        assert_eq!(
+            thumb_url(plain_q, ThumbSize::W226),
+            "https://i.ytimg.com/vi/abc/hqdefault.jpg=w226-h226-l90-rj?sig=abc="
+        );
+        // A non-size '=' in the path is not treated as a Google suffix.
+        assert_eq!(
+            thumb_url("https://example.com/a=b/cover.jpg", ThumbSize::W60),
+            "https://example.com/a=b/cover.jpg=w60-h60-l90-rj"
+        );
+        // Host redaction for failure logs drops path/query/userinfo.
+        assert_eq!(
+            url_host_for_log("https://user:pw@yt3.googleusercontent.com/a/b=s576?sqp=secret"),
+            "yt3.googleusercontent.com"
+        );
+        assert_eq!(url_host_for_log("not a url?token=x"), "not a url");
+        println!("THUMB_URL lh3/yt3_s576/query/w_only/plain/query_only_equals PASS");
         let k = cache_key("https://x/y");
         assert_eq!(k.len(), 64);
         assert_eq!(k, cache_key("https://x/y"));

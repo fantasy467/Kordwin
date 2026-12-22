@@ -56,6 +56,12 @@ pub trait PlayerBackend: Send {
         Vec::new()
     }
 
+    /// P7-F1g: cumulative count of transient navigation AbortError events
+    /// ignored while a host load was in flight (tests / self-test detail).
+    fn transient_aborts_ignored(&self) -> u64 {
+        0
+    }
+
     /// Downcast hook for counters readback (DualChannel), default none.
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         None

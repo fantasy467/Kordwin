@@ -273,6 +273,13 @@ impl PlayerBackend for RealBridgeBackend {
         events
     }
 
+    fn transient_aborts_ignored(&self) -> u64 {
+        self.inner
+            .as_ref()
+            .map(|l| l.backend.transient_aborts_ignored())
+            .unwrap_or(0)
+    }
+
     fn shutdown(&mut self) {
         self.reset();
     }

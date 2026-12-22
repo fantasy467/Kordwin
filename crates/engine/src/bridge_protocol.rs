@@ -657,6 +657,17 @@ struct Pending {
     cmds: Vec<PendingCmd>,
 }
 
+/// P7-F1g: a play() rejected with AbortError while the page is navigating is
+/// expected noise from the old document, not a terminal playback failure.
+fn is_transient_abort_state(state: &BridgeState) -> bool {
+    let code = state.error_code.as_deref().unwrap_or("");
+    let text = state.error.as_deref().unwrap_or("");
+    code.eq_ignore_ascii_case("AbortError")
+        || text.contains("AbortError")
+        || (code.eq_ignore_ascii_case("PlayRejected")
+            && text.to_ascii_lowercase().contains("aborterror"))
+}
+
 /// Backend façade on the controller side: sends commands to the window thread,
 /// reads shared state snapshots, tracks command timeouts and feeds the breaker.
 pub struct BridgeBackend {
@@ -669,6 +680,12 @@ pub struct BridgeBackend {
     current_track: Option<TrackRef>,
     active_load: Option<ActiveLoad>,
     load_backoff_until: Option<Instant>,
+    /// P7-F1g: last video_id whose load was confirmed by a new document.
+    confirmed_load_video: Option<String>,
+    /// AbortError events ignored during the current in-flight load (reset on
+    /// confirmation) and cumulative for this bridge session (self-test/logs).
+    transient_abort_ignored: u64,
+    session_transient_aborts_ignored: u64,
     pub timeouts: Arc<AtomicU64>,
 }
 
@@ -689,6 +706,9 @@ impl BridgeBackend {
             current_track: None,
             active_load: None,
             load_backoff_until: None,
+            confirmed_load_video: None,
+            transient_abort_ignored: 0,
+            session_transient_aborts_ignored: 0,
             timeouts,
         }
     }
@@ -724,6 +744,19 @@ impl BridgeBackend {
 
     pub fn clear_nav_watchdog(&mut self) {
         self.active_load = None;
+        self.transient_abort_ignored = 0;
+    }
+
+    pub fn transient_abort_ignored(&self) -> u64 {
+        self.transient_abort_ignored
+    }
+
+    pub fn session_transient_aborts_ignored(&self) -> u64 {
+        self.session_transient_aborts_ignored
+    }
+
+    pub fn confirmed_load_video(&self) -> Option<&str> {
+        self.confirmed_load_video.as_deref()
     }
 
     /// Explicit recovery hook: reset the breaker and drop stale pending probes.
@@ -844,6 +877,8 @@ impl BridgeBackend {
             );
             p.cmds.clear();
             self.active_load = None;
+            self.confirmed_load_video = None;
+            self.transient_abort_ignored = 0;
             self.load_backoff_until = Some(Instant::now() + Duration::from_secs(3));
             return;
         }
@@ -914,6 +949,15 @@ impl PlayerBackend for BridgeBackend {
             return Ok(());
         }
         if same_current
+            && self.active_load.is_none()
+            && self.confirmed_load_video.as_deref() == Some(vid.as_str())
+            && matches!(st, None | Some(QueueState::Idle))
+        {
+            log::info!("bridge load dedup video_id={vid} reason=confirmed_new_document");
+            self.current_track = Some(track.clone());
+            return Ok(());
+        }
+        if same_current
             && self
                 .load_backoff_until
                 .map(|until| Instant::now() < until)
@@ -947,6 +991,8 @@ impl PlayerBackend for BridgeBackend {
                 old_doc_id: old_doc,
             });
             self.load_backoff_until = None;
+            self.confirmed_load_video = None;
+            self.transient_abort_ignored = 0;
         }
         sent
     }
@@ -987,6 +1033,10 @@ impl PlayerBackend for BridgeBackend {
         self.send(BridgeCmd::Stop, "stop")
     }
 
+    fn transient_aborts_ignored(&self) -> u64 {
+        self.session_transient_aborts_ignored
+    }
+
     fn poll_events(&mut self) -> Vec<PlayerEvent> {
         self.check_pending();
         let now_state = self.shared.lock().unwrap().clone();
@@ -994,10 +1044,13 @@ impl PlayerBackend for BridgeBackend {
             if now_state.doc_id.is_some() && now_state.doc_id != active.old_doc_id {
                 let vid = active.video_id.clone();
                 let elapsed = active.started_at.elapsed();
+                let cleared = self.transient_abort_ignored;
                 self.active_load = None;
                 self.load_backoff_until = None;
+                self.confirmed_load_video = Some(vid.clone());
+                self.transient_abort_ignored = 0;
                 log::info!(
-                    "bridge load confirmed source=new_document video_id={vid} elapsed_ms={}",
+                    "bridge load confirmed source=new_document video_id={vid} elapsed_ms={} transient_aborts_cleared={cleared}",
                     elapsed.as_millis()
                 );
             }
@@ -1023,6 +1076,26 @@ impl PlayerBackend for BridgeBackend {
             self.health.record_success();
         }
         let mut events = now_state.to_events(&self.state_echo);
+        // P7-F1g: old-document AbortError during an in-flight host navigation
+        // is transient: never surface it as PlayerEvent::Error (the new
+        // document arrives shortly after). Genuine errors and post-confirm
+        // persistent errors still propagate.
+        if let Some(active) = self.active_load.as_ref() {
+            if is_transient_abort_state(&now_state) {
+                let before = events.len();
+                events.retain(|e| !matches!(e, PlayerEvent::Error { .. }));
+                if events.len() < before {
+                    self.transient_abort_ignored += 1;
+                    self.session_transient_aborts_ignored += 1;
+                    log::warn!(
+                        "ignored transient abort error during nav video_id={} count={} code={}",
+                        active.video_id,
+                        self.transient_abort_ignored,
+                        now_state.error_code.as_deref().unwrap_or("AbortError")
+                    );
+                }
+            }
+        }
         if now_state.ended && !self.state_echo.ended {
             if let Some(track) = self.current_track.clone() {
                 events.push(PlayerEvent::Ended { track });
@@ -1500,5 +1573,123 @@ mod tests {
         assert!(s.contains("disarmBeforeUnload(); pageLog('dom_content_loaded'"));
         assert!(s.contains("disarmBeforeUnload(); pageLog('page_loaded'"));
         println!("BEFOREUNLOAD_GUARD addEventListener_blocked=true onbeforeunload_blocked=true rearm_on_load=true PASS");
+    }
+
+    fn transient_state_json(state: &str, code: &str, doc: &str) -> String {
+        format!(
+            r#"{{"type":"state","state":"{state}","position":0,"duration":120,"error":"浏览器拒绝播放：{code}","errorCode":"{code}","ended":false,"readyState":0,"paused":true,"videoFound":true,"visibility":"visible","docId":"{doc}"}}"#
+        )
+    }
+
+    #[test]
+    fn transient_abort_during_active_load_is_ignored_and_state_stays_loading() {
+        use crate::queue::QueueCore;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shared = Arc::new(Mutex::new(BridgeState::default()));
+        shared.lock().unwrap().doc_id = Some("doc-1".into());
+        let timeouts = Arc::new(AtomicU64::new(0));
+        let mut b = BridgeBackend::from_handles(tx, shared.clone(), timeouts);
+        let track = TrackRef::new("vid_prev", "Prev Song", "Artist", Some(120));
+        b.load(&track).unwrap();
+        assert!(matches!(rx.try_recv().unwrap(), BridgeCmd::Load { .. }));
+        // Old document rejects play() with AbortError while host navigation is in flight.
+        *shared.lock().unwrap() =
+            BridgeState::parse_ipc(&transient_state_json("error", "AbortError", "doc-1")).unwrap();
+        let events = b.poll_events();
+        assert!(
+            events
+                .iter()
+                .all(|e| !matches!(e, PlayerEvent::Error { .. })),
+            "transient AbortError must not emit Error: {events:?}"
+        );
+        assert_eq!(b.transient_abort_ignored(), 1);
+        assert_eq!(b.session_transient_aborts_ignored(), 1);
+        // Controller state stays Loading, then the new document reports Playing.
+        let mut core = QueueCore::default();
+        core.state = QueueState::Loading;
+        for ev in events {
+            core.apply_event(ev);
+        }
+        assert_eq!(core.state, QueueState::Loading);
+        // New document confirms the load and clears the per-load abort counter.
+        *shared.lock().unwrap() = BridgeState::parse_ipc(&state_json("doc-2", "loading")).unwrap();
+        let evs = b.poll_events();
+        assert!(b.active_load_video().is_none());
+        assert_eq!(b.confirmed_load_video(), Some("vid_prev"));
+        assert_eq!(b.transient_abort_ignored(), 0);
+        assert_eq!(b.session_transient_aborts_ignored(), 1);
+        for ev in evs {
+            core.apply_event(ev);
+        }
+        *shared.lock().unwrap() = BridgeState::parse_ipc(&state_json("doc-2", "playing")).unwrap();
+        let evs = b.poll_events();
+        assert!(evs.iter().any(|e| matches!(e, PlayerEvent::Playing)));
+        for ev in evs {
+            core.apply_event(ev);
+        }
+        assert_eq!(core.state, QueueState::Playing);
+        println!("TRANSIENT_ABORT ignored=1 error_events=0 core_loading_then_playing=PASS");
+    }
+
+    #[test]
+    fn abort_without_active_load_and_persistent_post_confirm_abort_still_error() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let shared = Arc::new(Mutex::new(BridgeState::default()));
+        let mut b = BridgeBackend::from_handles(tx, shared.clone(), Arc::new(AtomicU64::new(0)));
+        // 1) no active load: AbortError is a real Error event.
+        *shared.lock().unwrap() =
+            BridgeState::parse_ipc(&transient_state_json("error", "AbortError", "doc-1")).unwrap();
+        let evs = b.poll_events();
+        assert!(evs.iter().any(|e| matches!(e, PlayerEvent::Error { .. })));
+        assert_eq!(b.session_transient_aborts_ignored(), 0);
+        // Reset echo and start a load; non-abort terminal error still propagates.
+        *shared.lock().unwrap() = BridgeState::parse_ipc(&state_json("doc-1", "idle")).unwrap();
+        let _ = b.poll_events();
+        let track = TrackRef::new("vid_x", "X", "A", Some(120));
+        b.load(&track).unwrap();
+        *shared.lock().unwrap() =
+            BridgeState::parse_ipc(&transient_state_json("error", "VideoUnavailable", "doc-1"))
+                .unwrap();
+        let evs = b.poll_events();
+        assert!(evs.iter().any(|e| matches!(e, PlayerEvent::Error { .. })));
+        // Confirm new doc, then persistent AbortError after confirmation belongs to the new doc.
+        *shared.lock().unwrap() = BridgeState::parse_ipc(&state_json("doc-2", "loading")).unwrap();
+        let _ = b.poll_events();
+        *shared.lock().unwrap() =
+            BridgeState::parse_ipc(&transient_state_json("error", "AbortError", "doc-2")).unwrap();
+        let evs = b.poll_events();
+        assert!(
+            evs.iter().any(|e| matches!(e, PlayerEvent::Error { .. })),
+            "post-confirm persistent error must still propagate"
+        );
+        println!("TRANSIENT_ABORT no_active_error=true non_abort_error=true post_confirm_error=true PASS");
+    }
+
+    #[test]
+    fn duplicate_load_same_vid_after_new_document_confirmed_is_suppressed() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shared = Arc::new(Mutex::new(BridgeState::default()));
+        shared.lock().unwrap().doc_id = Some("doc-1".into());
+        let mut b = BridgeBackend::from_handles(tx, shared.clone(), Arc::new(AtomicU64::new(0)));
+        let a = TrackRef::new("vid_prev", "Prev", "Artist", Some(120));
+        b.load(&a).unwrap();
+        assert!(rx.try_recv().is_ok());
+        // new document confirms, script_init state is Idle with doc-2
+        *shared.lock().unwrap() = BridgeState::parse_ipc(&state_json("doc-2", "idle")).unwrap();
+        b.poll_events();
+        assert_eq!(b.confirmed_load_video(), Some("vid_prev"));
+        // A duplicate Load for the same confirmed vid must not be sent again.
+        b.load(&a).unwrap();
+        assert!(
+            rx.try_recv().is_err(),
+            "duplicate load after new-document confirm was not suppressed"
+        );
+        // A different track still sends a load.
+        let other = TrackRef::new("vid_other", "Other", "Artist", Some(120));
+        b.load(&other).unwrap();
+        assert!(
+            matches!(rx.try_recv().unwrap(), BridgeCmd::Load { video_id } if video_id == "vid_other")
+        );
+        println!("LOAD_DUP_CONFIRMED same_vid=suppressed new_vid=sent PASS");
     }
 }

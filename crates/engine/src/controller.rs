@@ -65,6 +65,12 @@ impl PlayerController {
         self.core.state
     }
 
+    /// P7-F1g: cumulative transient navigation AbortErrors ignored by the
+    /// backend (shown in self-test step details / log audit).
+    pub fn transient_aborts_ignored(&self) -> u64 {
+        self.backend.transient_aborts_ignored()
+    }
+
     /// Push a volume change to the backend immediately (UI sliders/mute do not
     /// go through the queue state machine, but the real bridge needs the value).
     pub fn set_volume(&mut self, volume: f32) {

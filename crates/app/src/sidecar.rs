@@ -957,6 +957,9 @@ impl SidecarService {
                 .restore_queue(tracks, None, false, RepeatMode::Off, Some(vol));
             p.handle_op(QueueOp::Play { index: Some(start) })
                 .map_err(|e| RpcError::new(-32030, format!("playback_error:{}", e.0)))?;
+            if self.muted.load(Ordering::Relaxed) {
+                p.set_muted(true);
+            }
         }
         Ok(self.playback_state_json())
     }
@@ -971,6 +974,9 @@ impl SidecarService {
                 .restore_queue(vec![track], None, false, RepeatMode::Off, Some(vol));
             p.handle_op(QueueOp::Play { index: Some(0) })
                 .map_err(|e| RpcError::new(-32030, format!("playback_error:{}", e.0)))?;
+            if self.muted.load(Ordering::Relaxed) {
+                p.set_muted(true);
+            }
         }
         Ok(self.playback_state_json())
     }

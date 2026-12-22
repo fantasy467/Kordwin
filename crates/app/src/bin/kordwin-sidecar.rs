@@ -22,7 +22,12 @@ fn main() {
         std::env::set_var("KORDWIN_DATA_DIR", dir);
     }
     let data_dir = kordwin_core::paths::data_dir();
-    // Install crash file hook first; panic still prints to stderr and exits 101.
+    // Any panic (including request threads) writes stderr and exits non-zero;
+    // crash::install wraps this hook so the crash file/log is written first.
+    std::panic::set_hook(Box::new(|info| {
+        eprintln!("kordwin-sidecar panic: {info}");
+        std::process::exit(101);
+    }));
     kordwin_app::crash::install(&data_dir);
     if let Err(e) = kordwin_app::sidecar::run(data_dir) {
         eprintln!("kordwin-sidecar: {e:#}");

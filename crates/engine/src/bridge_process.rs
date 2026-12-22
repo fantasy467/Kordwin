@@ -104,6 +104,37 @@ pub fn bridge_log_path(profile_dir: &Path) -> PathBuf {
     }
 }
 
+/// Serializes every bridge.log append in this process and writes one complete
+/// line in a single write_all (P7-F1d: prevents interleaved `[[ts]` lines when
+/// the IPC callback and event loop log concurrently). The parent calls
+/// `append_bridge_log` for watchdog events; one small O_APPEND write is atomic.
+static BRIDGE_LOG_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+fn write_bridge_log_path(path: &Path, line: &str) {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let text = format!("[{ts}] {}\n", short_log(line));
+    let guard = BRIDGE_LOG_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(text.as_bytes());
+        let _ = f.flush();
+    }
+    drop(guard);
+}
+
+/// Append one sanitized line to `<profile_dir parent>/logs/bridge.log`.
+pub fn append_bridge_log(profile_dir: &Path, line: &str) {
+    let path = bridge_log_path(profile_dir);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    write_bridge_log_path(&path, line);
+}
+
 #[derive(Clone)]
 struct BridgeLogger {
     path: PathBuf,
@@ -119,19 +150,7 @@ impl BridgeLogger {
     }
 
     fn log(&self, line: &str) {
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        if let Ok(mut f) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-        {
-            let clean = short_log(line);
-            let _ = writeln!(f, "[{ts}] {clean}");
-            let _ = f.flush();
-        }
+        write_bridge_log_path(&self.path, line);
     }
 }
 
@@ -639,7 +658,7 @@ pub fn run_bridge_process(args: &BridgeArgs) -> Result<()> {
             let logger = logger.clone();
             move |url: String| -> bool {
                 let (host, path) = safe_url_host_path(&url);
-                logger.log(&format!("nav host={host} path={path}"));
+                logger.log(&format!("nav_start host={host} path={path}"));
                 true
             }
         })
@@ -715,12 +734,37 @@ pub fn run_bridge_process(args: &BridgeArgs) -> Result<()> {
         // keeps the pump CPU-friendly; timeout (3s) is judged by the PARENT.
         while let Ok(cmd) = cmd_rx.recv_timeout(Duration::from_millis(100)) {
             let label = cmd_label(&cmd).to_string();
-            let js = cmd_to_js(&cmd);
-            loop_logger.log(&format!("cmd eval label={label}"));
-            if let Err(e) = _keep.0.evaluate_script(&js) {
-                let err = short_log(&format!("{e}"));
-                loop_logger.log(&format!("cmd eval_error label={label} error={err}"));
-                emit_line(&json!({"type":"cmd_timeout","cmd":label,"error":err}));
+            match bridge_command_plan(&cmd) {
+                BridgeCommandPlan::Navigate { video_id, url, js } => {
+                    loop_logger.log("cmd eval label=load");
+                    if let Err(e) = _keep.0.evaluate_script(&js) {
+                        let err = short_log(&format!("{e}"));
+                        loop_logger.log(&format!("cmd eval_error label=load error={err}"));
+                        emit_line(&json!({"type":"cmd_timeout","cmd":label,"error":err}));
+                        continue;
+                    }
+                    // P7-F1d: host-driven navigation (no in-page location.assign).
+                    // The old document just persisted desired {vid, playing=true,
+                    // pos=0}; the new document init script replays it.
+                    loop_logger.log(&format!(
+                        "nav_start reason=host_load_url video_id={video_id}"
+                    ));
+                    if let Err(e) = _keep.0.load_url(&url) {
+                        let err = short_log(&format!("{e}"));
+                        loop_logger.log(&format!("nav_error via=webview.load_url error={err}"));
+                        emit_line(&json!({"type":"cmd_timeout","cmd":label,"error":err}));
+                    } else {
+                        loop_logger.log("nav_requested via=webview.load_url");
+                    }
+                }
+                BridgeCommandPlan::Eval(js) => {
+                    loop_logger.log(&format!("cmd eval label={label}"));
+                    if let Err(e) = _keep.0.evaluate_script(&js) {
+                        let err = short_log(&format!("{e}"));
+                        loop_logger.log(&format!("cmd eval_error label={label} error={err}"));
+                        emit_line(&json!({"type":"cmd_timeout","cmd":label,"error":err}));
+                    }
+                }
             }
         }
         if let tao::event::Event::LoopDestroyed = event {
@@ -740,6 +784,30 @@ pub fn run_bridge_process(args: &BridgeArgs) -> Result<()> {
             *control_flow = ControlFlow::Exit;
         }
     })
+}
+
+/// How the child executes one command: `Load` persists desired state via JS
+/// and then asks the host WebView to navigate (`load_url`); all other
+/// commands are plain JS evaluations.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BridgeCommandPlan {
+    Navigate {
+        video_id: String,
+        url: String,
+        js: String,
+    },
+    Eval(String),
+}
+
+pub fn bridge_command_plan(cmd: &BridgeCmd) -> BridgeCommandPlan {
+    match cmd {
+        BridgeCmd::Load { video_id } => BridgeCommandPlan::Navigate {
+            video_id: video_id.clone(),
+            url: crate::bridge_protocol::watch_url(video_id),
+            js: cmd_to_js(cmd),
+        },
+        _ => BridgeCommandPlan::Eval(cmd_to_js(cmd)),
+    }
 }
 
 fn cmd_label(cmd: &BridgeCmd) -> &'static str {
@@ -848,6 +916,70 @@ mod tests {
             cmd_to_js(&BridgeCmd::Stop),
             "window.__kordwin.pause(); window.__kordwin.seek(0);"
         );
+    }
+
+    #[test]
+    fn load_command_uses_host_webview_load_url() {
+        let plan = bridge_command_plan(&BridgeCmd::Load {
+            video_id: "dcYJg5gGHC0".into(),
+        });
+        match plan {
+            BridgeCommandPlan::Navigate { video_id, url, js } => {
+                assert_eq!(video_id, "dcYJg5gGHC0");
+                assert_eq!(url, "https://music.youtube.com/watch?v=dcYJg5gGHC0");
+                assert_eq!(js, "window.__kordwin.load('dcYJg5gGHC0');");
+                assert!(!js.contains("location.assign"));
+            }
+            other => panic!("load must plan host navigation, got {other:?}"),
+        }
+        assert_eq!(
+            bridge_command_plan(&BridgeCmd::Play),
+            BridgeCommandPlan::Eval("window.__kordwin.play();".into())
+        );
+        let init = crate::bridge_protocol::bridge_init_script();
+        assert!(
+            !init.contains("location.assign"),
+            "in-page navigation must be removed from the bridge script"
+        );
+        println!(
+            "HOST_LOAD_URL url=https://music.youtube.com/watch?v=... js_desired_only=true PASS"
+        );
+    }
+
+    #[test]
+    fn bridge_log_append_is_single_line_under_concurrency() {
+        let dir = std::env::temp_dir().join(format!(
+            "kordwin-blog-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let profile = dir.join("webview2");
+        let mut handles = Vec::new();
+        for t in 0..8 {
+            let p = profile.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..20 {
+                    append_bridge_log(
+                        &p,
+                        &format!("nav_watchdog fired action=restart_bridge thread={t} i={i}"),
+                    );
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let log = std::fs::read_to_string(bridge_log_path(&profile)).unwrap();
+        let lines: Vec<_> = log.lines().collect();
+        assert_eq!(lines.len(), 160);
+        assert!(lines.iter().all(|l| l.starts_with('[')
+            && l.matches('[').count() == 1
+            && l.contains("nav_watchdog fired")));
+        let _ = std::fs::remove_dir_all(&dir);
+        println!("BRIDGE_LOG mutex=true lines=160 intact=true PASS");
     }
 
     #[test]

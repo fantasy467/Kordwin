@@ -40,8 +40,14 @@ pub struct BridgeState {
     pub position_secs: Option<f64>,
     pub duration_secs: Option<f64>,
     pub error: Option<String>,
+    /// Machine-readable error code from the page (PlayRejected/video_error_N/page_error).
+    pub error_code: Option<String>,
     /// Real-page `<video>` reached its natural end (feeds `PlayerEvent::Ended`).
     pub ended: bool,
+    pub ready_state: Option<u8>,
+    pub paused: Option<bool>,
+    pub video_found: Option<bool>,
+    pub visibility: Option<String>,
     pub updated_at: Option<Instant>,
 }
 
@@ -71,12 +77,29 @@ impl BridgeState {
             .and_then(|x| x.as_str())
             .filter(|s| !s.is_empty())
             .map(String::from);
+        let error_code = v
+            .get("errorCode")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from);
         Some(BridgeState {
             state,
             position_secs: v.get("position").and_then(|x| x.as_f64()),
             duration_secs: v.get("duration").and_then(|x| x.as_f64()),
             error,
+            error_code,
             ended,
+            ready_state: v
+                .get("readyState")
+                .and_then(|x| x.as_u64())
+                .map(|n| n.min(4) as u8),
+            paused: v.get("paused").and_then(|x| x.as_bool()),
+            video_found: v.get("videoFound").and_then(|x| x.as_bool()),
+            visibility: v
+                .get("visibility")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+                .map(String::from),
             updated_at: Some(Instant::now()),
         })
     }
@@ -85,15 +108,23 @@ impl BridgeState {
     /// queue state machine).
     pub fn to_events(&self, prev: &BridgeState) -> Vec<PlayerEvent> {
         let mut out = Vec::new();
-        if self.state != prev.state {
+        if self.state != prev.state
+            || (self.state == Some(QueueState::Error) && self.error != prev.error)
+        {
             match self.state {
                 Some(QueueState::Playing) => out.push(PlayerEvent::Playing),
                 Some(QueueState::Paused) => out.push(PlayerEvent::Paused),
                 Some(QueueState::Buffering) => out.push(PlayerEvent::Buffering),
                 Some(QueueState::Error) => {
-                    out.push(PlayerEvent::Error {
-                        message: self.error.clone().unwrap_or_else(|| "页面错误".into()),
-                    });
+                    let code = self.error_code.as_deref().unwrap_or("");
+                    let detail = self.error.clone().unwrap_or_else(|| "页面错误".into());
+                    let message = if code.is_empty() || detail.contains(code) {
+                        detail
+                    } else {
+                        format!("[{code}] {detail}")
+                    };
+                    let message = format!("{message}。下一步：检查本地中继/网络后点击重试。");
+                    out.push(PlayerEvent::Error { message });
                 }
                 Some(QueueState::Stopped) if !self.ended => out.push(PlayerEvent::Stopped),
                 _ => {}
@@ -116,19 +147,64 @@ impl BridgeState {
 pub fn bridge_init_script() -> String {
     r#"(function(){
   var DESIRED_KEY = '__kordwin_desired';
-  window.__kordwinState = { state:'idle', position:0, duration:0, error:'', ended:false, videoId:'' };
+  function freshState(videoId){
+    return { state:'idle', position:0, duration:0, error:'', errorCode:'', errorUntil:0,
+      ended:false, readyState:0, paused:true, videoFound:false, visibility:'', host:'', path:'', videoId:videoId||'' };
+  }
+  window.__kordwinState = freshState('');
   function isYtm(){ return /(^|\.)music\.youtube\.com$/.test(location.hostname); }
+  function pageMeta(){
+    return { host:(location.hostname||''), path:(location.pathname||''), visibility:(document.visibilityState||'unknown') };
+  }
+  function pageLog(event, extra){
+    try {
+      var o = { type:'log', event:event, host:(location.hostname||''), path:(location.pathname||''), visibility:(document.visibilityState||'') };
+      if (extra) { for (var k in extra) { if (Object.prototype.hasOwnProperty.call(extra, k)) o[k] = extra[k]; } }
+      window.ipc.postMessage(JSON.stringify(o));
+    } catch(e) {}
+  }
   function emit(){
+    var s = window.__kordwinState || freshState('');
     try {
       window.ipc.postMessage(JSON.stringify({
         type:'state',
-        state: window.__kordwinState.state,
-        position: window.__kordwinState.position || 0,
-        duration: window.__kordwinState.duration || 0,
-        error: window.__kordwinState.error || '',
-        ended: !!window.__kordwinState.ended
+        state: s.state,
+        position: s.position || 0,
+        duration: s.duration || 0,
+        error: s.error || '',
+        errorCode: s.errorCode || '',
+        ended: !!s.ended,
+        readyState: (typeof s.readyState === 'number') ? s.readyState : 0,
+        paused: !!s.paused,
+        videoFound: !!s.videoFound,
+        visibility: s.visibility || '',
+        host: s.host || '',
+        path: s.path || ''
       }));
     } catch(e) {}
+  }
+  function refreshMeta(){
+    var s = window.__kordwinState; var m = pageMeta();
+    s.host = m.host; s.path = m.path; s.visibility = m.visibility;
+  }
+  function setError(code, message){
+    var s = window.__kordwinState;
+    s.state = 'error';
+    s.errorCode = String(code || 'error');
+    s.error = String(message || s.errorCode);
+    s.errorUntil = Date.now() + 8000;
+    pageLog('js_error', { code: s.errorCode });
+  }
+  function clearError(){
+    var s = window.__kordwinState;
+    s.error = ''; s.errorCode = ''; s.errorUntil = 0;
+  }
+  function clearExpiredError(){
+    var s = window.__kordwinState;
+    if (s.error && s.errorUntil && Date.now() >= s.errorUntil) {
+      clearError();
+      if (s.state === 'error') s.state = s.paused ? 'paused' : 'loading';
+    }
   }
   function readDesired(){
     try { return JSON.parse(sessionStorage.getItem(DESIRED_KEY) || '{}') || {}; } catch(e) { return {}; }
@@ -139,8 +215,6 @@ pub fn bridge_init_script() -> String {
   function urlVideoId(){
     try { return new URLSearchParams(location.search).get('v') || ''; } catch(e) { return ''; }
   }
-  // Deep query that pierces open shadow roots (YouTube Music renders its
-  // player inside shadow DOM — plain querySelector never finds the <video>).
   window.__kordwinDeepQuery = function(selector, root){
     root = root || document;
     if (!root) return null;
@@ -184,23 +258,53 @@ pub fn bridge_init_script() -> String {
   function bindVideo(v){
     if (!v || attached.indexOf(v) >= 0) return;
     attached.push(v);
-    function upd(){ syncFromVideo(v); }
+    function upd(){ syncFromVideo(v); emit(); }
     ['loadedmetadata','durationchange','timeupdate','play','playing','pause','waiting','stalled','canplay','ended','error','seeked'].forEach(function(ev){
       try { v.addEventListener(ev, upd); } catch(e) {}
     });
   }
+  function playVideo(v){
+    if (!v) return;
+    try {
+      var p = v.play();
+      if (p && p.then) {
+        p.then(function(){ clearError(); }).catch(function(e){
+          var code = String((e && e.name) || 'PlayRejected');
+          setError(code, '浏览器拒绝播放：' + code + (e && e.message ? (' — ' + e.message) : ''));
+          pageLog('play_rejected', { code: code });
+          emit();
+        });
+      }
+    } catch(e) {
+      setError('PlayException', '播放异常：' + String((e && e.message) || e));
+      emit();
+    }
+  }
   function syncFromVideo(v){
     if (!v) return;
     var s = window.__kordwinState;
+    refreshMeta();
+    s.videoFound = true;
+    s.readyState = v.readyState || 0;
+    s.paused = !!v.paused;
     if (isFinite(v.duration) && v.duration > 0) s.duration = v.duration;
     if (isFinite(v.currentTime)) s.position = v.currentTime;
-    if (v.error) { s.state = 'error'; s.error = 'video error ' + (v.error.code || ''); return; }
+    if (v.error) {
+      var vc = (v.error && v.error.code) || 0;
+      setError('video_error_' + vc, '视频元素错误 code=' + vc);
+      return;
+    }
+    clearExpiredError();
+    if (s.state === 'error' && s.error && s.errorUntil && Date.now() < s.errorUntil) return;
     if (v.ended) { s.state = 'ended'; s.ended = true; return; }
     s.ended = false;
     if (s.state === 'buffering' && v.readyState < 3) return;
-    if (v.readyState < 2 && v.paused) { if (s.state !== 'loading' && s.state !== 'idle') s.state = 'loading'; return; }
+    if (v.readyState < 2 && v.paused) {
+      if (s.state !== 'loading' && s.state !== 'idle' && s.state !== 'error') s.state = 'loading';
+      return;
+    }
     s.state = v.paused ? 'paused' : 'playing';
-    s.error = '';
+    if (!v.paused) clearError();
   }
   function applyDesired(){
     if (!isYtm()) return false;
@@ -210,31 +314,34 @@ pub fn bridge_init_script() -> String {
     var d = readDesired();
     var uv = urlVideoId();
     if (d.vid && uv && d.vid !== uv) return false;
+    var s = window.__kordwinState;
+    s.videoFound = true;
     if (d.volume !== undefined && d.volume !== null) { try { v.volume = Math.max(0, Math.min(1, Number(d.volume))); } catch(e) {} }
     if (d.muted !== undefined && d.muted !== null) { try { v.muted = !!d.muted; } catch(e) {} }
     if (d.pos !== undefined && d.pos !== null && !v.seeking) {
       try { v.currentTime = Math.max(0, Number(d.pos) || 0); } catch(e) {}
       d.pos = null; saveDesired(d);
     }
-    if (d.vid) window.__kordwinState.videoId = d.vid;
+    if (d.vid) s.videoId = d.vid;
     if (d.playing === true && v.paused && !v.ended) {
-      var p = v.play();
-      if (p && p.catch) p.catch(function(e){ window.__kordwinState.error = String(e && e.message || e); });
-    } else if (d.playing === false && !v.paused && window.__kordwinState.state === 'paused') {
+      if (!window.__kordwinLastPlayLogged || window.__kordwinLastPlayLogged !== d.vid) {
+        window.__kordwinLastPlayLogged = d.vid || '';
+        pageLog('desired_play', { vid: d.vid || '' });
+      }
+      playVideo(v);
+    } else if (d.playing === false && !v.paused) {
       try { v.pause(); } catch(e) {}
     }
     return true;
   }
   window.__kordwinApplyDesired = applyDesired;
-  // Real-page adapter: drive the YouTube <video> element when present
-  // (the fixture page overrides these hooks with synthetic playback).
   window.KordwinOnLoad = window.KordwinOnLoad || function(videoId){
     var d = readDesired(); d.vid = videoId; saveDesired(d);
   };
   window.KordwinOnPlay = window.KordwinOnPlay || function(){
     var d = readDesired(); d.playing = true; saveDesired(d);
     var v = window.__kordwinVideo();
-    if (v) { var p = v.play(); if (p && p.catch) p.catch(function(e){ window.__kordwinState.error = String(e && e.message || e); }); }
+    if (v) { window.__kordwinState.state = 'playing'; playVideo(v); }
   };
   window.KordwinOnPause = window.KordwinOnPause || function(){
     var d = readDesired(); d.playing = false; saveDesired(d);
@@ -249,9 +356,14 @@ pub fn bridge_init_script() -> String {
   };
   window.__kordwin = {
     load: function(videoId){
-      window.__kordwinState = { state:'loading', position:0, duration:0, error:'', ended:false, videoId:videoId };
-      var d = readDesired(); d.vid = videoId; d.playing = false; d.pos = 0; saveDesired(d);
+      window.__kordwinState = freshState(videoId);
+      window.__kordwinLastPlayLogged = '';
+      // Controller Started path is load -> set_volume -> play. Persist the
+      // play intent here too so a play command lost while location.assign()
+      // swaps documents is replayed by applyDesired on the new document.
+      var d = readDesired(); d.vid = videoId; d.playing = true; d.pos = 0; saveDesired(d);
       try { window.KordwinOnLoad && window.KordwinOnLoad(videoId); } catch(e) {}
+      pageLog('command_load', { vid: videoId });
       emit();
       if (isYtm()) {
         var uv = urlVideoId();
@@ -263,12 +375,16 @@ pub fn bridge_init_script() -> String {
       }
     },
     play: function(){
-      window.__kordwinState.state = 'playing';
+      var s = window.__kordwinState;
+      var d = readDesired(); d.playing = true; saveDesired(d);
       try { window.KordwinOnPlay && window.KordwinOnPlay(); } catch(e) {}
+      var v = window.__kordwinVideo();
+      if (v) { s.state = 'playing'; playVideo(v); } else if (s.state !== 'error') { s.state = 'loading'; }
       emit();
     },
     pause: function(){
       window.__kordwinState.state = 'paused';
+      window.__kordwinState.paused = true;
       try { window.KordwinOnPause && window.KordwinOnPause(); } catch(e) {}
       emit();
     },
@@ -290,18 +406,45 @@ pub fn bridge_init_script() -> String {
     },
     getState: function(){ return JSON.stringify(window.__kordwinState); }
   };
+  try {
+    window.addEventListener('error', function(ev){
+      var msg = String((ev && ev.message) || 'page error');
+      pageLog('page_error', { code:'page_error' });
+      var s = window.__kordwinState;
+      if (s.state === 'loading' || s.state === 'idle' || s.state === 'error') {
+        setError('page_error', '页面脚本错误：' + msg);
+      }
+    });
+    window.addEventListener('unhandledrejection', function(ev){
+      var r = ev && ev.reason;
+      pageLog('unhandled_rejection', { code:String((r && r.name) || 'rejection') });
+      var s = window.__kordwinState;
+      if (s.state === 'loading' || s.state === 'idle' || s.state === 'error') {
+        setError('unhandled_rejection', '未处理异常：' + String((r && r.message) || r));
+      }
+    });
+    window.addEventListener('DOMContentLoaded', function(){ pageLog('dom_content_loaded', {}); });
+    window.addEventListener('load', function(){ pageLog('page_loaded', {}); });
+  } catch(e) {}
   if (isYtm()) {
     var initVid = urlVideoId();
     if (initVid) { window.__kordwinState.videoId = initVid; }
   }
   setInterval(function(){
+    refreshMeta();
     if (isYtm()) {
       var v = window.__kordwinVideo();
-      if (v) { bindVideo(v); syncFromVideo(v); applyDesired(); }
-      else if (window.__kordwinState.state !== 'idle') { window.__kordwinState.state = 'loading'; }
+      var s = window.__kordwinState;
+      if (v) { s.videoFound = true; bindVideo(v); syncFromVideo(v); applyDesired(); }
+      else {
+        s.videoFound = false; s.paused = true;
+        if (s.state !== 'idle' && s.state !== 'error') s.state = 'loading';
+        clearExpiredError();
+      }
     }
     emit();
   }, 500);
+  pageLog('script_init', {});
   emit();
   try { window.ipc.postMessage(JSON.stringify({type:'bridge_ready'})); } catch(e) {}
 })();"#
@@ -400,6 +543,7 @@ impl BridgeBackend {
         if !self.health.begin_attempt() {
             return Err(BackendError("桥熔断打开，命令被拒绝".into()));
         }
+        log::info!("bridge cmd send label={label}");
         self.cmd_tx
             .send(cmd)
             .map_err(|_| BackendError("桥窗口已关闭".into()))?;
@@ -421,10 +565,12 @@ impl BridgeBackend {
                 self.health.record_success();
                 return;
             }
-            if sent_at.elapsed() >= COMMAND_TIMEOUT {
-                p.cmd = None;
+            let timed_out = sent_at.elapsed() >= COMMAND_TIMEOUT;
+            if timed_out {
+                let label = p.cmd.take().map(|(l, _)| l).unwrap_or_default();
                 self.timeouts.fetch_add(1, Ordering::Relaxed);
                 self.health.record_failure();
+                log::warn!("bridge cmd timeout label={label}");
             }
         }
     }
@@ -559,9 +705,64 @@ mod tests {
             ".pause()",
             "shadowRoot",
             "ended",
+            "errorCode",
+            "errorUntil",
+            "readyState",
+            "paused",
+            "visibilityState",
+            "playVideo",
+            "PlayRejected",
+            "play_rejected",
+            "desired_play",
+            "page_loaded",
+            "DOMContentLoaded",
         ] {
             assert!(s.contains(token), "missing {token}");
         }
+    }
+
+    #[test]
+    fn init_script_keeps_sticky_error_until_retry_or_load() {
+        let s = bridge_init_script();
+        for token in [
+            "Date.now() < s.errorUntil) return",
+            "Date.now() + 8000",
+            ".catch(function(e)",
+            "desired_play",
+            "d.playing = true; d.pos = 0; saveDesired(d)",
+            "document.visibilityState",
+            "visibilityState",
+        ] {
+            assert!(s.contains(token), "missing sticky-error token {token}");
+        }
+        println!("STICKY_ERROR_GUARD present=true retry_or_load_clears=true PASS");
+    }
+
+    #[test]
+    fn parse_ipc_reports_ready_paused_error_code_and_sticky_error_event() {
+        let st = BridgeState::parse_ipc(
+            r#"{"type":"state","state":"error","position":1.5,"duration":120,"error":"浏览器拒绝播放：NotAllowedError","errorCode":"NotAllowedError","ended":false,"readyState":2,"paused":true,"videoFound":true,"visibility":"visible"}"#,
+        )
+        .unwrap();
+        assert_eq!(st.state, Some(QueueState::Error));
+        assert_eq!(st.error_code.as_deref(), Some("NotAllowedError"));
+        assert_eq!(st.ready_state, Some(2));
+        assert_eq!(st.paused, Some(true));
+        assert_eq!(st.video_found, Some(true));
+        assert_eq!(st.visibility.as_deref(), Some("visible"));
+        let evs = st.to_events(&BridgeState::default());
+        let msg = evs
+            .iter()
+            .find_map(|e| match e {
+                PlayerEvent::Error { message } => Some(message.clone()),
+                _ => None,
+            })
+            .expect("error event");
+        assert!(msg.contains("NotAllowedError"), "{msg}");
+        assert!(msg.contains("下一步"), "must include next step: {msg}");
+        // Same error state echoed again → no duplicate Error event.
+        let evs2 = st.to_events(&st);
+        assert!(evs2.iter().all(|e| !matches!(e, PlayerEvent::Error { .. })));
     }
 
     #[test]

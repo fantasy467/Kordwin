@@ -56,7 +56,9 @@ impl RealBridgeBackend {
                 visible: false,
                 profile_dir: Some(self.profile_dir.clone()),
             };
+            log::info!("bridge spawn requested profile_configured=true relay_configured=true fixture=false");
             let handles = spawn_bridge_process(&cfg).map_err(|e| {
+                log::warn!("bridge spawn failed: {e}");
                 BackendError(format!(
                     "无法启动隐藏播放桥：{e}。请确认已安装 WebView2 运行时，并在「设置 · 网络与代理」保存有效代理后重试。"
                 ))
@@ -73,6 +75,7 @@ impl RealBridgeBackend {
                 Err(p) => p.into_inner(),
             };
             let backend = BridgeBackend::from_handles(cmd_tx, shared, timeouts);
+            log::info!("bridge spawn ok pid={} profile_configured=true", child.id());
             self.inner = Some(LiveBridge { backend, child });
         }
         Ok(self.inner.as_mut().expect("inner just set"))
@@ -83,8 +86,14 @@ impl RealBridgeBackend {
     /// profile is released so the login window can open it cleanly.
     pub fn reset(&mut self) {
         if let Some(mut live) = self.inner.take() {
-            let _ = live.child.kill();
-            let _ = live.child.wait();
+            let pid = live.child.id();
+            let kill_res = live.child.kill();
+            let wait_res = live.child.wait();
+            log::info!(
+                "bridge exit pid={pid} kill_ok={} status={:?}",
+                kill_res.is_ok(),
+                wait_res.ok().map(|s| s.to_string())
+            );
         }
     }
 }

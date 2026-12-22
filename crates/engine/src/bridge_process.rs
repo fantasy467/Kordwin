@@ -13,8 +13,10 @@
 #[cfg(any(test, feature = "dev-fixtures"))]
 use crate::bridge_protocol::fixture_bridge_html;
 use crate::bridge_protocol::{BridgeCmd, BridgeState};
+use crate::queue::QueueState;
 use anyhow::{anyhow, Context, Result};
 use serde_json::json;
+use std::fs::OpenOptions;
 #[cfg(any(test, feature = "dev-fixtures"))]
 use std::io::Read;
 use std::io::{BufRead, BufReader, Write};
@@ -24,7 +26,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Configuration for the child bridge process (also used by the parent).
 #[derive(Clone, Debug)]
@@ -57,6 +59,139 @@ pub fn webview_profile_dir(data_dir: &Path) -> PathBuf {
     #[cfg(not(windows))]
     {
         data_dir.join("webview2")
+    }
+}
+
+/// Windows-only WebView2 additional browser arguments.
+///
+/// wry replaces its own default arguments when `with_additional_browser_args`
+/// is used, so we re-add the wry defaults (`--disable-features=...`) and the
+/// relay proxy flag explicitly. Never add `--no-proxy-server` or
+/// `--ignore-certificate-errors`: every page request must stay on the local
+/// relay.
+pub fn bridge_browser_args(relay_addr: SocketAddr) -> String {
+    format!(
+        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion \
+--autoplay-policy=no-user-gesture-required \
+--disable-background-timer-throttling \
+--disable-backgrounding-occluded-windows \
+--disable-renderer-backgrounding \
+--proxy-server=socks5://{}:{}",
+        relay_addr.ip(),
+        relay_addr.port()
+    )
+}
+
+/// Child-process log path: `<profile_dir parent>/logs/bridge.log`.
+/// Windows profile is `%LOCALAPPDATA%\Kordwin\webview2` → `%LOCALAPPDATA%\Kordwin\logs\bridge.log`;
+/// non-Windows `<data_dir>/webview2` → `<data_dir>/logs/bridge.log`.
+pub fn bridge_log_path(profile_dir: &Path) -> PathBuf {
+    let raw = profile_dir.to_string_lossy();
+    let sep = if raw.contains('\\') && !raw.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    let parent = raw
+        .rsplit_once(sep)
+        .map(|(p, _)| p.to_string())
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| raw.to_string());
+    if sep == '\\' {
+        PathBuf::from(format!("{parent}\\logs\\bridge.log"))
+    } else {
+        PathBuf::from(parent).join("logs").join("bridge.log")
+    }
+}
+
+#[derive(Clone)]
+struct BridgeLogger {
+    path: PathBuf,
+}
+
+impl BridgeLogger {
+    fn new(profile_dir: &Path) -> Self {
+        let path = bridge_log_path(profile_dir);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        Self { path }
+    }
+
+    fn log(&self, line: &str) {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
+            let clean = short_log(line);
+            let _ = writeln!(f, "[{ts}] {clean}");
+            let _ = f.flush();
+        }
+    }
+}
+
+fn short_log(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control())
+        .take(240)
+        .collect::<String>()
+}
+
+/// Host + path only (never query string / credentials) for diagnostics.
+fn safe_url_host_path(u: &str) -> (String, String) {
+    let rest = u.split("://").nth(1).unwrap_or(u);
+    let host = rest.split('/').next().unwrap_or("").to_string();
+    let path = rest
+        .split_once('/')
+        .map(|(_, p)| format!("/{}", p.split('?').next().unwrap_or("")))
+        .unwrap_or_default();
+    (host, path)
+}
+
+fn ipc_summary(payload: &str) -> Option<(String, bool)> {
+    let v: serde_json::Value = serde_json::from_str(payload).ok()?;
+    match v.get("type").and_then(|x| x.as_str())? {
+        "state" => {
+            let state = v.get("state").and_then(|x| x.as_str()).unwrap_or("");
+            let paused = v.get("paused").and_then(|x| x.as_bool()).unwrap_or(false);
+            let ready = v.get("readyState").and_then(|x| x.as_u64()).unwrap_or(0);
+            let found = v
+                .get("videoFound")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let vis = v.get("visibility").and_then(|x| x.as_str()).unwrap_or("");
+            let err = v.get("errorCode").and_then(|x| x.as_str()).unwrap_or("");
+            let ended = v.get("ended").and_then(|x| x.as_bool()).unwrap_or(false);
+            let pos = v.get("position").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            let dur = v.get("duration").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            Some((
+                format!(
+                    "state={state} paused={paused} readyState={ready} videoFound={found} visibility={vis} errorCode={err} ended={ended} pos={pos:.2} duration={dur:.2}"
+                ),
+                false,
+            ))
+        }
+        "log" => {
+            let event = v.get("event").and_then(|x| x.as_str()).unwrap_or("");
+            let host = v.get("host").and_then(|x| x.as_str()).unwrap_or("");
+            let path = v
+                .get("path")
+                .and_then(|x| x.as_str().map(|p| p.split('?').next().unwrap_or("")))
+                .unwrap_or("");
+            let code = v.get("code").and_then(|x| x.as_str()).unwrap_or("");
+            let vid = v.get("vid").and_then(|x| x.as_str()).unwrap_or("");
+            Some((
+                format!("page_event event={event} host={host} path={path} code={code} vid={vid}"),
+                true,
+            ))
+        }
+        "bridge_ready" => Some(("bridge_ready".to_string(), true)),
+        other => Some((format!("ipc type={other}"), true)),
     }
 }
 
@@ -168,8 +303,26 @@ pub fn spawn_bridge_process(cfg: &BridgeConfig) -> Result<BridgeHandles> {
                     match v.get("type").and_then(|x| x.as_str()) {
                         Some("state") => {
                             if let Some(st) = BridgeState::parse_ipc(&line) {
+                                if st.error_code.is_some() || st.state == Some(QueueState::Error) {
+                                    log::warn!(
+                                        "bridge state error code={} state={:?} ready={:?} paused={:?} found={:?}",
+                                        st.error_code.as_deref().unwrap_or(""),
+                                        st.state,
+                                        st.ready_state,
+                                        st.paused,
+                                        st.video_found
+                                    );
+                                }
                                 *shared_r.lock().unwrap() = st;
                             }
+                        }
+                        Some("log") => {
+                            let event = v.get("event").and_then(|x| x.as_str()).unwrap_or("");
+                            let host = v.get("host").and_then(|x| x.as_str()).unwrap_or("");
+                            let path = v.get("path").and_then(|x| x.as_str()).unwrap_or("");
+                            let code = v.get("code").and_then(|x| x.as_str()).unwrap_or("");
+                            let vid = v.get("vid").and_then(|x| x.as_str()).unwrap_or("");
+                            log::info!("bridge page event event={event} host={host} path={path} code={code} vid={vid}");
                         }
                         Some("fixture") => {
                             if let Some(p) = v.get("port").and_then(|x| x.as_u64()) {
@@ -192,6 +345,11 @@ pub fn spawn_bridge_process(cfg: &BridgeConfig) -> Result<BridgeHandles> {
                         }
                         Some("cmd_timeout") => {
                             timeouts_r.fetch_add(1, Ordering::Relaxed);
+                            log::warn!(
+                                "bridge child cmd eval failed cmd={} error={}",
+                                v.get("cmd").and_then(|x| x.as_str()).unwrap_or(""),
+                                v.get("error").and_then(|x| x.as_str()).unwrap_or("")
+                            );
                         }
                         _ => {}
                     }
@@ -205,6 +363,8 @@ pub fn spawn_bridge_process(cfg: &BridgeConfig) -> Result<BridgeHandles> {
         .name("kordwin-bridge-writer".into())
         .spawn(move || {
             for cmd in cmd_rx {
+                let label = cmd_label(&cmd);
+                log::info!("bridge cmd tx label={label}");
                 let line = match &cmd {
                     BridgeCmd::Load { video_id } => json!({"op":"load","video_id":video_id}),
                     BridgeCmd::Play => json!({"op":"play"}),
@@ -227,6 +387,7 @@ pub fn spawn_bridge_process(cfg: &BridgeConfig) -> Result<BridgeHandles> {
                 match guard.as_mut() {
                     Some(w) => {
                         if writeln!(w, "{line}").is_err() {
+                            log::warn!("bridge cmd tx failed: cmd port closed");
                             break;
                         }
                         let _ = w.flush();
@@ -292,29 +453,41 @@ pub fn run_bridge_process(args: &BridgeArgs) -> Result<()> {
     };
 
     let event_loop = EventLoop::new();
-    // Linux/X11: the GdkWindow must be REALIZED to provide a raw window
-    // handle for wry (P0 spike pattern) — build visible, then hide. A hidden
-    // window never steals focus.
-    // Windows: build already hidden (visible=false, not focusable) so the
-    // WebView2 bridge never steals focus or shows a taskbar button. Linux/X11:
-    // the GdkWindow must be REALIZED first to provide a raw handle for wry,
-    // then hidden immediately.
+    let profile_dir_for_log = cfg
+        .profile_dir
+        .clone()
+        .unwrap_or_else(|| webview_profile_dir(&kordwin_core::paths::data_dir()));
+    let logger = BridgeLogger::new(&profile_dir_for_log);
+    let (log_host, log_path) = safe_url_host_path(&url);
+    logger.log(&format!(
+        "bridge child start url_host={log_host} url_path={log_path} visible={} fixture={} log_path_rel=logs/bridge.log",
+        cfg.visible, cfg.fixture
+    ));
+    // Windows: keep the window SHOWN off-screen (-32000,-32000), no-activate,
+    // toolwindow + skip-taskbar. A hidden window / hidden WebView2 makes
+    // document.visibilityState='hidden' and lets Chromium throttle timers and
+    // pause media; off-screen visible keeps visibilityState='visible'.
+    // Linux/X11: the GdkWindow must be REALIZED to provide a raw window handle
+    // for wry (P0 spike pattern) — build visible, then hide.
     let realize_visible = cfg.visible || !cfg!(windows);
-    let window = WindowBuilder::new()
+    let mut wb = WindowBuilder::new()
         .with_title("Kordwin Bridge")
         .with_visible(realize_visible)
         .with_focused(cfg.visible)
         .with_focusable(cfg.visible)
-        .with_inner_size(tao::dpi::LogicalSize::new(960.0, 540.0))
-        .build(&event_loop)
-        .context("build bridge window")?;
+        .with_inner_size(tao::dpi::LogicalSize::new(960.0, 540.0));
+    if cfg!(windows) && !cfg.visible {
+        wb = wb.with_position(tao::dpi::PhysicalPosition::new(-32000i32, -32000i32));
+    }
+    let window = wb.build(&event_loop).context("build bridge window")?;
     if !cfg.visible {
         #[cfg(windows)]
         {
             use tao::platform::windows::WindowExtWindows;
             use windows_sys::Win32::UI::WindowsAndMessaging::{
-                GetWindowLongPtrW, SetWindowLongPtrW, ShowWindow, GWL_EXSTYLE, SW_HIDE,
-                WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+                GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
+                SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+                SW_SHOWNOACTIVATE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
             };
             let hwnd = window.hwnd() as windows_sys::Win32::Foundation::HWND;
             unsafe {
@@ -322,14 +495,29 @@ pub fn run_bridge_process(args: &BridgeArgs) -> Result<()> {
                 let next = (ex | WS_EX_NOACTIVATE as isize | WS_EX_TOOLWINDOW as isize)
                     & !(WS_EX_APPWINDOW as isize);
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next as _);
-                ShowWindow(hwnd, SW_HIDE);
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    -32000,
+                    -32000,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                );
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
             let _ = window.set_skip_taskbar(true);
+            logger.log(
+                "window_mode=offscreen-visible-noactivate x=-32000 y=-32000 skip_taskbar=true",
+            );
         }
         #[cfg(not(windows))]
         {
             window.set_visible(false);
+            logger.log("window_mode=hidden");
         }
+    } else {
+        logger.log("window_mode=visible-debug");
     }
     #[cfg(windows)]
     {
@@ -358,6 +546,7 @@ pub fn run_bridge_process(args: &BridgeArgs) -> Result<()> {
         let cmd_tx = cmd_tx.clone();
         let page_ready = page_ready.clone();
         let backlog = backlog.clone();
+        let logger = logger.clone();
         std::thread::Builder::new()
             .name("kordwin-bridge-child-cmdport".into())
             .spawn(move || {
@@ -404,11 +593,26 @@ pub fn run_bridge_process(args: &BridgeArgs) -> Result<()> {
                                     "stop" => BridgeCmd::Stop,
                                     _ => continue,
                                 };
-                                if page_ready.load(Ordering::Relaxed) {
+                                let label = cmd_label(&cmd);
+                                let detail = match &cmd {
+                                    BridgeCmd::Load { video_id } => format!(" videoId={video_id}"),
+                                    BridgeCmd::Seek { secs } => format!(" secs={secs:.2}"),
+                                    BridgeCmd::SetVolume { volume } => {
+                                        format!(" volume={volume:.2}")
+                                    }
+                                    BridgeCmd::SetMuted { muted } => format!(" muted={muted}"),
+                                    _ => String::new(),
+                                };
+                                let ready_now = page_ready.load(Ordering::Relaxed);
+                                logger.log(&format!(
+                                    "cmd recv label={label}{detail} page_ready={ready_now}"
+                                ));
+                                if ready_now {
                                     if cmd_tx.send(cmd).is_err() {
                                         return;
                                     }
                                 } else {
+                                    log::info!("bridge cmd queued label={label} page_ready=false");
                                     backlog.lock().unwrap().push(cmd);
                                 }
                             }
@@ -420,30 +624,56 @@ pub fn run_bridge_process(args: &BridgeArgs) -> Result<()> {
 
     // Shared persistent WebView2 profile (same directory as the real login
     // window) so sign-in cookies/storage are available to the playback page.
-    let profile_dir = cfg
-        .profile_dir
-        .clone()
-        .unwrap_or_else(|| webview_profile_dir(&kordwin_core::paths::data_dir()));
+    let profile_dir = profile_dir_for_log;
     let _ = std::fs::create_dir_all(&profile_dir);
+    logger.log("profile_ready_dir=true");
     let mut web_context = WebContext::new(Some(profile_dir));
 
     // IPC → parent stdout (state snapshots) + in-child shared for the ticker.
+    // WebView2 must stay visible=true even though its tao window is off-screen,
+    // otherwise the controller hides the page (visibilityState='hidden').
     let builder = WebViewBuilder::new_with_web_context(&mut web_context)
-        .with_visible(cfg.visible)
+        .with_visible(cfg.visible || cfg!(windows))
         .with_initialization_script(crate::bridge_protocol::bridge_init_script())
+        .with_navigation_handler({
+            let logger = logger.clone();
+            move |url: String| -> bool {
+                let (host, path) = safe_url_host_path(&url);
+                logger.log(&format!("nav host={host} path={path}"));
+                true
+            }
+        })
         .with_ipc_handler({
             let page_ready = page_ready.clone();
             let backlog = backlog.clone();
             let cmd_tx = cmd_tx.clone();
+            let logger = logger.clone();
+            let last_ipc = Arc::new(Mutex::new(String::new()));
             move |req: wry::http::Request<String>| {
                 let payload = req.body();
 
+                if let Some((summary, force)) = ipc_summary(payload) {
+                    let mut last = last_ipc.lock().unwrap();
+                    let core = summary
+                        .split(" pos=")
+                        .next()
+                        .unwrap_or(&summary)
+                        .to_string();
+                    if force || core != *last {
+                        logger.log(&summary);
+                        *last = core;
+                    }
+                }
                 // Child → parent: forward raw IPC JSON lines.
                 emit_raw_line(payload);
                 // First IPC message = page scripts have run: flush the backlog
                 // ONCE (swap prevents re-entry; single drain sends everything).
                 if !page_ready.swap(true, Ordering::Relaxed) {
                     let pending: Vec<BridgeCmd> = backlog.lock().unwrap().drain(..).collect();
+                    logger.log(&format!(
+                        "page_ready first_ipc=true backlog_flushed={}",
+                        pending.len()
+                    ));
                     for cmd in pending {
                         let _ = cmd_tx.send(cmd);
                     }
@@ -453,6 +683,17 @@ pub fn run_bridge_process(args: &BridgeArgs) -> Result<()> {
         .with_url(&url);
 
     // Page traffic through the local relay (P3-B hard requirement).
+    // On Windows with_additional_browser_args replaces wry's defaults, so the
+    // proxy flag is included in bridge_browser_args (socks5://relay).
+    #[cfg(windows)]
+    let builder = {
+        use wry::WebViewBuilderExtWindows;
+        builder.with_additional_browser_args(bridge_browser_args(cfg.relay_addr))
+    };
+    #[cfg(windows)]
+    logger.log(&format!(
+        "webview2_args configured=true autoplay=true background_throttling=disabled proxy=socks5 proxy_embedded=true"
+    ));
     let builder = builder.with_proxy_config(wry::ProxyConfig::Socks5(wry::ProxyEndpoint {
         host: cfg.relay_addr.ip().to_string(),
         port: cfg.relay_addr.port().to_string(),
@@ -460,7 +701,12 @@ pub fn run_bridge_process(args: &BridgeArgs) -> Result<()> {
 
     let webview = builder.build(&window).context("build bridge webview")?;
     let _keep = (webview, web_context);
+    logger.log(&format!(
+        "webview built url_host={log_host} url_path={log_path}"
+    ));
     emit_line(&json!({"type":"ready"}));
+    log::info!("bridge child webview built");
+    let loop_logger = logger.clone();
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Poll;
@@ -470,12 +716,15 @@ pub fn run_bridge_process(args: &BridgeArgs) -> Result<()> {
         while let Ok(cmd) = cmd_rx.recv_timeout(Duration::from_millis(100)) {
             let label = cmd_label(&cmd).to_string();
             let js = cmd_to_js(&cmd);
+            loop_logger.log(&format!("cmd eval label={label}"));
             if let Err(e) = _keep.0.evaluate_script(&js) {
-                emit_line(&json!({"type":"cmd_timeout","cmd":label,"error":format!("{e}")}));
+                let err = short_log(&format!("{e}"));
+                loop_logger.log(&format!("cmd eval_error label={label} error={err}"));
+                emit_line(&json!({"type":"cmd_timeout","cmd":label,"error":err}));
             }
         }
-        if cmd_rx.try_recv().is_err() && (matches!(event, tao::event::Event::LoopDestroyed)) {
-            // channel closed → child exits with the loop
+        if let tao::event::Event::LoopDestroyed = event {
+            loop_logger.log("event_loop destroyed exit");
         }
         #[cfg(target_os = "linux")]
         {
@@ -631,6 +880,54 @@ mod tests {
         let back = BridgeConfig::from_args(&parsed);
         assert_eq!(back.url, cfg.url);
         assert_eq!(back.profile_dir, cfg.profile_dir);
+    }
+
+    #[test]
+    fn browser_args_keep_proxy_and_enable_autoplay_no_throttle() {
+        let a = bridge_browser_args("127.0.0.1:45678".parse().unwrap());
+        for tok in [
+            "--autoplay-policy=no-user-gesture-required",
+            "--disable-background-timer-throttling",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion",
+            "--proxy-server=socks5://127.0.0.1:45678",
+        ] {
+            assert!(a.contains(tok), "missing {tok} in {a}");
+        }
+        assert!(
+            !a.contains("--no-proxy-server"),
+            "proxy must never be bypassed"
+        );
+        assert!(!a.contains("--ignore-certificate-errors"));
+        println!("BRIDGE_ARGS proxy_kept=true autoplay=true throttle_disabled=true PASS");
+    }
+
+    #[test]
+    fn bridge_log_path_is_sibling_logs_dir() {
+        let p = bridge_log_path(Path::new("/tmp/kordwin-data/webview2"));
+        assert_eq!(p, PathBuf::from("/tmp/kordwin-data/logs/bridge.log"));
+        let win = bridge_log_path(Path::new(r"C:\Users\a\AppData\Local\Kordwin\webview2"));
+        assert_eq!(
+            win,
+            PathBuf::from(r"C:\Users\a\AppData\Local\Kordwin\logs\bridge.log")
+        );
+    }
+
+    #[test]
+    fn ipc_summary_omits_secrets_and_query_strings() {
+        let state = r#"{"type":"state","state":"error","position":1.0,"duration":10,"error":"cookie=SAPISID secret","errorCode":"PlayRejected","readyState":2,"paused":true,"videoFound":true,"visibility":"visible"}"#;
+        let (summary, force) = ipc_summary(state).unwrap();
+        assert!(!force);
+        assert!(summary.contains("errorCode=PlayRejected"));
+        assert!(summary.contains("visibility=visible"));
+        assert!(!summary.contains("SAPISID"));
+        let log = r#"{"type":"log","event":"page_loaded","host":"music.youtube.com","path":"/watch","code":"","vid":"abc"}"#;
+        let (ls, force2) = ipc_summary(log).unwrap();
+        assert!(force2);
+        assert!(ls.contains("page_loaded"));
+        assert!(ls.contains("music.youtube.com"));
+        assert!(!ls.contains("?"));
     }
 
     #[cfg(feature = "dev-fixtures")]

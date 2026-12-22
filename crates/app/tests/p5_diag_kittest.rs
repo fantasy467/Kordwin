@@ -153,8 +153,20 @@ fn about_page_exports_local_redacted_diag_bundle() {
     // UI shows the done status line too.
     harness.run();
     assert!(harness.query_by_label_contains("已导出：").is_some());
+    // P7-F1d: path + copy/open-folder buttons appear after a successful export.
+    assert_eq!(
+        harness.state().diag_export_path.as_deref(),
+        Some(Path::new(&zip_path)),
+        "exported path stored for hand-off buttons"
+    );
+    assert!(harness.query_by_label("复制路径").is_some());
+    assert!(harness.query_by_label("打开所在文件夹").is_some());
+    harness.get_by_label("复制路径").click();
+    harness.run();
+    assert!(harness.state().diag_path_copied);
+    assert!(harness.query_by_label("已复制路径").is_some());
     println!(
-        "DIAG_UI export=PASS files={} bytes={} sentinel_hits=0 status_below_button=PASS",
+        "DIAG_UI export=PASS files={} bytes={} sentinel_hits=0 status_below_button=PASS copy_btn=PASS open_folder_btn=PASS",
         entries.len(),
         bytes.len()
     );

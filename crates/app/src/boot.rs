@@ -10,11 +10,21 @@ pub const WELCOME_DONE_KEY: &str = "welcome.done";
 pub const ONBOARDED_KEY: &str = "onboarded";
 pub const HOME_CACHE_KEY: &str = "home";
 pub const EXPLORE_CACHE_KEY: &str = "explore";
-pub const LIBRARY_CACHE_KEY: &str = "library";
+/// P7-F1d: cache key version bumped after the thumbnail parsing fix so old
+/// cached playlists (without covers) are ignored and re-fetched.
+pub const LIBRARY_CACHE_KEY: &str = "library:v2";
+/// Legacy unversioned key; never read, only checked for a diagnostic log.
+pub const LIBRARY_CACHE_KEY_V1: &str = "library";
 /// Theme tier + reduced-motion overlay persisted as JSON in P6.
 pub const THEME_STATE_KEY: &str = "theme.state";
 /// P4-C: persisted UI language (`zh` / `en`).
 pub const LANG_KEY: &str = "i18n.lang";
+
+/// P7-F1d: a cached library whose playlist cards still have zero covers is
+/// treated as stale (old parser result) and refreshed in the background.
+pub fn library_cache_needs_refresh(page: &ytm_api::LibraryPage) -> bool {
+    !page.playlists.is_empty() && page.playlists.iter().all(|p| p.thumbnails.is_empty())
+}
 
 pub struct Boot {
     pub data_dir: PathBuf,
@@ -193,6 +203,8 @@ pub fn boot(data_dir: PathBuf) -> Boot {
             if let Ok(parsed) = serde_json::from_str::<ytm_api::LibraryPage>(&page.json) {
                 cached_library = Some((parsed, page.fetched_at));
             }
+        } else if matches!(s.get_page(LIBRARY_CACHE_KEY_V1), Ok(Some(_))) {
+            log::info!("library cache v1 ignored (key version bumped to library:v2)");
         }
         visitor_data = s.get_meta("visitor_data").ok().flatten();
         queue_raw = s.get(crate::queue_store::QUEUE_KEY).ok().flatten();
@@ -264,4 +276,34 @@ pub fn save_proxy_doc(store: &Store, doc: &ProxyConfigDoc) -> anyhow::Result<()>
     store.set(PROXY_CONFIG_KEY, &json)?;
     log::info!("proxy config saved: {}", doc.proxy.redacted_summary());
     Ok(())
+}
+
+#[cfg(test)]
+mod library_cache_tests {
+    use super::*;
+    use ytm_api::{LibraryPage, Thumbnail, TrackItem};
+
+    #[test]
+    fn library_cache_key_is_versioned_and_zero_cover_cache_is_stale() {
+        assert_eq!(LIBRARY_CACHE_KEY, "library:v2");
+        assert_ne!(LIBRARY_CACHE_KEY, LIBRARY_CACHE_KEY_V1);
+        let mut page = LibraryPage::default();
+        page.playlists.push(TrackItem {
+            title: "赞过的音乐".into(),
+            ..Default::default()
+        });
+        assert!(
+            library_cache_needs_refresh(&page),
+            "playlists with zero covers must be refreshed"
+        );
+        page.playlists[0].thumbnails.push(Thumbnail {
+            url: "https://lh3.googleusercontent.com/x=w226-h226-l90-rj".into(),
+            width: Some(226),
+            height: Some(226),
+        });
+        assert!(!library_cache_needs_refresh(&page));
+        let empty = LibraryPage::default();
+        assert!(!library_cache_needs_refresh(&empty));
+        println!("LIBRARY_CACHE key=library:v2 stale_zero_covers=true fresh_with_cover=false PASS");
+    }
 }

@@ -12,13 +12,14 @@
 
 use kordwin_engine::backend::{BackendError, BackendKind, PlayerBackend};
 use kordwin_engine::bridge_process::{
-    spawn_bridge_process, webview_profile_dir, BridgeConfig, BridgeHandles,
+    append_bridge_log, spawn_bridge_process, webview_profile_dir, BridgeConfig, BridgeHandles,
 };
-use kordwin_engine::bridge_protocol::BridgeBackend;
+use kordwin_engine::bridge_protocol::{nav_watchdog_action, BridgeBackend, NavWatchdogAction};
 use kordwin_engine::queue::{PlayerEvent, QueueState, TrackRef};
 use kordwin_proxy::EgressManager;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 struct LiveBridge {
     backend: BridgeBackend,
@@ -31,6 +32,10 @@ pub struct RealBridgeBackend {
     manager: Arc<EgressManager>,
     profile_dir: PathBuf,
     inner: Option<LiveBridge>,
+    /// Last volume pushed by the controller; replayed after a watchdog restart.
+    last_volume: f32,
+    /// Automatic navigation restarts since the last Playing/Progress event.
+    restart_attempts: u8,
 }
 
 impl RealBridgeBackend {
@@ -39,6 +44,8 @@ impl RealBridgeBackend {
             manager,
             profile_dir: webview_profile_dir(data_dir),
             inner: None,
+            last_volume: 1.0,
+            restart_attempts: 0,
         }
     }
 
@@ -90,10 +97,7 @@ impl RealBridgeBackend {
         Ok(self.inner.as_mut().expect("inner just set"))
     }
 
-    /// Stop the hidden bridge process (called before opening the login window,
-    /// on proxy hot-switch and on drop/app shutdown). The shared WebView
-    /// profile is released so the login window can open it cleanly.
-    pub fn reset(&mut self) {
+    fn kill_child(&mut self) {
         if let Some(mut live) = self.inner.take() {
             let pid = live.child.id();
             let kill_res = live.child.kill();
@@ -103,6 +107,32 @@ impl RealBridgeBackend {
                 kill_res.is_ok(),
                 wait_res.ok().map(|s| s.to_string())
             );
+        }
+    }
+
+    /// Stop the hidden bridge process (called before opening the login window,
+    /// on proxy hot-switch and on drop/app shutdown). The shared WebView
+    /// profile is released so the login window can open it cleanly.
+    pub fn reset(&mut self) {
+        self.kill_child();
+        self.restart_attempts = 0;
+    }
+}
+
+/// Advance the automatic navigation-restart counter for one watchdog tick.
+/// Returns `(action, retries_before_or_attempt)`; `GiveUp` resets the counter
+/// so a later user retry starts a fresh two-restart budget.
+fn watchdog_action_for(elapsed: Duration, attempts: &mut u8) -> (NavWatchdogAction, u8) {
+    let before = *attempts;
+    match nav_watchdog_action(elapsed, before) {
+        NavWatchdogAction::Wait => (NavWatchdogAction::Wait, before),
+        NavWatchdogAction::Restart => {
+            *attempts = before.saturating_add(1);
+            (NavWatchdogAction::Restart, *attempts)
+        }
+        NavWatchdogAction::GiveUp => {
+            *attempts = 0;
+            (NavWatchdogAction::GiveUp, before)
         }
     }
 }
@@ -135,6 +165,7 @@ impl PlayerBackend for RealBridgeBackend {
     }
 
     fn set_volume(&mut self, volume: f32) -> Result<(), BackendError> {
+        self.last_volume = volume.clamp(0.0, 1.0);
         self.ensure()?.backend.set_volume(volume)
     }
 
@@ -161,10 +192,85 @@ impl PlayerBackend for RealBridgeBackend {
     }
 
     fn poll_events(&mut self) -> Vec<PlayerEvent> {
-        match self.inner.as_mut() {
+        let mut events = match self.inner.as_mut() {
             Some(l) => l.backend.poll_events(),
             None => Vec::new(),
+        };
+        let (expired, vid, elapsed) = match self.inner.as_ref() {
+            Some(l) => (
+                l.backend.nav_watchdog_expired(),
+                l.backend.active_load_video().unwrap_or_default(),
+                l.backend.active_load_elapsed().unwrap_or(Duration::ZERO),
+            ),
+            None => (false, String::new(), Duration::ZERO),
+        };
+        if expired {
+            let (action, retries_or_attempt) =
+                watchdog_action_for(elapsed, &mut self.restart_attempts);
+            match action {
+                NavWatchdogAction::Wait => {}
+                NavWatchdogAction::Restart => {
+                    let attempt = retries_or_attempt;
+                    let line = format!(
+                        "nav watchdog fired action=restart_bridge video_id={vid} attempt={attempt} elapsed_ms={}",
+                        elapsed.as_millis()
+                    );
+                    log::warn!("{line}");
+                    append_bridge_log(&self.profile_dir, &line);
+                    let track = self.inner.as_ref().and_then(|l| l.backend.current_track());
+                    self.kill_child();
+                    let volume = self.last_volume;
+                    match self.ensure() {
+                        Ok(live) => {
+                            if let Some(track) = track {
+                                let _ = live.backend.load(&track);
+                                let _ = live.backend.set_volume(volume);
+                                let _ = live.backend.play();
+                            }
+                            let pid = live.child.id();
+                            let line2 = format!(
+                                "nav watchdog restart ok pid={pid} attempt={attempt} replay=true"
+                            );
+                            log::info!("{line2}");
+                            append_bridge_log(&self.profile_dir, &line2);
+                        }
+                        Err(e) => {
+                            let line2 = format!(
+                                "nav watchdog restart failed attempt={attempt} error={}",
+                                e.0
+                            );
+                            log::warn!("{line2}");
+                            append_bridge_log(&self.profile_dir, &line2);
+                            events.push(PlayerEvent::Error {
+                                message: format!(
+                                    "播放桥导航失联，重启失败：{}。下一步：检查本地中继/网络后点击重试。",
+                                    e.0
+                                ),
+                            });
+                        }
+                    }
+                }
+                NavWatchdogAction::GiveUp => {
+                    let line = format!(
+                        "nav watchdog fired action=error retries_exhausted={retries_or_attempt} video_id={vid} elapsed_ms={}",
+                        elapsed.as_millis()
+                    );
+                    log::error!("{line}");
+                    append_bridge_log(&self.profile_dir, &line);
+                    self.kill_child();
+                    events.push(PlayerEvent::Error {
+                        message: "播放桥连续导航超时（已自动重启 2 次仍无新页面）。下一步：检查本地中继/网络后点击重试。".into(),
+                    });
+                }
+            }
         }
+        if events
+            .iter()
+            .any(|e| matches!(e, PlayerEvent::Playing | PlayerEvent::Progress { .. }))
+        {
+            self.restart_attempts = 0;
+        }
+        events
     }
 
     fn shutdown(&mut self) {
@@ -173,7 +279,44 @@ impl PlayerBackend for RealBridgeBackend {
 
     fn reset_session(&mut self) {
         // Explicit retry: kill the hidden bridge and respawn with fresh
-        // health/pending state (keeps the shared WebView2 profile).
+        // health/pending/watchdog state (keeps the shared WebView2 profile).
         self.reset();
+    }
+}
+
+#[cfg(test)]
+mod p7_f1d_watchdog_tests {
+    use super::*;
+    use kordwin_engine::bridge_protocol::NAV_WATCHDOG;
+
+    #[test]
+    fn watchdog_restart_path_two_restarts_then_give_up_and_reset() {
+        let mut attempts = 0u8;
+        assert_eq!(
+            watchdog_action_for(Duration::from_secs(8), &mut attempts),
+            (NavWatchdogAction::Wait, 0)
+        );
+        assert_eq!(
+            watchdog_action_for(NAV_WATCHDOG, &mut attempts),
+            (NavWatchdogAction::Restart, 1)
+        );
+        assert_eq!(attempts, 1);
+        // A tick below threshold keeps the attempt count.
+        assert_eq!(
+            watchdog_action_for(Duration::from_secs(8), &mut attempts),
+            (NavWatchdogAction::Wait, 1)
+        );
+        assert_eq!(
+            watchdog_action_for(NAV_WATCHDOG, &mut attempts),
+            (NavWatchdogAction::Restart, 2)
+        );
+        assert_eq!(
+            watchdog_action_for(NAV_WATCHDOG, &mut attempts),
+            (NavWatchdogAction::GiveUp, 2)
+        );
+        assert_eq!(attempts, 0, "GiveUp resets counter for a later user retry");
+        println!(
+            "WATCHDOG_RESTART_PATH wait=0 restart=1 restart=2 giveup=retries_exhausted:2 reset=0 PASS"
+        );
     }
 }

@@ -777,7 +777,15 @@ fn explore_mood_categories_parse_params_and_titles() {
     let page = ytm_api::parse::parse_explore_browse(&v(EXPLORE_MOODS));
     assert_eq!(page.sections.len(), 1);
     assert_eq!(page.sections[0].title, "流派");
-    assert_eq!(page.sections[0].items.len(), 2);
+    assert_eq!(page.sections[0].items.len(), 5);
+    assert!(page.sections[0]
+        .items
+        .iter()
+        .all(|i| i.icon.as_deref() == Some("STICKER_EMOTICON")));
+    assert!(page.sections[0]
+        .items
+        .iter()
+        .any(|i| i.title == "1980s" && i.params.is_some()));
     let chill = &page.sections[0].items[0];
     assert_eq!(chill.title, "Chill");
     assert_eq!(

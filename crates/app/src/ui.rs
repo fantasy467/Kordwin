@@ -266,6 +266,10 @@ pub struct KordwinUi {
     pub diag_export_status: Option<String>,
     /// Whether the last export succeeded (colors the status line).
     pub diag_export_ok: bool,
+    /// P7-F1d: full path of the last successful diagnostics zip for copy/open.
+    pub diag_export_path: Option<PathBuf>,
+    pub diag_path_copied: bool,
+    pub diag_open_error: Option<String>,
     /// Wgpu adapter description (name | backend | device type), for local diagnostics.
     pub gpu_adapter_desc: Option<String>,
     // ---------------- P4-B: keyboard & overlays ----------------
@@ -450,6 +454,19 @@ impl KordwinUi {
     pub fn new(boot: Boot, process_start: Instant) -> Self {
         let mut ui = Self::new_inner(boot, process_start);
         ui.start_home_load();
+        // P7-F1d: after session restore, refresh missing/stale library cache in
+        // the background (v1 cache ignored by key; zero-cover cache treated as old).
+        if ui.session.is_authenticated() {
+            let stale = ui
+                .library
+                .as_ref()
+                .map(crate::boot::library_cache_needs_refresh)
+                .unwrap_or(true);
+            if stale {
+                log::info!("library cache missing_or_stale=true -> background refresh at startup");
+                ui.start_library_load();
+            }
+        }
         ui
     }
 
@@ -606,6 +623,9 @@ impl KordwinUi {
             diag_exporting: false,
             diag_export_status: None,
             diag_export_ok: false,
+            diag_export_path: None,
+            diag_path_copied: false,
+            diag_open_error: None,
             gpu_adapter_desc: None,
             help_open: false,
             native_show_requests: 0,
@@ -1270,8 +1290,20 @@ impl KordwinUi {
             Route::Explore => self.start_explore_load(),
             Route::Detail(kind, id) => self.start_detail_load(*kind, id.clone()),
             Route::Library => {
-                if self.session.is_authenticated() && self.library.is_none() {
-                    self.start_library_load();
+                if self.session.is_authenticated() {
+                    let stale = self
+                        .library
+                        .as_ref()
+                        .map(crate::boot::library_cache_needs_refresh)
+                        .unwrap_or(true);
+                    if stale {
+                        if self.library.is_some() {
+                            log::info!(
+                                "library cache stale_or_zero_covers=true -> background refresh"
+                            );
+                        }
+                        self.start_library_load();
+                    }
                 }
             }
             Route::Search | Route::Settings(_) | Route::NowPlaying => {}
@@ -1368,10 +1400,16 @@ impl KordwinUi {
                             .await;
                         }
                     }
+                    let covers = page
+                        .playlists
+                        .iter()
+                        .filter(|p| !p.thumbnails.is_empty())
+                        .count();
                     log::info!(
-                        "library loaded: playlists={} liked={} skipped={}",
+                        "library loaded: playlists={} liked={} covers={} skipped={}",
                         page.playlists.len(),
                         page.liked_songs.len(),
+                        covers,
                         page.skipped_renderers
                     );
                     let _ = tx.send(BgMsg::Library(Ok(page)));
@@ -1598,6 +1636,12 @@ impl KordwinUi {
         self.search.active_query = query.clone();
         self.search.loading = true;
         self.search.error = None;
+        let qlog = query
+            .chars()
+            .take(80)
+            .collect::<String>()
+            .replace('\n', " ");
+        log::info!("search request query={qlog}");
         let Some(handle) = self.handle.clone() else {
             return;
         };
@@ -1951,8 +1995,24 @@ impl KordwinUi {
                         continue; // stale result from a debounced-away query
                     }
                     self.search.loading = false;
+                    let qlog = query
+                        .chars()
+                        .take(80)
+                        .collect::<String>()
+                        .replace('\n', " ");
                     match result {
                         Ok(res) => {
+                            log::info!(
+                                "search loaded query={} results={} albums={} artists={} songs={} playlists={} top={} skipped={}",
+                                qlog,
+                                res.total(),
+                                res.albums.len(),
+                                res.artists.len(),
+                                res.songs.len(),
+                                res.playlists.len(),
+                                res.top_result.is_some(),
+                                res.skipped_unknown
+                            );
                             self.search.results = Some(*res);
                             self.search.error = None;
                             if let Some(s) = &self.store {
@@ -1970,7 +2030,10 @@ impl KordwinUi {
                                 .and_then(|s| s.search_history().ok())
                                 .unwrap_or_default();
                         }
-                        Err(e) => self.search.error = Some(e),
+                        Err(e) => {
+                            log::warn!("search failed query={qlog} error={e}");
+                            self.search.error = Some(e);
+                        }
                     }
                 }
                 BgMsg::Detail(Ok((data, ts, from_cache))) => {
@@ -2025,12 +2088,18 @@ impl KordwinUi {
                                 &[&sum.zip_path.display().to_string()],
                             ));
                             self.diag_export_ok = true;
+                            self.diag_export_path = Some(sum.zip_path.clone());
+                            self.diag_path_copied = false;
+                            self.diag_open_error = None;
                         }
                         Err(e) => {
                             log::warn!("diagnostics export failed: {e}");
                             self.diag_export_status =
                                 Some(format!("{}{}", t(Key::DiagExportFailedPrefix), e));
                             self.diag_export_ok = false;
+                            self.diag_export_path = None;
+                            self.diag_path_copied = false;
+                            self.diag_open_error = None;
                         }
                     }
                 }
@@ -3788,6 +3857,66 @@ impl KordwinUi {
                                         .wrap(),
                                     );
                                 }
+                                // P7-F1d: convenient hand-off of the exported zip
+                                // (copy full path / open its folder). No new deps.
+                                if self.diag_export_ok {
+                                    if let Some(path) = self.diag_export_path.clone() {
+                                        let reduced = self.theme.reduced_motion;
+                                        ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            let copy = expressive_button(
+                                                ui,
+                                                egui::Id::new("about_diag_copy_path"),
+                                                t(Key::BtnCopyDiagPath),
+                                                None,
+                                                ButtonKind::Tonal,
+                                                false,
+                                                true,
+                                                reduced,
+                                            );
+                                            if Self::activated(ui, &copy) {
+                                                ui.ctx().copy_text(path.display().to_string());
+                                                self.diag_path_copied = true;
+                                                self.diag_open_error = None;
+                                            }
+                                            let open = expressive_button(
+                                                ui,
+                                                egui::Id::new("about_diag_open_folder"),
+                                                t(Key::BtnOpenDiagFolder),
+                                                Some(Icon::Explore),
+                                                ButtonKind::Outlined,
+                                                false,
+                                                true,
+                                                reduced,
+                                            );
+                                            if Self::activated(ui, &open) {
+                                                match open_in_file_manager(&path) {
+                                                    Ok(()) => self.diag_open_error = None,
+                                                    Err(e) => {
+                                                        self.diag_open_error = Some(fmt_n(
+                                                            t(Key::DiagOpenFolderFailedFmt),
+                                                            &[&e],
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                        });
+                                        if self.diag_path_copied {
+                                            ui.label(
+                                                egui::RichText::new(t(Key::DiagPathCopied))
+                                                    .size(12.0)
+                                                    .color(roles_ctx(ui.ctx()).success),
+                                            );
+                                        }
+                                        if let Some(e) = &self.diag_open_error {
+                                            ui.label(
+                                                egui::RichText::new(e)
+                                                    .size(12.0)
+                                                    .color(roles_ctx(ui.ctx()).warning),
+                                            );
+                                        }
+                                    }
+                                }
                                 ui.label(
                                     egui::RichText::new(t(Key::CrashHint))
                                         .size(12.0)
@@ -4268,6 +4397,10 @@ impl KordwinUi {
             return;
         }
         self.diag_exporting = true;
+        self.diag_export_status = None;
+        self.diag_export_path = None;
+        self.diag_path_copied = false;
+        self.diag_open_error = None;
         let data_dir = self.data_dir.clone();
         let out = crate::diag::default_export_path(&data_dir);
         let gpu: Option<String> = self.gpu_adapter_desc.clone();
@@ -5429,11 +5562,13 @@ impl KordwinUi {
             }
             ui.add_space(4.0);
         }
-        self.render_search_section(ui, t(Key::SongsSection), &res.songs);
-        self.render_search_section(ui, t(Key::VideosSection), &res.videos);
+        // P7-F1d: show albums/artists/playlists before the long songs/videos
+        // lists so a query like H3M exposes its album card without scrolling.
         self.render_search_section(ui, t(Key::AlbumsSection), &res.albums);
         self.render_search_section(ui, t(Key::ArtistsSection), &res.artists);
         self.render_search_section(ui, t(Key::PlaylistsSection), &res.playlists);
+        self.render_search_section(ui, t(Key::SongsSection), &res.songs);
+        self.render_search_section(ui, t(Key::VideosSection), &res.videos);
     }
 
     fn render_search_section(&mut self, ui: &mut egui::Ui, title: &str, items: &[TrackItem]) {
@@ -7186,8 +7321,70 @@ fn track_ref_from_item(item: &TrackItem) -> Option<TrackRef> {
 }
 
 fn category_icon(item: &TrackItem) -> Icon {
+    let title = item.title.to_lowercase();
     let hint = item.icon.as_deref().unwrap_or("");
     let bid = item.browse_id.as_deref().unwrap_or("");
+    let has = |keys: &[&str]| keys.iter().any(|k| title.contains(k));
+    // Decade / era categories → Repeat.
+    if has(&[
+        "decade", "年代", "1980", "1990", "2000", "2010", "2020", "70s", "80s", "90s", "oldies",
+        "怀旧",
+    ]) {
+        return Icon::Repeat;
+    }
+    // Genres / styles → Sliders.
+    if has(&[
+        "genre",
+        "流派",
+        "dance",
+        "electronic",
+        "rock",
+        "pop",
+        "hip-hop",
+        "hip hop",
+        "rap",
+        "jazz",
+        "classical",
+        "country",
+        "folk",
+        "metal",
+        "latin",
+        "k-pop",
+        "j-pop",
+        "r&b",
+        "电子",
+        "摇滚",
+        "流行",
+        "嘻哈",
+        "说唱",
+        "爵士",
+        "古典",
+        "民谣",
+        "金属",
+        "拉丁",
+    ]) {
+        return Icon::Sliders;
+    }
+    // Activities / scenes → Play.
+    if has(&[
+        "workout", "activity", "party", "commute", "travel", "running", "gym", "活动", "运动",
+        "派对", "通勤", "旅行", "跑步", "健身",
+    ]) {
+        return Icon::Play;
+    }
+    // Morning/focus scenes → Sparkle.
+    if has(&[
+        "morning", "focus", "study", "scene", "场景", "专注", "学习", "清晨",
+    ]) {
+        return Icon::Sparkle;
+    }
+    // Relaxing moods → Heart.
+    if has(&[
+        "chill", "relax", "sleep", "mood", "romance", "happy", "sad", "calm", "心情", "放松",
+        "放松", "夜晚", "浪漫", "治愈",
+    ]) {
+        return Icon::Heart;
+    }
     if hint.contains("NEW_RELEASE") || bid.contains("new_releases") {
         Icon::Sparkle
     } else if hint.contains("TRENDING") || bid.contains("charts") {
@@ -7196,6 +7393,46 @@ fn category_icon(item: &TrackItem) -> Icon {
         Icon::Heart
     } else {
         Icon::Explore
+    }
+}
+
+/// Open the folder containing `path` in the OS file manager (Windows selects
+/// the file via `explorer.exe /select,"<path>"`, falling back to opening the
+/// parent directory; other OSes use `xdg-open`).
+fn open_in_file_manager(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let select = format!("/select,\"{}\"", path.display());
+        match std::process::Command::new("explorer.exe")
+            .arg(&select)
+            .status()
+        {
+            Ok(_) => Ok(()),
+            Err(first_err) => {
+                let dir = path.parent().unwrap_or(path);
+                std::process::Command::new("explorer.exe")
+                    .arg(dir)
+                    .status()
+                    .map(|_| ())
+                    .map_err(|e| format!("{first_err}; fallback: {e}"))
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let dir = path.parent().unwrap_or(path);
+        let status = std::process::Command::new("xdg-open")
+            .arg(dir)
+            .status()
+            .map_err(|e| e.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "xdg-open exit code {}",
+                status.code().unwrap_or(-1)
+            ))
+        }
     }
 }
 
@@ -7531,5 +7768,41 @@ fn truncate_chars(s: &str, max: usize) -> String {
         let mut out: String = s.chars().take(max).collect();
         out.push('…');
         out
+    }
+}
+
+#[cfg(test)]
+mod p7_f1d_icon_tests {
+    use super::*;
+
+    fn cat(title: &str, hint: &str) -> TrackItem {
+        TrackItem {
+            title: title.into(),
+            icon: Some(hint.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn category_icons_distinguish_mood_genre_scene_decade_activity() {
+        let mood = category_icon(&cat("Chill", "STICKER_EMOTICON"));
+        let genre = category_icon(&cat("Dance & Electronic", "STICKER_EMOTICON"));
+        let decade = category_icon(&cat("1980s", "STICKER_EMOTICON"));
+        let scene = category_icon(&cat("Focus", "STICKER_EMOTICON"));
+        let activity = category_icon(&cat("Workout", "STICKER_EMOTICON"));
+        assert_eq!(mood, Icon::Heart);
+        assert_eq!(genre, Icon::Sliders);
+        assert_eq!(decade, Icon::Repeat);
+        assert_eq!(scene, Icon::Sparkle);
+        assert_eq!(activity, Icon::Play);
+        // Five representative families map to five distinct existing icons.
+        let set: std::collections::HashSet<u8> = [mood, genre, decade, scene, activity]
+            .into_iter()
+            .map(|i| i as u8)
+            .collect();
+        assert_eq!(set.len(), 5, "icons must be differentiated: {set:?}");
+        println!(
+            "CATEGORY_ICONS mood/chill={mood:?} genre={genre:?} decade={decade:?} activity={activity:?} PASS"
+        );
     }
 }

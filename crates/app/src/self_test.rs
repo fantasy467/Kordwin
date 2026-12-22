@@ -97,6 +97,10 @@ pub struct SelfTestObs {
     /// (raw error text is never copied into the report).
     pub action_error: Option<String>,
     pub cover_result: Option<CoverCheckSummary>,
+    /// P7-F1g: cumulative backend transient navigation AbortErrors ignored.
+    pub transient_aborts: u64,
+    /// Current track video id (for next/prev step detail).
+    pub current_video_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -156,10 +160,25 @@ pub struct SelfTestMachine {
     wait_started_ms: u64,
     started_ms: u64,
     cancelled: bool,
+    /// Backend transient-abort counter at the start of the current step.
+    step_abort_base: u64,
+    abort_base_initialized: bool,
 }
 
 fn is_error_state(state: QueueState) -> bool {
     state == QueueState::Error
+}
+
+fn state_token(state: QueueState) -> &'static str {
+    match state {
+        QueueState::Idle => "idle",
+        QueueState::Loading => "loading",
+        QueueState::Playing => "playing",
+        QueueState::Paused => "paused",
+        QueueState::Buffering => "buffering",
+        QueueState::Error => "error",
+        QueueState::Stopped => "stopped",
+    }
 }
 
 impl SelfTestMachine {
@@ -173,6 +192,8 @@ impl SelfTestMachine {
             wait_started_ms: now_ms,
             started_ms: now_ms,
             cancelled: false,
+            step_abort_base: 0,
+            abort_base_initialized: false,
         };
         let login_status = if m.env.login_ok {
             StepStatus::Pass
@@ -428,15 +449,26 @@ impl SelfTestMachine {
         }
     }
 
+    fn transient_new(&self, obs: &SelfTestObs) -> u64 {
+        obs.transient_aborts.saturating_sub(self.step_abort_base)
+    }
+
     /// Advance the state machine by one tick. Timestamps are milliseconds
     /// relative to the self-test start (virtual clock in tests). Completing a
     /// step can immediately emit the next step's action in the same tick.
     pub fn tick(&mut self, now_ms: u64, obs: &SelfTestObs) -> Vec<SelfTestAction> {
+        if !self.abort_base_initialized {
+            self.step_abort_base = obs.transient_aborts;
+            self.abort_base_initialized = true;
+        }
         let mut actions = Vec::new();
         for _ in 0..8 {
             let prev_phase = self.phase;
             let prev_step = self.current_step;
             let step_actions = self.tick_once(now_ms, obs);
+            if self.current_step != prev_step {
+                self.step_abort_base = obs.transient_aborts;
+            }
             if !step_actions.is_empty() {
                 actions.extend(step_actions);
                 break;
@@ -485,38 +517,28 @@ impl SelfTestMachine {
                 if obs.action_error.is_some() {
                     self.initial_attempt_failed(now, idx, "op_error", max_attempts);
                 } else if obs.player_state == QueueState::Playing {
-                    let elapsed = now.saturating_sub(self.step_started_ms);
+                    let elapsed = now.saturating_sub(self.wait_started_ms);
                     let vid = sanitize_token(&self.env.candidates[idx].video_id);
+                    let ignored = self.transient_new(obs);
                     self.finish_current(
                         now,
                         StepStatus::Pass,
-                        format!("attempt={};video_id={};load_ms={elapsed}", idx + 1, vid),
+                        format!(
+                            "attempt={};video_id={};load_ms={elapsed};ignored_transient_errors={ignored}",
+                            idx + 1,
+                            vid
+                        ),
                     );
                     self.push_step(STEP_ENV_BRIDGE, StepStatus::Pass, 0, "started=true");
                     self.advance_after(now, Phase::Next { issued: false }, STEP_PLAY_NEXT);
-                } else if is_error_state(obs.player_state) {
+                } else if is_error_state(obs.player_state) && self.transient_new(obs) == 0 {
                     self.initial_attempt_failed(now, idx, "state=error", max_attempts);
                 } else if now.saturating_sub(self.wait_started_ms) >= INITIAL_LOAD_TIMEOUT_MS {
                     self.initial_attempt_failed(now, idx, "timeout_15s", max_attempts);
                 }
             }
             Phase::Next { issued } | Phase::Prev { issued } => {
-                let (is_next, step, next_phase, next_step) = if matches!(phase, Phase::Next { .. })
-                {
-                    (
-                        true,
-                        STEP_PLAY_NEXT,
-                        Phase::Prev { issued: false },
-                        STEP_PLAY_PREV,
-                    )
-                } else {
-                    (
-                        false,
-                        STEP_PLAY_PREV,
-                        Phase::Pause { issued: false },
-                        STEP_PLAY_PAUSE,
-                    )
-                };
+                let is_next = matches!(phase, Phase::Next { .. });
                 let timeout_ms = if is_next {
                     NEXT_TIMEOUT_MS
                 } else {
@@ -536,54 +558,129 @@ impl SelfTestMachine {
                     });
                     return actions;
                 }
+                let ignored = self.transient_new(obs);
+                let mut outcome: Option<(StepStatus, String)> = None;
                 if obs.action_error.is_some() {
-                    self.finish_with(
-                        now,
-                        StepStatus::Fail,
-                        "op_error=true".into(),
-                        next_phase,
-                        next_step,
-                    );
+                    outcome = Some((StepStatus::Fail, "op_error=true".into()));
                 } else if obs.player_state == QueueState::Playing {
-                    self.finish_with(
-                        now,
+                    let vid = sanitize_token(&obs.current_video_id);
+                    let load_ms = now.saturating_sub(self.wait_started_ms);
+                    outcome = Some((
                         StepStatus::Pass,
-                        "state=playing".into(),
-                        next_phase,
-                        next_step,
-                    );
-                } else if is_error_state(obs.player_state) {
-                    self.finish_with(
-                        now,
-                        StepStatus::Fail,
-                        "state=error".into(),
-                        next_phase,
-                        next_step,
-                    );
+                        format!(
+                            "video_id={vid};load_ms={load_ms};ignored_transient_errors={ignored}"
+                        ),
+                    ));
+                } else if is_error_state(obs.player_state) && ignored == 0 {
+                    outcome = Some((StepStatus::Fail, "state=error".into()));
                 } else if obs.player_state == QueueState::Stopped {
-                    self.finish_with(
-                        now,
-                        StepStatus::Fail,
-                        "state=stopped".into(),
-                        next_phase,
-                        next_step,
-                    );
+                    outcome = Some((StepStatus::Fail, "state=stopped".into()));
                 } else if now.saturating_sub(self.wait_started_ms) >= timeout_ms {
-                    self.finish_with(
-                        now,
+                    outcome = Some((
                         StepStatus::Fail,
-                        format!("timeout_ms={timeout_ms}"),
-                        next_phase,
-                        next_step,
-                    );
+                        format!("timeout_ms={timeout_ms};ignored_transient_errors={ignored}"),
+                    ));
                 }
-                let _ = step;
+                if let Some((status, detail)) = outcome {
+                    if is_next {
+                        self.finish_with(
+                            now,
+                            status,
+                            detail,
+                            Phase::Prev { issued: false },
+                            STEP_PLAY_PREV,
+                        );
+                    } else if status == StepStatus::Pass {
+                        self.finish_with(
+                            now,
+                            status,
+                            detail,
+                            Phase::Pause { issued: false },
+                            STEP_PLAY_PAUSE,
+                        );
+                    } else {
+                        // Pause/resume require a confirmed Playing state; do
+                        // not fire PlayPause into Error (which would retry and
+                        // duplicate the load) or wait 3s for a false timeout.
+                        self.finish_current(now, status, detail);
+                        self.push_step(
+                            STEP_PLAY_PAUSE,
+                            StepStatus::Blocked,
+                            0,
+                            "depends_on=play_prev",
+                        );
+                        self.push_step(
+                            STEP_PLAY_RESUME,
+                            StepStatus::Blocked,
+                            0,
+                            "depends_on=play_prev",
+                        );
+                        self.advance_after(
+                            now,
+                            Phase::Seek {
+                                issued: false,
+                                target: 0.0,
+                            },
+                            STEP_PLAY_SEEK,
+                        );
+                    }
+                }
             }
             Phase::Pause { issued } => {
+                let ignored = self.transient_new(obs);
                 if !issued {
-                    self.phase = Phase::Pause { issued: true };
-                    self.wait_started_ms = now;
-                    actions.push(SelfTestAction::Pause);
+                    if obs.player_state == QueueState::Playing {
+                        self.phase = Phase::Pause { issued: true };
+                        self.wait_started_ms = now;
+                        actions.push(SelfTestAction::Pause);
+                        return actions;
+                    }
+                    if obs.player_state == QueueState::Paused {
+                        self.finish_with(
+                            now,
+                            StepStatus::Pass,
+                            format!(
+                                "already_paused=true;cmd_ms=0;ignored_transient_errors={ignored}"
+                            ),
+                            Phase::Resume { issued: false },
+                            STEP_PLAY_RESUME,
+                        );
+                        return actions;
+                    }
+                    if is_error_state(obs.player_state) && ignored == 0 {
+                        self.finish_with(
+                            now,
+                            StepStatus::Fail,
+                            "state=error".into(),
+                            Phase::Resume { issued: false },
+                            STEP_PLAY_RESUME,
+                        );
+                        return actions;
+                    }
+                    if !matches!(
+                        obs.player_state,
+                        QueueState::Loading | QueueState::Buffering | QueueState::Error
+                    ) {
+                        self.finish_with(
+                            now,
+                            StepStatus::Fail,
+                            format!("state={}", state_token(obs.player_state)),
+                            Phase::Resume { issued: false },
+                            STEP_PLAY_RESUME,
+                        );
+                        return actions;
+                    }
+                    if now.saturating_sub(self.step_started_ms) >= PAUSE_TIMEOUT_MS {
+                        self.finish_with(
+                            now,
+                            StepStatus::Fail,
+                            format!(
+                                "timeout_ms={PAUSE_TIMEOUT_MS};ignored_transient_errors={ignored}"
+                            ),
+                            Phase::Resume { issued: false },
+                            STEP_PLAY_RESUME,
+                        );
+                    }
                     return actions;
                 }
                 if obs.action_error.is_some() {
@@ -595,14 +692,15 @@ impl SelfTestMachine {
                         STEP_PLAY_RESUME,
                     );
                 } else if obs.player_state == QueueState::Paused {
+                    let cmd_ms = now.saturating_sub(self.wait_started_ms);
                     self.finish_with(
                         now,
                         StepStatus::Pass,
-                        "paused=true".into(),
+                        format!("paused=true;cmd_ms={cmd_ms};ignored_transient_errors={ignored}"),
                         Phase::Resume { issued: false },
                         STEP_PLAY_RESUME,
                     );
-                } else if is_error_state(obs.player_state) {
+                } else if is_error_state(obs.player_state) && ignored == 0 {
                     self.finish_with(
                         now,
                         StepStatus::Fail,
@@ -614,17 +712,79 @@ impl SelfTestMachine {
                     self.finish_with(
                         now,
                         StepStatus::Fail,
-                        format!("timeout_ms={PAUSE_TIMEOUT_MS}"),
+                        format!("timeout_ms={PAUSE_TIMEOUT_MS};ignored_transient_errors={ignored}"),
                         Phase::Resume { issued: false },
                         STEP_PLAY_RESUME,
                     );
                 }
             }
             Phase::Resume { issued } => {
+                let ignored = self.transient_new(obs);
                 if !issued {
-                    self.phase = Phase::Resume { issued: true };
-                    self.wait_started_ms = now;
-                    actions.push(SelfTestAction::Resume);
+                    if obs.player_state == QueueState::Playing {
+                        self.finish_with(
+                            now,
+                            StepStatus::Pass,
+                            format!(
+                                "already_playing=true;cmd_ms=0;ignored_transient_errors={ignored}"
+                            ),
+                            Phase::Seek {
+                                issued: false,
+                                target: 0.0,
+                            },
+                            STEP_PLAY_SEEK,
+                        );
+                        return actions;
+                    }
+                    if obs.player_state == QueueState::Paused {
+                        self.phase = Phase::Resume { issued: true };
+                        self.wait_started_ms = now;
+                        actions.push(SelfTestAction::Resume);
+                        return actions;
+                    }
+                    if is_error_state(obs.player_state) && ignored == 0 {
+                        self.finish_with(
+                            now,
+                            StepStatus::Fail,
+                            "state=error".into(),
+                            Phase::Seek {
+                                issued: false,
+                                target: 0.0,
+                            },
+                            STEP_PLAY_SEEK,
+                        );
+                        return actions;
+                    }
+                    if !matches!(
+                        obs.player_state,
+                        QueueState::Loading | QueueState::Buffering | QueueState::Error
+                    ) {
+                        self.finish_with(
+                            now,
+                            StepStatus::Fail,
+                            format!("state={}", state_token(obs.player_state)),
+                            Phase::Seek {
+                                issued: false,
+                                target: 0.0,
+                            },
+                            STEP_PLAY_SEEK,
+                        );
+                        return actions;
+                    }
+                    if now.saturating_sub(self.step_started_ms) >= RESUME_TIMEOUT_MS {
+                        self.finish_with(
+                            now,
+                            StepStatus::Fail,
+                            format!(
+                                "timeout_ms={RESUME_TIMEOUT_MS};ignored_transient_errors={ignored}"
+                            ),
+                            Phase::Seek {
+                                issued: false,
+                                target: 0.0,
+                            },
+                            STEP_PLAY_SEEK,
+                        );
+                    }
                     return actions;
                 }
                 if obs.action_error.is_some() {
@@ -639,17 +799,18 @@ impl SelfTestMachine {
                         STEP_PLAY_SEEK,
                     );
                 } else if obs.player_state == QueueState::Playing {
+                    let cmd_ms = now.saturating_sub(self.wait_started_ms);
                     self.finish_with(
                         now,
                         StepStatus::Pass,
-                        "playing=true".into(),
+                        format!("playing=true;cmd_ms={cmd_ms};ignored_transient_errors={ignored}"),
                         Phase::Seek {
                             issued: false,
                             target: 0.0,
                         },
                         STEP_PLAY_SEEK,
                     );
-                } else if is_error_state(obs.player_state) {
+                } else if is_error_state(obs.player_state) && ignored == 0 {
                     self.finish_with(
                         now,
                         StepStatus::Fail,
@@ -664,7 +825,9 @@ impl SelfTestMachine {
                     self.finish_with(
                         now,
                         StepStatus::Fail,
-                        format!("timeout_ms={RESUME_TIMEOUT_MS}"),
+                        format!(
+                            "timeout_ms={RESUME_TIMEOUT_MS};ignored_transient_errors={ignored}"
+                        ),
                         Phase::Seek {
                             issued: false,
                             target: 0.0,
@@ -708,7 +871,7 @@ impl SelfTestMachine {
                         },
                         STEP_PLAY_VOLUME,
                     );
-                } else if is_error_state(obs.player_state) {
+                } else if is_error_state(obs.player_state) && self.transient_new(obs) == 0 {
                     self.finish_with(
                         now,
                         StepStatus::Fail,
@@ -1039,16 +1202,18 @@ pub struct LogAudit {
     pub beforeunload_blocked: usize,
     pub cover_load_failed: usize,
     pub cover_fetch_failed: usize,
+    pub transient_abort_ignored: usize,
 }
 
 impl LogAudit {
     pub fn detail(&self) -> String {
         format!(
-            "nav_watchdog_fired={};beforeunload_blocked={};cover_load_failed={};cover_fetch_failed={}",
+            "nav_watchdog_fired={};beforeunload_blocked={};cover_load_failed={};cover_fetch_failed={};transient_abort_ignored={}",
             self.nav_watchdog_fired,
             self.beforeunload_blocked,
             self.cover_load_failed,
-            self.cover_fetch_failed
+            self.cover_fetch_failed,
+            self.transient_abort_ignored
         )
     }
 }
@@ -1077,6 +1242,10 @@ pub fn audit_logs(data_dir: &Path) -> LogAudit {
         cover_load_failed: count_occurrences(klog_session, "cover load failed"),
         cover_fetch_failed: count_occurrences(klog_session, "cover fetch failed")
             + count_occurrences(klog_session, "cover decode failed"),
+        transient_abort_ignored: count_occurrences(
+            klog_session,
+            "ignored transient abort error during nav",
+        ),
     }
 }
 
@@ -1275,6 +1444,8 @@ mod tests {
             duration: dur,
             action_error: None,
             cover_result: None,
+            transient_aborts: 0,
+            current_video_id: String::new(),
         }
     }
 
@@ -1386,7 +1557,7 @@ mod tests {
         assert_eq!(actions, vec![SelfTestAction::Prev]);
         let next = m.steps.iter().find(|s| s.name == "play_next").unwrap();
         assert_eq!(next.status, StepStatus::Fail);
-        assert_eq!(next.detail, "state=error");
+        assert!(next.detail.starts_with("state=error"), "{}", next.detail);
         // prev can recover to Playing
         now += 100;
         let actions = m.tick(now, &obs(QueueState::Playing, 0.0, 120.0));
@@ -1572,7 +1743,9 @@ mod tests {
              2026-12-23T01:00:01Z WARN  kordwin_app::ui cover load failed key=3f59c88aec81 host=www.gstatic.com err=Placeholder\n\
              2026-12-23T01:00:02Z WARN  kordwin_app::ui cover load failed key=47e0107577db host=www.gstatic.com err=Placeholder\n\
              2026-12-23T01:00:03Z WARN  ytm_api::image_cache cover fetch failed host=www.gstatic.com reason=http status=404\n\
-             2026-12-23T01:00:04Z WARN  ytm_api::image_cache cover decode failed source=network host=x reason=decode\n",
+             2026-12-23T01:00:04Z WARN  ytm_api::image_cache cover decode failed source=network host=x reason=decode\n\
+             2026-12-23T01:00:05Z WARN  kordwin_engine::bridge_protocol ignored transient abort error during nav video_id=vid_a count=1 code=AbortError\n\
+             2026-12-23T01:00:06Z WARN  kordwin_engine::bridge_protocol ignored transient abort error during nav video_id=vid_b count=1 code=AbortError\n",
         )
         .unwrap();
         let a = audit_logs(&dir);
@@ -1580,14 +1753,210 @@ mod tests {
         assert_eq!(a.beforeunload_blocked, 2);
         assert_eq!(a.cover_load_failed, 2);
         assert_eq!(a.cover_fetch_failed, 2);
+        assert_eq!(a.transient_abort_ignored, 2);
         assert_eq!(
             a.detail(),
-            "nav_watchdog_fired=1;beforeunload_blocked=2;cover_load_failed=2;cover_fetch_failed=2"
+            "nav_watchdog_fired=1;beforeunload_blocked=2;cover_load_failed=2;cover_fetch_failed=2;transient_abort_ignored=2"
         );
         println!(
-            "LOG_AUDIT last_session_only=true nav_watchdog=1 beforeunload=2 cover_failed=2 PASS"
+            "LOG_AUDIT last_session_only=true nav_watchdog=1 beforeunload=2 cover_failed=2 transient_abort_ignored=2 PASS"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn machine_ignores_transient_abort_errors_and_does_not_reload() {
+        let mut m = SelfTestMachine::new(0, env_ok());
+        let mut now = 0u64;
+        let mut actions = m.tick(now, &obs(QueueState::Idle, 0.0, 120.0));
+        assert!(matches!(
+            actions[0],
+            SelfTestAction::LoadCandidate { attempt: 1, .. }
+        ));
+        // Old document reports transient AbortError while new doc is pending:
+        // backend increments transient_aborts and controller stays Loading.
+        now = 100;
+        let mut o = obs(QueueState::Error, 0.0, 120.0);
+        o.transient_aborts = 1;
+        o.current_video_id = "vid_a".into();
+        actions = m.tick(now, &o);
+        assert!(
+            actions.is_empty(),
+            "transient error must not retry/fail: {actions:?}"
+        );
+        let initial = m.steps.iter().find(|s| s.name == "play_initial");
+        assert!(initial.is_none(), "step must remain pending: {:?}", m.steps);
+        now = 140;
+        let mut o = obs(QueueState::Loading, 0.0, 120.0);
+        o.transient_aborts = 1;
+        o.current_video_id = "vid_a".into();
+        assert!(m.tick(now, &o).is_empty());
+        now = 200;
+        let mut o = obs(QueueState::Playing, 0.1, 120.0);
+        o.transient_aborts = 1;
+        o.current_video_id = "vid_a".into();
+        actions = m.tick(now, &o);
+        assert_eq!(actions, vec![SelfTestAction::Next]);
+        let initial = m.steps.iter().find(|s| s.name == "play_initial").unwrap();
+        assert_eq!(initial.status, StepStatus::Pass);
+        assert!(
+            initial.detail.contains("ignored_transient_errors=1"),
+            "{}",
+            initial.detail
+        );
+        // Next: transient AbortError from old doc once more, still one action only.
+        now = 300;
+        let mut o = obs(QueueState::Error, 0.0, 120.0);
+        o.transient_aborts = 2;
+        o.current_video_id = "vid_b".into();
+        actions = m.tick(now, &o);
+        assert!(actions.is_empty(), "{actions:?}");
+        now = 350;
+        let mut o = obs(QueueState::Loading, 0.0, 120.0);
+        o.transient_aborts = 2;
+        o.current_video_id = "vid_b".into();
+        assert!(m.tick(now, &o).is_empty());
+        now = 400;
+        let mut o = obs(QueueState::Playing, 0.1, 120.0);
+        o.transient_aborts = 2;
+        o.current_video_id = "vid_b".into();
+        actions = m.tick(now, &o);
+        assert_eq!(actions, vec![SelfTestAction::Prev]);
+        let next = m.steps.iter().find(|s| s.name == "play_next").unwrap();
+        assert_eq!(next.status, StepStatus::Pass);
+        assert!(
+            next.detail.contains("video_id=vid_b")
+                && next.detail.contains("ignored_transient_errors=1"),
+            "{}",
+            next.detail
+        );
+        // Prev: transient AbortError from old doc; then Playing -> Pause.
+        now = 500;
+        let mut o = obs(QueueState::Error, 0.0, 120.0);
+        o.transient_aborts = 3;
+        o.current_video_id = "vid_a".into();
+        assert!(m.tick(now, &o).is_empty());
+        now = 550;
+        let mut o = obs(QueueState::Playing, 0.1, 120.0);
+        o.transient_aborts = 3;
+        o.current_video_id = "vid_a".into();
+        actions = m.tick(now, &o);
+        assert_eq!(actions, vec![SelfTestAction::Pause]);
+        let prev = m.steps.iter().find(|s| s.name == "play_prev").unwrap();
+        assert_eq!(prev.status, StepStatus::Pass);
+        assert!(
+            prev.detail.contains("video_id=vid_a")
+                && prev.detail.contains("ignored_transient_errors=1"),
+            "{}",
+            prev.detail
+        );
+        // Pause -> Resume -> Seek -> Volume -> Mute -> Covers finish cleanly.
+        now = 650;
+        let mut o = obs(QueueState::Paused, 0.1, 120.0);
+        o.transient_aborts = 3;
+        o.current_video_id = "vid_a".into();
+        actions = m.tick(now, &o);
+        assert_eq!(actions, vec![SelfTestAction::Resume]);
+        now = 700;
+        let mut o = obs(QueueState::Playing, 0.2, 120.0);
+        o.transient_aborts = 3;
+        o.current_video_id = "vid_a".into();
+        actions = m.tick(now, &o);
+        assert!(matches!(actions[0], SelfTestAction::Seek(t) if (t - 60.0).abs() < 0.01));
+        assert_eq!(
+            m.steps
+                .iter()
+                .find(|s| s.name == "play_pause")
+                .unwrap()
+                .status,
+            StepStatus::Pass
+        );
+        assert_eq!(
+            m.steps
+                .iter()
+                .find(|s| s.name == "play_resume")
+                .unwrap()
+                .status,
+            StepStatus::Pass
+        );
+        now += 100;
+        actions = m.tick(now, &obs(QueueState::Playing, 60.2, 120.0));
+        assert_eq!(actions, vec![SelfTestAction::SetVolume(0.5)]);
+        now += CMD_SETTLE_MS;
+        actions = m.tick(now, &obs(QueueState::Playing, 61.0, 120.0));
+        assert_eq!(actions, vec![SelfTestAction::SetVolume(1.0)]);
+        now += CMD_SETTLE_MS;
+        actions = m.tick(now, &obs(QueueState::Playing, 62.0, 120.0));
+        assert_eq!(actions, vec![SelfTestAction::SetMuted(true)]);
+        now += CMD_SETTLE_MS;
+        actions = m.tick(now, &obs(QueueState::Playing, 63.0, 120.0));
+        assert_eq!(actions, vec![SelfTestAction::SetMuted(false)]);
+        now += CMD_SETTLE_MS;
+        actions = m.tick(now, &obs(QueueState::Playing, 64.0, 120.0));
+        assert_eq!(actions, vec![SelfTestAction::StartCoverCheck]);
+        println!(
+            "SELFTEST_MACHINE transient_abort ignored=3 load_retries=0 pause=PASS resume=PASS PASS"
+        );
+    }
+
+    #[test]
+    fn machine_pause_timeout_then_paused_resume_still_plays_and_passes() {
+        let mut m = SelfTestMachine::new(0, env_ok());
+        let mut now = 0u64;
+        let mut actions = m.tick(now, &obs(QueueState::Idle, 0.0, 120.0));
+        assert!(matches!(actions[0], SelfTestAction::LoadCandidate { .. }));
+        now = 100;
+        actions = m.tick(now, &obs(QueueState::Playing, 0.1, 120.0));
+        assert_eq!(actions, vec![SelfTestAction::Next]);
+        now = 200;
+        actions = m.tick(now, &obs(QueueState::Playing, 0.1, 120.0));
+        assert_eq!(actions, vec![SelfTestAction::Prev]);
+        now = 300;
+        actions = m.tick(now, &obs(QueueState::Playing, 0.1, 120.0));
+        assert_eq!(actions, vec![SelfTestAction::Pause]);
+        // Pause command delayed: state stays Loading past the 3s window.
+        now = 3300;
+        actions = m.tick(now, &obs(QueueState::Loading, 0.1, 120.0));
+        // Pause times out (FAIL) and Resume waits for Paused (no Resume yet).
+        assert!(actions.is_empty(), "{actions:?}");
+        let pause = m.steps.iter().find(|s| s.name == "play_pause").unwrap();
+        assert_eq!(pause.status, StepStatus::Fail);
+        assert!(pause.detail.contains("timeout_ms=3000"), "{}", pause.detail);
+        // Pause finally takes effect: Resume must still send play and pass.
+        now = 3400;
+        actions = m.tick(now, &obs(QueueState::Paused, 0.1, 120.0));
+        assert_eq!(actions, vec![SelfTestAction::Resume]);
+        now = 3450;
+        actions = m.tick(now, &obs(QueueState::Playing, 0.1, 120.0));
+        assert!(matches!(actions[0], SelfTestAction::Seek(_)));
+        let resume = m.steps.iter().find(|s| s.name == "play_resume").unwrap();
+        assert_eq!(resume.status, StepStatus::Pass);
+        assert!(resume.detail.contains("playing=true"), "{}", resume.detail);
+        println!("SELFTEST_MACHINE pause_timeout=true resume_action_sent=true resume=PASS PASS");
+    }
+
+    #[test]
+    fn machine_prev_fail_blocks_pause_resume_and_skips_to_seek() {
+        let mut m = SelfTestMachine::new(0, env_ok());
+        let mut now = 0u64;
+        let _ = m.tick(now, &obs(QueueState::Idle, 0.0, 120.0));
+        now = 100;
+        let _ = m.tick(now, &obs(QueueState::Playing, 0.1, 120.0)); // Next
+        now = 200;
+        let _ = m.tick(now, &obs(QueueState::Playing, 0.1, 120.0)); // Prev
+        now = 300;
+        // Prev fails with a terminal error (no transient abort counted).
+        let actions = m.tick(now, &obs(QueueState::Error, 0.0, 120.0));
+        assert!(matches!(actions[0], SelfTestAction::Seek(_)), "{actions:?}");
+        assert!(!actions.contains(&SelfTestAction::Pause));
+        assert!(!actions.contains(&SelfTestAction::Resume));
+        let pause = m.steps.iter().find(|s| s.name == "play_pause").unwrap();
+        let resume = m.steps.iter().find(|s| s.name == "play_resume").unwrap();
+        assert_eq!(pause.status, StepStatus::Blocked);
+        assert_eq!(resume.status, StepStatus::Blocked);
+        assert!(pause.detail.contains("depends_on=play_prev"));
+        assert!(resume.detail.contains("depends_on=play_prev"));
+        println!("SELFTEST_MACHINE prev_fail pause_blocked=true resume_blocked=true PASS");
     }
 
     #[test]

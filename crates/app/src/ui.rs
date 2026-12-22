@@ -4891,12 +4891,21 @@ impl KordwinUi {
             .and_then(|t| t.duration_secs)
             .map(f64::from)
             .unwrap_or(0.0);
+        let current_video_id = self
+            .player
+            .core()
+            .queue
+            .current()
+            .map(|t| t.video_id.clone())
+            .unwrap_or_default();
         let obs = crate::self_test::SelfTestObs {
             player_state: self.player.state(),
             position: self.player.backend_position().unwrap_or(0.0),
             duration,
             action_error: self.self_test_action_error.take(),
             cover_result: self.self_test_cover_result.clone(),
+            transient_aborts: self.player.transient_aborts_ignored(),
+            current_video_id,
         };
         let actions = self
             .self_test
@@ -4918,6 +4927,28 @@ impl KordwinUi {
         use crate::self_test::SelfTestAction as A;
         match action {
             A::LoadCandidate { track, attempt } => {
+                let cur_vid = self
+                    .player
+                    .core()
+                    .queue
+                    .current()
+                    .map(|t| t.video_id.clone());
+                let st = self.player.state();
+                if cur_vid.as_deref() == Some(track.video_id.as_str())
+                    && matches!(
+                        st,
+                        QueueState::Loading
+                            | QueueState::Playing
+                            | QueueState::Paused
+                            | QueueState::Buffering
+                    )
+                {
+                    log::info!(
+                        "self-test load suppressed reason=in_flight_or_confirmed video_id={} state={st:?}",
+                        track.video_id
+                    );
+                    return;
+                }
                 log::info!(
                     "self-test load attempt={attempt} video_id={}",
                     track.video_id
@@ -4952,11 +4983,32 @@ impl KordwinUi {
                     self.self_test_action_error = Some("op_error".into());
                 }
             }
-            A::Pause | A::Resume => {
-                if self.player.handle_op(QueueOp::PlayPause).is_err() {
-                    self.self_test_action_error = Some("op_error".into());
+            A::Pause => match self.player.state() {
+                QueueState::Playing => {
+                    if self.player.handle_op(QueueOp::PlayPause).is_err() {
+                        self.self_test_action_error = Some("op_error".into());
+                    }
                 }
-            }
+                QueueState::Paused => {}
+                other => {
+                    // Navigation/loading race: do not fire PlayPause into a
+                    // non-playing state (Error would retry + duplicate load).
+                    log::info!("self-test pause deferred state={other:?}");
+                }
+            },
+            A::Resume => match self.player.state() {
+                QueueState::Paused => {
+                    if self.player.handle_op(QueueOp::PlayPause).is_err() {
+                        self.self_test_action_error = Some("op_error".into());
+                    }
+                }
+                QueueState::Playing => {
+                    log::info!("self-test resume already_playing=true");
+                }
+                other => {
+                    log::info!("self-test resume deferred state={other:?}");
+                }
+            },
             A::Seek(secs) => {
                 if self.player.handle_op(QueueOp::Seek(secs)).is_err() {
                     self.self_test_action_error = Some("op_error".into());

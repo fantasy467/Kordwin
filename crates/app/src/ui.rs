@@ -29,7 +29,7 @@ use kordwin_ui_kit::widgets::{loading_block, status_capsule, surface_frame, Stat
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use ytm_api::{ClientConfig, HomePage, TrackItem, YtmClient};
 
 use kordwin_ytm_auth::SessionState;
@@ -243,6 +243,9 @@ pub struct KordwinUi {
     texture_seq: u64,
     texture_bytes: usize,
     texture_requests: std::collections::HashSet<String>,
+    /// P7-F1e: short negative cooldown after a cover load fails, so retrying
+    /// placeholder frames do not hammer Egress/logs every frame.
+    cover_fail_until: std::collections::HashMap<String, Instant>,
     /// Page-switch perf: navigation → first content frame, cached vs network.
     pub t_page_cached_ms: Option<f64>,
     pub t_page_network_ms: Option<f64>,
@@ -610,6 +613,7 @@ impl KordwinUi {
             texture_seq: 0,
             texture_bytes: 0,
             texture_requests: std::collections::HashSet::new(),
+            cover_fail_until: std::collections::HashMap::new(),
             t_page_cached_ms: None,
             t_page_network_ms: None,
             last_list_frame_ms: None,
@@ -1249,14 +1253,28 @@ impl KordwinUi {
         if self.textures.contains_key(&key) || self.texture_requests.contains(&key) {
             return;
         }
+        if let Some(until) = self.cover_fail_until.get(&key) {
+            if Instant::now() < *until {
+                return;
+            }
+        }
         self.texture_requests.insert(key.clone());
         let Some(handle) = self.handle.clone() else {
             self.texture_requests.remove(&key);
             return;
         };
         let tx = self.tx.clone();
+        let host = cover_url_host(&url);
+        let key_log = key.chars().take(12).collect::<String>();
         handle.spawn(async move {
-            let result = cache.load(&url).await.map_err(|_| ());
+            let result = match cache.load(&url).await {
+                Ok(img) => Ok(img),
+                Err(e) => {
+                    let line = cover_failure_log_line(&key_log, &host, &format!("{e:?}"));
+                    log::warn!("{line}");
+                    Err(())
+                }
+            };
             let _ = tx.send(BgMsg::Image { key, result });
         });
     }
@@ -2118,6 +2136,7 @@ impl KordwinUi {
                     self.texture_requests.remove(&key);
                     match result {
                         Ok(img) => {
+                            self.cover_fail_until.remove(&key);
                             // Seed extraction is pure over decoded pixels (no IO on UI thread).
                             self.ingest_cover_pixels(&key, img.width, img.height, &img.rgba);
                             if self.current_cover_key().as_deref() == Some(key.as_str())
@@ -2158,6 +2177,14 @@ impl KordwinUi {
                             ctx.request_repaint();
                         }
                         Err(()) => {
+                            // Negative cooldown only in memory (never a disk
+                            // cache entry), so transient failures recover.
+                            let key_log = key.chars().take(12).collect::<String>();
+                            log::warn!(
+                                "cover texture unavailable key={key_log} action=placeholder retry_after_s=15"
+                            );
+                            self.cover_fail_until
+                                .insert(key.clone(), Instant::now() + Duration::from_secs(15));
                             // Current cover failed (offline / missing artwork) → default seed.
                             if self.current_cover_key().as_deref() == Some(key.as_str())
                                 && self.last_seed_key.as_deref() != Some(key.as_str())
@@ -7396,38 +7423,93 @@ fn category_icon(item: &TrackItem) -> Icon {
     }
 }
 
+/// Host-only label for cover failure logs (no path/query/credentials).
+fn cover_url_host(url: &str) -> String {
+    let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    host.split(':').next().unwrap_or(host).to_string()
+}
+
+/// One-line, URL-free cover failure log message.
+fn cover_failure_log_line(key: &str, host: &str, err: &str) -> String {
+    let short: String = key.chars().take(12).collect();
+    format!("cover load failed key={short} host={host} err={err}")
+}
+
+/// Exact `explorer.exe` argument for selecting a file in its folder.
+/// P7-F1e: passed through `CommandExt::raw_arg` so Rust does not re-quote the
+/// embedded quotes (which made explorer ignore `/select`).
+#[cfg(any(target_os = "windows", test))]
+fn explorer_select_arg(path: &std::path::Path) -> String {
+    format!("/select,\"{}\"", path.display())
+}
+
 /// Open the folder containing `path` in the OS file manager (Windows selects
-/// the file via `explorer.exe /select,"<path>"`, falling back to opening the
-/// parent directory; other OSes use `xdg-open`).
+/// the file via `explorer.exe` raw_arg `/select,"<path>"`, falling back to
+/// opening the parent directory; other OSes use `xdg-open`).
 fn open_in_file_manager(path: &std::path::Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        let select = format!("/select,\"{}\"", path.display());
+        use std::os::windows::process::CommandExt;
+        let file = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let select = explorer_select_arg(path);
         match std::process::Command::new("explorer.exe")
-            .arg(&select)
+            .raw_arg(&select)
             .status()
         {
-            Ok(_) => Ok(()),
+            Ok(st) => {
+                log::info!("explorer select exit={:?} file={file}", st.code());
+                Ok(())
+            }
             Err(first_err) => {
+                log::warn!(
+                    "explorer select failed kind={:?} file={file}; opening parent",
+                    first_err.kind()
+                );
                 let dir = path.parent().unwrap_or(path);
+                let dir_name = dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let parent_arg = format!("\"{}\"", dir.display());
                 std::process::Command::new("explorer.exe")
-                    .arg(dir)
+                    .raw_arg(parent_arg)
                     .status()
-                    .map(|_| ())
-                    .map_err(|e| format!("{first_err}; fallback: {e}"))
+                    .map(|st| {
+                        log::info!("explorer parent exit={:?} dir={dir_name}", st.code());
+                    })
+                    .map_err(|e| {
+                        log::warn!("explorer parent failed kind={:?} dir={dir_name}", e.kind());
+                        format!("{first_err}; fallback: {e}")
+                    })
             }
         }
     }
     #[cfg(not(target_os = "windows"))]
     {
         let dir = path.parent().unwrap_or(path);
+        let file = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
         let status = std::process::Command::new("xdg-open")
             .arg(dir)
             .status()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                log::warn!("xdg-open failed file={file} kind={:?}", e.kind());
+                e.to_string()
+            })?;
         if status.success() {
             Ok(())
         } else {
+            log::warn!("xdg-open exit={:?} file={file}", status.code());
             Err(format!(
                 "xdg-open exit code {}",
                 status.code().unwrap_or(-1)
@@ -7804,5 +7886,36 @@ mod p7_f1d_icon_tests {
         println!(
             "CATEGORY_ICONS mood/chill={mood:?} genre={genre:?} decade={decade:?} activity={activity:?} PASS"
         );
+    }
+
+    #[test]
+    fn explorer_select_argument_quotes_selected_file() {
+        let p = std::path::Path::new(
+            r"C:\Users\tester\AppData\Local\Kordwin\diag-exports\kordwin-diag.zip",
+        );
+        assert_eq!(
+            explorer_select_arg(p),
+            r#"/select,"C:\Users\tester\AppData\Local\Kordwin\diag-exports\kordwin-diag.zip""#
+        );
+        println!("EXPLORER_SELECT_ARG raw_arg=/select,\"<path>\" quoted=true PASS");
+    }
+
+    #[test]
+    fn cover_failure_log_line_redacts_path_and_query() {
+        let url = "https://user:pw@yt3.googleusercontent.com/a/b=s576-c-k?sqp=secret";
+        assert_eq!(cover_url_host(url), "yt3.googleusercontent.com");
+        let line = cover_failure_log_line(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            &cover_url_host(url),
+            "Placeholder",
+        );
+        assert!(line.contains("key=0123456789ab"));
+        assert!(line.contains("host=yt3.googleusercontent.com"));
+        assert!(line.contains("err=Placeholder"));
+        assert!(!line.contains("secret"));
+        assert!(!line.contains("/a/b"));
+        assert!(!line.contains("user:pw"));
+        assert!(!line.contains("sqp"));
+        println!("COVER_FAIL_LOG key_trimmed=true host=yt3.googleusercontent.com query_redacted=true PASS");
     }
 }

@@ -201,6 +201,7 @@ pub fn export_diagnostics(
             let name = e.file_name().to_string_lossy().to_string();
             let is_log = name == "kordwin.log"
                 || name == "bridge.log"
+                || name == "self-test-report.txt"
                 || name
                     .strip_prefix("kordwin.log.")
                     .map(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
@@ -216,6 +217,8 @@ pub fn export_diagnostics(
             0
         } else if n == "bridge.log" {
             1
+        } else if n == "self-test-report.txt" {
+            2
         } else {
             n.rsplit('.')
                 .next()

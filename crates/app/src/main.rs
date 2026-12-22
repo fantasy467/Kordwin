@@ -54,6 +54,8 @@ struct Args {
     diag_out: Option<PathBuf>,
     /// P5-C: deliberate panic to smoke-test the crash hook, then exit.
     crash_smoke: bool,
+    /// P7-F1f: start the one-click self-test automatically after launch.
+    self_test: bool,
 }
 
 fn parse_args() -> Args {
@@ -86,6 +88,7 @@ fn parse_args() -> Args {
             "--export-diag" => args.export_diag = true,
             "--diag-out" => args.diag_out = it.next().map(PathBuf::from),
             "--crash-smoke" => args.crash_smoke = true,
+            "--self-test" => args.self_test = true,
             _ => {}
         }
     }
@@ -287,6 +290,14 @@ impl ShellApp {
             }
             Some("welcome") | None => {}
             _ => {}
+        }
+        // P7-F1f: `--self-test` opens About and starts the same one-click
+        // self-test the button triggers (production build, not a fixture).
+        if args.self_test {
+            ui.show_welcome = false;
+            ui.state.navigate(Route::Settings(SettingsTab::About));
+            ui.start_self_test();
+            log::info!("self-test auto-start requested via --self-test");
         }
         Self {
             ui,
@@ -699,6 +710,7 @@ fn main() -> anyhow::Result<()> {
         export_diag: args.export_diag,
         diag_out: args.diag_out.clone(),
         crash_smoke: args.crash_smoke,
+        self_test: args.self_test,
     };
     let res = eframe::run_native(
         t(Key::AppTitle),

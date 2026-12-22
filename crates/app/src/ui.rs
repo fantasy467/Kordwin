@@ -6,7 +6,7 @@ use eframe::egui;
 use kordwin_core::cred::CredStore;
 use kordwin_core::events::EventBus;
 use kordwin_core::state::{NetworkState, NetworkStatus, StatusReason};
-use kordwin_engine::queue::{QueueOp, QueueState, TrackRef};
+use kordwin_engine::queue::{QueueOp, QueueState, RepeatMode, TrackRef};
 use kordwin_engine::{PlayerController, PlayerEvent};
 use kordwin_platform_win::media_session::{
     command_for_hotkey, command_for_smtc_button, command_for_tray_action, MediaCommand, SmtcButton,
@@ -108,6 +108,18 @@ struct TextureEntry {
     last_used: u64,
 }
 
+/// P7-F1f: original queue/volume/mute snapshot restored when self-test ends.
+struct SelfTestQueueSnapshot {
+    seeded: bool,
+    items: Vec<TrackRef>,
+    pos: Option<usize>,
+    shuffle: bool,
+    repeat: RepeatMode,
+    volume: f32,
+    muted: bool,
+    last_volume: f32,
+}
+
 /// P5-F: first-run onboarding wizard steps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OnboardStep {
@@ -165,6 +177,16 @@ enum BgMsg {
     UpdateDownloaded(Result<(String, std::path::PathBuf), crate::update::UpdateFailure>),
     /// Real login window child process exited; UI re-reads the cookie store.
     LoginWindowClosed(Result<(), String>),
+    /// P7-F1f cover probes finished in the background.
+    SelfTestCovers {
+        run_id: u64,
+        summary: crate::self_test::CoverCheckSummary,
+    },
+    /// P7-F1f finalize thread wrote the report + diagnostics zip.
+    SelfTestFinished {
+        run_id: u64,
+        fin: Box<crate::self_test::SelfTestFinal>,
+    },
 }
 
 /// All UI state and drawing for Kordwin (P1 Round 2). Used by the eframe shell and by
@@ -319,6 +341,19 @@ pub struct KordwinUi {
     ui_ctx: Option<egui::Context>,
     /// Whether a real login-window child process is currently open.
     login_window_open: bool,
+    // ---------------- P7-F1f: one-click self-test ----------------
+    pub self_test: Option<crate::self_test::SelfTestMachine>,
+    self_test_started: Option<Instant>,
+    pub self_test_finalizing: bool,
+    pub self_test_result: Option<crate::self_test::SelfTestFinal>,
+    pub self_test_cover_result: Option<crate::self_test::CoverCheckSummary>,
+    self_test_cover_waiting_library: bool,
+    self_test_action_error: Option<String>,
+    self_test_orig_queue: Option<SelfTestQueueSnapshot>,
+    pub self_test_report_copied: bool,
+    pub self_test_open_error: Option<String>,
+    self_test_pending_start: bool,
+    self_test_run_id: u64,
 }
 
 /// Retry target for unified error state blocks.
@@ -658,6 +693,18 @@ impl KordwinUi {
             pear_import_status: None,
             ui_ctx: None,
             login_window_open: false,
+            self_test: None,
+            self_test_started: None,
+            self_test_finalizing: false,
+            self_test_result: None,
+            self_test_cover_result: None,
+            self_test_cover_waiting_library: false,
+            self_test_action_error: None,
+            self_test_orig_queue: None,
+            self_test_report_copied: false,
+            self_test_open_error: None,
+            self_test_pending_start: false,
+            self_test_run_id: 0,
         };
         // P5-D R2: restore persisted queue (items + current index + position).
         if let Some(raw) = boot.queue_raw.as_deref() {
@@ -718,6 +765,11 @@ impl KordwinUi {
     /// (`player.queue`). Saves immediately on queue/mode changes and throttled
     /// (~2s / ≥1s position delta) while playing. Stores structural data only.
     fn maybe_persist_queue(&mut self) {
+        // P7-F1f: self-test swaps in a temporary test queue and restores the
+        // original afterwards; never persist the temporary queue.
+        if self.self_test.is_some() || self.self_test_finalizing || self.self_test_pending_start {
+            return;
+        }
         let Some(store) = self.store.clone() else {
             return;
         };
@@ -2069,7 +2121,15 @@ impl KordwinUi {
                 BgMsg::Library(Ok(page)) => {
                     self.library_loading = false;
                     self.library_error = None;
-                    self.library = Some(page);
+                    self.library = Some(page.clone());
+                    if self.self_test_cover_waiting_library {
+                        self.self_test_cover_waiting_library = false;
+                        self.spawn_self_test_cover_check(&page);
+                    }
+                    if self.self_test_pending_start {
+                        self.self_test_pending_start = false;
+                        self.begin_self_test();
+                    }
                 }
                 BgMsg::Library(Err((msg, is_auth))) => {
                     self.library_loading = false;
@@ -2080,6 +2140,37 @@ impl KordwinUi {
                     } else {
                         self.library_error = Some(msg);
                     }
+                    if self.self_test_cover_waiting_library {
+                        self.self_test_cover_waiting_library = false;
+                        self.self_test_cover_result =
+                            Some(crate::self_test::cover_check_error("library_error"));
+                    }
+                    if self.self_test_pending_start {
+                        self.self_test_pending_start = false;
+                        self.begin_self_test();
+                    }
+                }
+                BgMsg::SelfTestCovers { run_id, summary } => {
+                    if self.self_test.is_some() && self.self_test_run_id == run_id {
+                        self.self_test_cover_result = Some(summary);
+                    }
+                    ctx.request_repaint();
+                }
+                BgMsg::SelfTestFinished { run_id, fin } => {
+                    if self.self_test_run_id != run_id {
+                        continue; // stale result from a cancelled/superseded run
+                    }
+                    self.self_test_finalizing = false;
+                    log::info!(
+                        "self-test finished pass={} fail={} blocked={} cancelled={} zip_ok={}",
+                        fin.pass_count(),
+                        fin.fail_count(),
+                        fin.blocked_count(),
+                        fin.cancelled,
+                        fin.zip_path.is_some()
+                    );
+                    self.self_test_result = Some(*fin);
+                    ctx.request_repaint();
                 }
                 BgMsg::UpdateChecked(res) => self.apply_update_checked(res),
                 BgMsg::UpdateDownloaded(res) => self.apply_update_downloaded(res),
@@ -2236,6 +2327,7 @@ impl KordwinUi {
         self.maybe_start_search(ctx);
         self.handle_shortcuts(ctx);
         self.poll_player();
+        self.self_test_tick(ctx);
         self.sync_dynamic_seed(ctx);
         // P5-D R2: apply the restored playback position once the restored
         // track actually starts playing, then persist queue/position changes.
@@ -3836,6 +3928,213 @@ impl KordwinUi {
                                 );
                             });
                             ui.add_space(8.0);
+                            // P7-F1f: one-click self-test (manual trigger only;
+                            // ~30-90 s, cancellable, exports report + diag zip).
+                            surface_frame(ui.ctx()).show(ui, |ui| {
+                                let roles = roles_ctx(ui.ctx());
+                                ui.label(
+                                    egui::RichText::new(t(Key::SelfTestTitle))
+                                        .strong()
+                                        .size(16.0),
+                                );
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(t(Key::SelfTestHint))
+                                            .size(12.0)
+                                            .color(roles.on_surface_variant),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(6.0);
+                                let machine_active =
+                                    self.self_test.as_ref().is_some_and(|m| !m.is_done());
+                                let running = machine_active || self.self_test_pending_start;
+                                let finalizing = self.self_test_finalizing;
+                                let label = if running {
+                                    t(Key::BtnCancelSelfTest)
+                                } else {
+                                    t(Key::BtnRunSelfTest)
+                                };
+                                let icon = if running {
+                                    Some(Icon::Close)
+                                } else {
+                                    Some(Icon::Check)
+                                };
+                                let btn = m3e_btn(
+                                    ui,
+                                    "about_run_selftest",
+                                    label,
+                                    icon,
+                                    ButtonKind::Tonal,
+                                    false,
+                                    !finalizing,
+                                );
+                                if Self::activated(ui, &btn) {
+                                    if running {
+                                        self.cancel_self_test();
+                                    } else {
+                                        self.start_self_test();
+                                    }
+                                }
+                                if self.self_test_pending_start {
+                                    ui.label(
+                                        egui::RichText::new(t(Key::SelfTestRunning))
+                                            .size(12.0)
+                                            .color(roles.on_surface_variant),
+                                    );
+                                } else if let Some(m) = &self.self_test {
+                                    let p = m.progress();
+                                    let cur = p.current_step.unwrap_or_else(|| "-".into());
+                                    ui.label(
+                                        egui::RichText::new(t(Key::SelfTestRunning))
+                                            .size(12.0)
+                                            .color(roles.on_surface_variant),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(fmt_n(
+                                            t(Key::SelfTestProgressFmt),
+                                            &[&cur, &p.completed.to_string(), &p.total.to_string()],
+                                        ))
+                                        .size(12.0)
+                                        .color(roles.on_surface_variant),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(fmt_n(
+                                            t(Key::SelfTestCountsFmt),
+                                            &[
+                                                &p.pass.to_string(),
+                                                &p.fail.to_string(),
+                                                &p.blocked.to_string(),
+                                            ],
+                                        ))
+                                        .size(12.0)
+                                        .color(roles.on_surface_variant),
+                                    );
+                                } else if self.self_test_finalizing {
+                                    ui.label(
+                                        egui::RichText::new(t(Key::SelfTestFinalizing))
+                                            .size(12.0)
+                                            .color(roles.on_surface_variant),
+                                    );
+                                } else if let Some(fin) = self.self_test_result.clone() {
+                                    let color = if fin.fail_count() > 0 {
+                                        roles.warning
+                                    } else if fin.blocked_count() > 0 {
+                                        roles.on_surface_variant
+                                    } else {
+                                        roles.success
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(fmt_n(
+                                            t(Key::SelfTestSummaryFmt),
+                                            &[
+                                                &fin.pass_count().to_string(),
+                                                &fin.fail_count().to_string(),
+                                                &fin.blocked_count().to_string(),
+                                            ],
+                                        ))
+                                        .size(13.0)
+                                        .color(color),
+                                    );
+                                    if fin.cancelled {
+                                        ui.label(
+                                            egui::RichText::new(t(Key::SelfTestCancelledNote))
+                                                .size(12.0)
+                                                .color(roles.on_surface_variant),
+                                        );
+                                    }
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(fmt_n(
+                                                t(Key::SelfTestReportFmt),
+                                                &[&fin.report_path.display().to_string()],
+                                            ))
+                                            .size(12.0)
+                                            .color(roles.on_surface_variant),
+                                        )
+                                        .wrap(),
+                                    );
+                                    if let Some(zip) = &fin.zip_path {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(fmt_n(
+                                                    t(Key::SelfTestZipFmt),
+                                                    &[&zip.display().to_string()],
+                                                ))
+                                                .size(12.0)
+                                                .color(roles.on_surface_variant),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    if let Some(err) = &fin.export_error {
+                                        ui.label(
+                                            egui::RichText::new(err)
+                                                .size(12.0)
+                                                .color(roles.warning),
+                                        );
+                                    }
+                                    if let Some(target) = fin
+                                        .zip_path
+                                        .clone()
+                                        .or_else(|| Some(fin.report_path.clone()))
+                                    {
+                                        ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            let copy = m3e_btn(
+                                                ui,
+                                                "about_self_test_copy",
+                                                t(Key::BtnCopyDiagPath),
+                                                None,
+                                                ButtonKind::Tonal,
+                                                false,
+                                                true,
+                                            );
+                                            if Self::activated(ui, &copy) {
+                                                ui.ctx().copy_text(target.display().to_string());
+                                                self.self_test_report_copied = true;
+                                                self.self_test_open_error = None;
+                                            }
+                                            let open = m3e_btn(
+                                                ui,
+                                                "about_self_test_open",
+                                                t(Key::BtnOpenDiagFolder),
+                                                Some(Icon::Explore),
+                                                ButtonKind::Outlined,
+                                                false,
+                                                true,
+                                            );
+                                            if Self::activated(ui, &open) {
+                                                match open_in_file_manager(&target) {
+                                                    Ok(()) => self.self_test_open_error = None,
+                                                    Err(e) => {
+                                                        self.self_test_open_error = Some(fmt_n(
+                                                            t(Key::DiagOpenFolderFailedFmt),
+                                                            &[&e],
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                        });
+                                        if self.self_test_report_copied {
+                                            ui.label(
+                                                egui::RichText::new(t(Key::DiagPathCopied))
+                                                    .size(12.0)
+                                                    .color(roles.success),
+                                            );
+                                        }
+                                        if let Some(err) = &self.self_test_open_error {
+                                            ui.label(
+                                                egui::RichText::new(err)
+                                                    .size(12.0)
+                                                    .color(roles.warning),
+                                            );
+                                        }
+                                    }
+                                }
+                            });
+                            ui.add_space(8.0);
                             // P5-C: local diagnostics bundle export (zero telemetry).
                             surface_frame(ui.ctx()).show(ui, |ui| {
                                 ui.label(
@@ -4414,6 +4713,407 @@ impl KordwinUi {
         } else if !on && matches!(self.update_state, UpdateUiState::NotConfigured) {
             // keep NotConfigured (feed still missing)
         }
+    }
+
+    // ---------------- P7-F1f: one-click self-test ----------------
+
+    /// About/self-test button and `--self-test` entry. While a run is active
+    /// this acts as cancel; otherwise it starts a new run. If authenticated
+    /// but the library cache has not arrived yet, wait for its background
+    /// load so liked songs can seed the test queue.
+    pub fn start_self_test(&mut self) {
+        if self.self_test_finalizing {
+            return;
+        }
+        if self.self_test.as_ref().is_some_and(|m| !m.is_done()) {
+            self.cancel_self_test();
+            return;
+        }
+        if self.self_test_pending_start {
+            return;
+        }
+        if self.session.is_authenticated() && self.library.is_none() {
+            self.self_test_pending_start = true;
+            self.self_test_started = Some(Instant::now());
+            if !self.library_loading {
+                self.start_library_load();
+            }
+            log::info!("self-test pending: waiting for library load (max 8s)");
+            return;
+        }
+        self.begin_self_test();
+    }
+
+    pub fn cancel_self_test(&mut self) {
+        if self.self_test_pending_start {
+            self.self_test_pending_start = false;
+            log::info!("self-test pending start cancelled");
+            return;
+        }
+        if let Some(m) = self.self_test.as_mut() {
+            m.cancel();
+            log::info!("self-test cancel requested");
+        }
+    }
+
+    /// Ordinary song candidates: queue items first, then liked songs. Filters
+    /// out live/zero-duration entries and caps at MAX_PLAY_ATTEMPTS (dedup by
+    /// video id). Never logs titles/URLs.
+    fn self_test_candidates(&self) -> Vec<TrackRef> {
+        fn ordinary(t: &TrackRef) -> bool {
+            if t.video_id.is_empty() || t.duration_secs.unwrap_or(0) == 0 {
+                return false;
+            }
+            let title = t.title.to_lowercase();
+            !(title.contains(" live")
+                || title.contains("(live")
+                || title.contains("[live")
+                || title.contains("现场")
+                || title.contains("演唱会"))
+        }
+        let mut out: Vec<TrackRef> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut push = |t: TrackRef| {
+            if out.len() < crate::self_test::MAX_PLAY_ATTEMPTS
+                && ordinary(&t)
+                && seen.insert(t.video_id.clone())
+            {
+                out.push(t);
+            }
+        };
+        for t in self.player.core().queue.items.iter() {
+            push(t.clone());
+        }
+        if let Some(lib) = &self.library {
+            for item in &lib.liked_songs {
+                if let Some(t) = track_ref_from_item(item) {
+                    push(t);
+                }
+            }
+        }
+        out
+    }
+
+    fn begin_self_test(&mut self) {
+        self.self_test_run_id = self.self_test_run_id.wrapping_add(1);
+        self.self_test_result = None;
+        self.self_test_cover_result = None;
+        self.self_test_cover_waiting_library = false;
+        self.self_test_action_error = None;
+        self.self_test_report_copied = false;
+        self.self_test_open_error = None;
+        self.self_test_finalizing = false;
+        let candidates = self.self_test_candidates();
+        let login_ok = matches!(self.session, SessionState::Authenticated);
+        let login_detail = match self.session {
+            SessionState::Authenticated => "authenticated",
+            SessionState::Anonymous => "login_missing",
+            SessionState::Expired => "login_expired",
+        };
+        let relay_ok = self.manager.relay_addr().is_some();
+        let relay_detail = if relay_ok {
+            "configured=true"
+        } else {
+            "configured=false"
+        };
+        let can_play = login_ok && relay_ok && !candidates.is_empty();
+        let core = self.player.core();
+        self.self_test_orig_queue = Some(SelfTestQueueSnapshot {
+            seeded: can_play,
+            items: core.queue.items.clone(),
+            pos: core.queue.pos,
+            shuffle: core.queue.shuffle,
+            repeat: core.queue.repeat,
+            volume: core.volume,
+            muted: self.muted,
+            last_volume: self.last_volume,
+        });
+        if can_play {
+            let _ = self.player.handle_op(QueueOp::Stop);
+            self.player
+                .core_mut()
+                .queue
+                .restore(candidates.clone(), None, false, RepeatMode::Off);
+        }
+        log::info!(
+            "self-test start login={login_ok} relay={relay_ok} candidates={}",
+            candidates.len()
+        );
+        let env = crate::self_test::SelfTestEnv {
+            login_ok,
+            login_detail: login_detail.to_string(),
+            relay_ok,
+            relay_detail: relay_detail.to_string(),
+            candidates,
+        };
+        self.self_test = Some(crate::self_test::SelfTestMachine::new(0, env));
+        self.self_test_started = Some(Instant::now());
+    }
+
+    fn self_test_tick(&mut self, ctx: &egui::Context) {
+        if self.self_test_pending_start {
+            let waited = self
+                .self_test_started
+                .map(|t| t.elapsed() >= Duration::from_secs(8))
+                .unwrap_or(true);
+            if waited {
+                self.self_test_pending_start = false;
+                log::info!(
+                    "self-test pending library wait timed out -> starting with current data"
+                );
+                self.begin_self_test();
+            }
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        }
+        let Some(started) = self.self_test_started else {
+            if self.self_test_finalizing {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            return;
+        };
+        if self.self_test.is_none() {
+            if self.self_test_finalizing {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            return;
+        }
+        let now_ms = started.elapsed().as_millis() as u64;
+        let duration = self
+            .player
+            .core()
+            .queue
+            .current()
+            .and_then(|t| t.duration_secs)
+            .map(f64::from)
+            .unwrap_or(0.0);
+        let obs = crate::self_test::SelfTestObs {
+            player_state: self.player.state(),
+            position: self.player.backend_position().unwrap_or(0.0),
+            duration,
+            action_error: self.self_test_action_error.take(),
+            cover_result: self.self_test_cover_result.clone(),
+        };
+        let actions = self
+            .self_test
+            .as_mut()
+            .map(|m| m.tick(now_ms, &obs))
+            .unwrap_or_default();
+        for action in actions {
+            self.execute_self_test_action(action);
+            if self.self_test.is_none() {
+                break;
+            }
+        }
+        if self.self_test.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    fn execute_self_test_action(&mut self, action: crate::self_test::SelfTestAction) {
+        use crate::self_test::SelfTestAction as A;
+        match action {
+            A::LoadCandidate { track, attempt } => {
+                log::info!(
+                    "self-test load attempt={attempt} video_id={}",
+                    track.video_id
+                );
+                let existing = self
+                    .player
+                    .core()
+                    .queue
+                    .items
+                    .iter()
+                    .position(|t| t.video_id == track.video_id);
+                let res = if let Some(idx) = existing {
+                    self.player.handle_op(QueueOp::Play { index: Some(idx) })
+                } else {
+                    let idx = self.player.core().queue.len();
+                    match self.player.handle_op(QueueOp::Enqueue(vec![track])) {
+                        Ok(()) => self.player.handle_op(QueueOp::Play { index: Some(idx) }),
+                        Err(e) => Err(e),
+                    }
+                };
+                if res.is_err() {
+                    self.self_test_action_error = Some("op_error".into());
+                }
+            }
+            A::Next => {
+                if self.player.handle_op(QueueOp::Next).is_err() {
+                    self.self_test_action_error = Some("op_error".into());
+                }
+            }
+            A::Prev => {
+                if self.player.handle_op(QueueOp::Prev).is_err() {
+                    self.self_test_action_error = Some("op_error".into());
+                }
+            }
+            A::Pause | A::Resume => {
+                if self.player.handle_op(QueueOp::PlayPause).is_err() {
+                    self.self_test_action_error = Some("op_error".into());
+                }
+            }
+            A::Seek(secs) => {
+                if self.player.handle_op(QueueOp::Seek(secs)).is_err() {
+                    self.self_test_action_error = Some("op_error".into());
+                }
+            }
+            A::SetVolume(v) => {
+                self.player.set_volume(v);
+                if v > 0.0 {
+                    self.last_volume = v;
+                }
+            }
+            A::SetMuted(m) => {
+                self.player.set_muted(m);
+                self.muted = m;
+            }
+            A::StartCoverCheck => {
+                self.start_self_test_cover_check();
+            }
+            A::RestoreAndStop => {
+                self.restore_after_self_test();
+            }
+            A::Finalize {
+                steps,
+                elapsed_ms,
+                cancelled,
+            } => {
+                self.spawn_self_test_finalize(steps, elapsed_ms, cancelled);
+            }
+        }
+    }
+
+    fn restore_after_self_test(&mut self) {
+        let Some(snap) = self.self_test_orig_queue.take() else {
+            return;
+        };
+        self.self_test_cover_waiting_library = false;
+        if !snap.seeded {
+            return;
+        }
+        let _ = self.player.handle_op(QueueOp::Stop);
+        self.player
+            .core_mut()
+            .queue
+            .restore(snap.items, snap.pos, snap.shuffle, snap.repeat);
+        self.player.set_volume(snap.volume);
+        self.player.set_muted(snap.muted);
+        self.muted = snap.muted;
+        self.last_volume = snap.last_volume;
+    }
+
+    fn start_self_test_cover_check(&mut self) {
+        self.self_test_cover_result = None;
+        if let Some(lib) = self.library.clone() {
+            self.spawn_self_test_cover_check(&lib);
+            return;
+        }
+        if self.session.is_authenticated() {
+            self.self_test_cover_waiting_library = true;
+            if !self.library_loading {
+                self.start_library_load();
+            }
+            return;
+        }
+        self.self_test_cover_result = Some(crate::self_test::cover_check_error("no_library"));
+    }
+
+    fn spawn_self_test_cover_check(&mut self, lib: &LibraryPage) {
+        let Some(cache) = self.image_cache.clone() else {
+            self.self_test_cover_result =
+                Some(crate::self_test::cover_check_error("cache_unavailable"));
+            return;
+        };
+        let Some(handle) = self.handle.clone() else {
+            self.self_test_cover_result =
+                Some(crate::self_test::cover_check_error("runtime_unavailable"));
+            return;
+        };
+        let tx = self.tx.clone();
+        let run_id = self.self_test_run_id;
+        let playlists = lib.playlists.clone();
+        handle.spawn(async move {
+            let mut joins = Vec::new();
+            for item in playlists {
+                let url = item.thumbnails.first().map(|t| t.url.clone());
+                let cache2 = cache.clone();
+                joins.push(tokio::spawn(async move {
+                    let Some(base) = url else {
+                        return crate::self_test::CoverProbeResult {
+                            key: "none".into(),
+                            host: "none".into(),
+                            gstatic: false,
+                            result: Err("no_thumbnail".into()),
+                        };
+                    };
+                    let tiered = cache2.tiered(&base, ThumbSize::W226);
+                    let key = ytm_api::image_cache::cache_key(&tiered);
+                    let host = cover_url_host(&tiered);
+                    let gstatic = crate::self_test::is_gstatic_host(&host);
+                    let res =
+                        tokio::time::timeout(Duration::from_secs(8), cache2.load(&tiered)).await;
+                    let result = match res {
+                        Ok(Ok(_)) => Ok(()),
+                        Ok(Err(e)) => Err(format!("{e:?}")),
+                        Err(_) => Err("timeout".into()),
+                    };
+                    crate::self_test::CoverProbeResult {
+                        key: key.chars().take(12).collect(),
+                        host,
+                        gstatic,
+                        result,
+                    }
+                }));
+            }
+            let mut results = Vec::new();
+            for j in joins {
+                if let Ok(r) = j.await {
+                    results.push(r);
+                }
+            }
+            let summary = crate::self_test::summarize_cover_results(&results);
+            let _ = tx.send(BgMsg::SelfTestCovers { run_id, summary });
+        });
+    }
+
+    fn spawn_self_test_finalize(
+        &mut self,
+        steps: Vec<crate::self_test::StepResult>,
+        elapsed_ms: u64,
+        cancelled: bool,
+    ) {
+        self.self_test = None;
+        self.self_test_cover_waiting_library = false;
+        self.self_test_finalizing = true;
+        let data_dir = self.data_dir.clone();
+        let tx = self.tx.clone();
+        let ctx = self.ui_ctx.clone();
+        let stage = crate::APP_STAGE;
+        let build = crate::build_id();
+        let run_id = self.self_test_run_id;
+        std::thread::Builder::new()
+            .name("kordwin-selftest".into())
+            .spawn(move || {
+                let fin = crate::self_test::finalize_self_test(
+                    &data_dir, stage, &build, steps, cancelled, elapsed_ms,
+                );
+                log::info!(
+                    "self-test finalized pass={} fail={} blocked={} zip_ok={}",
+                    fin.pass_count(),
+                    fin.fail_count(),
+                    fin.blocked_count(),
+                    fin.zip_path.is_some()
+                );
+                let _ = tx.send(BgMsg::SelfTestFinished {
+                    run_id,
+                    fin: Box::new(fin),
+                });
+                if let Some(c) = ctx {
+                    c.request_repaint();
+                }
+            })
+            .ok();
     }
 
     /// Kick off a local diagnostics bundle export on a background thread

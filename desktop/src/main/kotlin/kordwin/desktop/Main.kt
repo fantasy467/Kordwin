@@ -1,0 +1,194 @@
+@file:OptIn(
+    ExperimentalComposeUiApi::class,
+    ExperimentalMaterial3ExpressiveApi::class,
+)
+
+package kordwin.desktop
+
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Window
+import androidx.compose.ui.window.application
+import androidx.compose.ui.window.rememberWindowState
+import kotlinx.coroutines.delay
+import java.io.File
+import java.nio.file.Path
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.roundToInt
+import org.jetbrains.skia.EncodedImageFormat
+
+data class DesktopConfig(
+    val smoke: Boolean = false,
+    val renderDir: String? = null,
+    val page: String = "main",
+    val theme: String = "light",
+    val firstFrameOut: String? = null,
+    val dataDir: String? = null,
+    val sidecar: String? = null,
+    val holdSeconds: Int = 0,
+    val windowWidth: Int = 1280,
+    val windowHeight: Int = 800,
+    val windowsCapture: String? = null,
+    val diagOut: String? = null,
+)
+
+fun parseConfig(args: Array<String>): DesktopConfig {
+    var cfg = DesktopConfig()
+    val valueKeys = setOf(
+        "--render-dir", "--page", "--theme", "--first-frame-out", "--data-dir", "--sidecar",
+        "--hold-seconds", "--window-width", "--window-height", "--window-capture", "--diag-out",
+    )
+    var i = 0
+    while (i < args.size) {
+        val arg = args[i]
+        val eq = arg.indexOf('=')
+        val key = if (eq >= 0) arg.substring(0, eq) else arg
+        var value = if (eq >= 0) arg.substring(eq + 1) else ""
+        if (eq < 0 && key in valueKeys && i + 1 < args.size && !args[i + 1].startsWith("--")) {
+            value = args[i + 1]
+            i += 1
+        }
+        cfg = when (key) {
+            "--render-dir" -> cfg.copy(renderDir = value)
+            "--page" -> cfg.copy(page = value.ifBlank { "main" })
+            "--theme" -> cfg.copy(theme = value.ifBlank { "light" })
+            "--first-frame-out" -> cfg.copy(firstFrameOut = value)
+            "--data-dir" -> cfg.copy(dataDir = value)
+            "--sidecar" -> cfg.copy(sidecar = value)
+            "--hold-seconds" -> cfg.copy(holdSeconds = value.toIntOrNull() ?: cfg.holdSeconds)
+            "--window-width" -> cfg.copy(windowWidth = value.toIntOrNull() ?: cfg.windowWidth)
+            "--window-height" -> cfg.copy(windowHeight = value.toIntOrNull() ?: cfg.windowHeight)
+            "--window-capture" -> cfg.copy(windowsCapture = value)
+            "--diag-out" -> cfg.copy(diagOut = value)
+            "--smoke" -> cfg.copy(smoke = true)
+            else -> cfg
+        }
+        i += 1
+    }
+    return cfg
+}
+
+private fun diag(cfg: DesktopConfig, line: String) {
+    val path = cfg.diagOut ?: return
+    runCatching {
+        val f = File(path)
+        f.parentFile?.mkdirs()
+        f.appendText(line + "\n")
+    }
+}
+
+@OptIn(ExperimentalComposeUiApi::class)
+private fun renderOffscreen(outDir: File, cfg: DesktopConfig) {
+    outDir.mkdirs()
+    val scales = listOf(1.0f, 1.25f, 1.5f, 2.0f)
+    val pages = listOf("main", "theme")
+    val themes = listOf("light", "dark")
+    for (page in pages) {
+        for (theme in themes) {
+            for (scale in scales) {
+                val w = (1280 * scale).roundToInt()
+                val h = (800 * scale).roundToInt()
+                val image = androidx.compose.ui.renderComposeScene(
+                    width = w,
+                    height = h,
+                    density = Density(scale),
+                    content = {
+                        KordwinRoot(
+                            client = null,
+                            forcedDark = theme == "dark",
+                            renderPage = if (page == "theme") "theme" else "main",
+                        )
+                    },
+                )
+                val data = image.encodeToData(EncodedImageFormat.PNG) ?: error("PNG encode failed")
+                val pct = (scale * 100).roundToInt()
+                File(outDir, "kordwin-$page-$theme-${pct}pct.png").writeBytes(data.bytes)
+            }
+        }
+    }
+}
+
+private fun captureWindow(win: java.awt.Window, out: File) {
+    out.parentFile?.mkdirs()
+    win.toFront()
+    win.requestFocus()
+    val bounds = win.bounds
+    val image = java.awt.Robot().createScreenCapture(bounds)
+    javax.imageio.ImageIO.write(image, "png", out)
+    println("WINDOW_CAPTURE path=${out.absolutePath} bounds=${bounds.width}x${bounds.height}")
+}
+
+fun main(args: Array<String>) {
+    val cfg = parseConfig(args)
+    if (cfg.windowsCapture != null) System.setProperty("skiko.renderApi", "SOFTWARE")
+    diag(cfg, "DIAG_MAIN args=${args.joinToString(" ")} page=${cfg.page} theme=${cfg.theme} smoke=${cfg.smoke}")
+    if (cfg.renderDir != null) {
+        renderOffscreen(File(cfg.renderDir), cfg)
+        println("RENDER_DONE dir=${cfg.renderDir}")
+        return
+    }
+    val dataDir = cfg.dataDir?.let { Path.of(it) } ?: defaultDataDir()
+    val sidecarOverride = cfg.sidecar?.let { Path.of(it) }
+    val exe = locateSidecar(sidecarOverride)
+    diag(cfg, "DIAG_SIDECAR path=${exe?.toAbsolutePath() ?: "missing"} data_dir=${dataDir.toAbsolutePath()}")
+    var clientRef: SidecarClient? = null
+    application {
+        val windowState = rememberWindowState(width = cfg.windowWidth.dp, height = cfg.windowHeight.dp)
+        val client = remember {
+            if (exe == null) null else SidecarClient(dataDir, sidecarOverride)
+        }
+        clientRef = client
+        DisposableEffect(Unit) {
+            onDispose { client?.close() }
+        }
+        Window(
+            onCloseRequest = {
+                client?.close()
+                exitApplication()
+            },
+            title = "Kordwin",
+            state = windowState,
+        ) {
+            val win = window
+            LaunchedEffect(Unit) {
+                withFrameNanos { }
+                val epoch = System.currentTimeMillis()
+                val start = ProcessHandle.current().info().startInstant().map { it.toEpochMilli() }.orElse(0L)
+                cfg.firstFrameOut?.let { path ->
+                    val f = File(path)
+                    f.parentFile?.mkdirs()
+                    f.writeText("FIRST_FRAME epoch_ms=$epoch process_start_ms=$start cold_from_process_ms=${epoch - start}\n")
+                }
+                diag(cfg, "DIAG_FIRST_FRAME epoch_ms=$epoch start_ms=$start")
+                if (cfg.holdSeconds > 0) {
+                    delay(cfg.holdSeconds * 1000L)
+                    exitApplication()
+                } else if (cfg.windowsCapture != null) {
+                    win.isVisible = true
+                    delay(2600)
+                    runCatching { captureWindow(win, File(cfg.windowsCapture!!)) }
+                    exitApplication()
+                } else if (cfg.smoke) {
+                    delay(1800)
+                    exitApplication()
+                }
+            }
+            KordwinRoot(
+                client = client,
+                forcedDark = when (cfg.theme) {
+                    "dark" -> true
+                    "light" -> false
+                    else -> null
+                },
+                renderPage = null,
+            )
+        }
+    }
+    clientRef?.close()
+}

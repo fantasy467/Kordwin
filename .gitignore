@@ -11,3 +11,7 @@ out/
 *.diff.png
 *.old.png
 *.new.png
+desktop/build/
+desktop/.gradle/
+desktop/sidecar-dist/
+desktop/out/

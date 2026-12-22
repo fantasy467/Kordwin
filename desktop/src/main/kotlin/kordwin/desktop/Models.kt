@@ -1,0 +1,246 @@
+package kordwin.desktop
+
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
+
+data class TrackItem(
+    val id: String = "",
+    val kind: String = "unknown",
+    val browseId: String? = null,
+    val videoId: String? = null,
+    val title: String = "",
+    val subtitle: String = "",
+    val artist: String = "",
+    val durationS: Int? = null,
+    val coverUrl: String? = null,
+    val params: String? = null,
+    val pageType: String? = null,
+    val icon: String? = null,
+)
+
+data class LibraryData(
+    val playlists: List<TrackItem> = emptyList(),
+    val likedSongs: List<TrackItem> = emptyList(),
+    val albums: List<TrackItem> = emptyList(),
+    val artists: List<TrackItem> = emptyList(),
+    val songs: List<TrackItem> = emptyList(),
+)
+
+data class SearchData(
+    val top: TrackItem? = null,
+    val albums: List<TrackItem> = emptyList(),
+    val artists: List<TrackItem> = emptyList(),
+    val playlists: List<TrackItem> = emptyList(),
+    val songs: List<TrackItem> = emptyList(),
+    val videos: List<TrackItem> = emptyList(),
+) {
+    val isEmpty: Boolean
+        get() = top == null && albums.isEmpty() && artists.isEmpty() &&
+            playlists.isEmpty() && songs.isEmpty() && videos.isEmpty()
+}
+
+data class SectionData(
+    val title: String = "",
+    val shelfKind: String = "",
+    val items: List<TrackItem> = emptyList(),
+)
+
+data class PageData(
+    val title: String = "",
+    val browseId: String? = null,
+    val sections: List<SectionData> = emptyList(),
+) {
+    val totalItems: Int get() = sections.sumOf { it.items.size }
+}
+
+data class DetailData(
+    val kind: String = "",
+    val id: String = "",
+    val title: String = "",
+    val subtitle: String = "",
+    val description: String? = null,
+    val coverUrl: String? = null,
+    val trackCount: Int = 0,
+    val tracks: List<TrackItem> = emptyList(),
+    val albums: List<TrackItem> = emptyList(),
+    val singles: List<TrackItem> = emptyList(),
+    val playlists: List<TrackItem> = emptyList(),
+    val playAllVideoIds: List<String> = emptyList(),
+)
+
+data class PlaybackState(
+    val state: String = "idle",
+    val videoId: String? = null,
+    val title: String = "",
+    val artist: String = "",
+    val coverUrl: String? = null,
+    val durationMs: Long = 0L,
+    val positionMs: Long = 0L,
+    val volume: Float = 0.8f,
+    val muted: Boolean = false,
+    val error: String? = null,
+    val queueIndex: Int? = null,
+    val queueLen: Int = 0,
+) {
+    val isPlaying: Boolean get() = state == "playing"
+    val isPaused: Boolean get() = state == "paused"
+    val isLoading: Boolean get() = state == "loading" || state == "buffering"
+    val isError: Boolean get() = state == "error"
+    val hasTrack: Boolean get() = !videoId.isNullOrEmpty()
+}
+
+data class HelloInfo(
+    val protocolVersion: String = "",
+    val appVersion: String = "",
+    val stage: String = "",
+    val buildId: String = "",
+    val dataDir: String = "",
+    val kordwinLog: String = "",
+    val bridgeLog: String = "",
+    val capabilities: List<String> = emptyList(),
+)
+
+data class Envelope(
+    val id: JsonElement? = null,
+    val method: String? = null,
+    val result: JsonObject? = null,
+    val params: JsonObject? = null,
+    val errorCode: Int? = null,
+    val errorMessage: String? = null,
+)
+
+object JsonCodec {
+    val json = Json { ignoreUnknownKeys = true; isLenient = true }
+
+    fun parseEnvelope(line: String): Envelope {
+        val obj = json.parseToJsonElement(line).jsonObject
+        val id = obj["id"]?.takeIf { it !is JsonNull }
+        val err = obj["error"] as? JsonObject
+        return Envelope(
+            id = id,
+            method = obj.str("method"),
+            result = obj["result"] as? JsonObject,
+            params = obj["params"] as? JsonObject,
+            errorCode = err?.int("code"),
+            errorMessage = err?.str("message"),
+        )
+    }
+
+    fun parseTrack(obj: JsonObject): TrackItem = TrackItem(
+        id = obj.str("id") ?: obj.str("browse_id") ?: obj.str("video_id") ?: "",
+        kind = obj.str("kind") ?: "unknown",
+        browseId = obj.str("browse_id"),
+        videoId = obj.str("video_id"),
+        title = obj.str("title") ?: "",
+        subtitle = obj.str("subtitle") ?: "",
+        artist = obj.str("artist") ?: obj.str("subtitle") ?: "",
+        durationS = obj.int("duration_s"),
+        coverUrl = obj.str("cover_url"),
+        params = obj.str("params"),
+        pageType = obj.str("page_type"),
+        icon = obj.str("icon"),
+    )
+
+    fun parseTrackList(obj: JsonObject, key: String): List<TrackItem> =
+        (obj["$key"] as? JsonArray)?.mapNotNull { (it as? JsonObject)?.let(::parseTrack) } ?: emptyList()
+
+    fun parseLibrary(obj: JsonObject): LibraryData = LibraryData(
+        playlists = parseTrackList(obj, "playlists"),
+        likedSongs = parseTrackList(obj, "liked_songs"),
+        albums = parseTrackList(obj, "albums"),
+        artists = parseTrackList(obj, "artists"),
+        songs = parseTrackList(obj, "songs"),
+    )
+
+    fun parseSearch(obj: JsonObject): SearchData = SearchData(
+        top = (obj["top"] as? JsonObject)?.let(::parseTrack),
+        albums = parseTrackList(obj, "albums"),
+        artists = parseTrackList(obj, "artists"),
+        playlists = parseTrackList(obj, "playlists"),
+        songs = parseTrackList(obj, "songs"),
+        videos = parseTrackList(obj, "videos"),
+    )
+
+    fun parsePage(obj: JsonObject): PageData = PageData(
+        title = obj.str("title") ?: "",
+        browseId = obj.str("browse_id"),
+        sections = (obj["sections"] as? JsonArray)?.mapNotNull { el ->
+            (el as? JsonObject)?.let { s ->
+                SectionData(
+                    title = s.str("title") ?: "",
+                    shelfKind = s.str("shelf_kind") ?: "",
+                    items = (s["items"] as? JsonArray)?.mapNotNull { (it as? JsonObject)?.let(::parseTrack) } ?: emptyList(),
+                )
+            }
+        } ?: emptyList(),
+    )
+
+    fun parseDetail(obj: JsonObject): DetailData = DetailData(
+        kind = obj.str("kind") ?: "",
+        id = obj.str("id") ?: "",
+        title = obj.str("title") ?: "",
+        subtitle = obj.str("subtitle") ?: "",
+        description = obj.str("description"),
+        coverUrl = obj.str("cover_url"),
+        trackCount = obj.int("track_count") ?: 0,
+        tracks = parseTrackList(obj, "tracks"),
+        albums = parseTrackList(obj, "albums"),
+        singles = parseTrackList(obj, "singles"),
+        playlists = parseTrackList(obj, "playlists"),
+        playAllVideoIds = (obj["play_all_video_ids"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.content } ?: emptyList(),
+    )
+
+    fun parsePlayback(obj: JsonObject): PlaybackState = PlaybackState(
+        state = obj.str("state") ?: "idle",
+        videoId = obj.str("video_id"),
+        title = obj.str("title") ?: "",
+        artist = obj.str("artist") ?: "",
+        coverUrl = obj.str("cover_url"),
+        durationMs = obj.long("duration_ms") ?: 0L,
+        positionMs = obj.long("position_ms") ?: 0L,
+        volume = (obj.double("volume") ?: 0.8).toFloat(),
+        muted = obj.bool("muted") ?: false,
+        error = obj.str("error"),
+        queueIndex = obj.int("queue_index"),
+        queueLen = obj.int("queue_len") ?: 0,
+    )
+
+    fun parseHello(obj: JsonObject): HelloInfo {
+        val logs = obj["logs"] as? JsonObject
+        return HelloInfo(
+            protocolVersion = obj.str("protocol_version") ?: "",
+            appVersion = obj.str("app_version") ?: "",
+            stage = obj.str("stage") ?: "",
+            buildId = obj.str("build_id") ?: "",
+            dataDir = obj.str("data_dir") ?: "",
+            kordwinLog = logs?.str("kordwin") ?: "",
+            bridgeLog = logs?.str("bridge") ?: "",
+            capabilities = (obj["capabilities"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.content } ?: emptyList(),
+        )
+    }
+}
+
+fun JsonObject.str(key: String): String? =
+    (this[key] as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it !is JsonNull }?.content
+
+fun JsonObject.int(key: String): Int? =
+    (this[key] as? kotlinx.serialization.json.JsonPrimitive)?.intOrNull
+
+fun JsonObject.long(key: String): Long? =
+    (this[key] as? kotlinx.serialization.json.JsonPrimitive)?.longOrNull
+
+fun JsonObject.double(key: String): Double? =
+    (this[key] as? kotlinx.serialization.json.JsonPrimitive)?.doubleOrNull
+
+fun JsonObject.bool(key: String): Boolean? =
+    (this[key] as? kotlinx.serialization.json.JsonPrimitive)?.booleanOrNull

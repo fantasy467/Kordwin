@@ -1,0 +1,136 @@
+name: CMP
+
+on:
+  push:
+    branches:
+      - feat/cmp-ui
+    paths:
+      - 'crates/**'
+      - 'desktop/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/cmp.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  KORDWIN_SNAPSHOT_BUILD_ID: "0000000"
+
+jobs:
+  cargo-sidecar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev libsqlite3-dev \
+            libgtk-3-dev libsoup-3.0-dev libx11-dev libxkbcommon-dev \
+            libwebkit2gtk-4.1-dev xvfb x11-utils fonts-noto-cjk fonts-noto-core fonts-noto-extra \
+            gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 mingw-w64-common \
+            nsis p7zip-full
+
+      - name: Setup Rust toolchain and target
+        run: |
+          rustup show active-toolchain || true
+          rustup target add x86_64-pc-windows-gnu
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: fmt
+        run: cargo fmt --all --check
+
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: test
+        run: xvfb-run -a cargo test --workspace
+
+      - name: snapshot tests
+        run: xvfb-run -a cargo test --workspace -- --ignored
+
+      - name: Build Windows sidecar release
+        run: cargo build --target x86_64-pc-windows-gnu --release -p kordwin-app --bin kordwin-sidecar
+
+      - name: Verify sidecar PE and production purity
+        run: |
+          EXE=target/x86_64-pc-windows-gnu/release/kordwin-sidecar.exe
+          ls -l "$EXE"
+          sha256sum "$EXE"
+          x86_64-w64-mingw32-objdump -p "$EXE" | grep -E "Subsystem|DLL Name" | head -25
+          x86_64-w64-mingw32-objdump -p "$EXE" | grep -q "Subsystem.*00000002"
+          x86_64-w64-mingw32-objdump -p "$EXE" | grep -q "WebView2Loader.dll"
+          x86_64-w64-mingw32-objdump -p "$EXE" | grep -q "crypt32.dll"
+          if x86_64-w64-mingw32-objdump -p "$EXE" | grep -Eiq "libgcc|libstdc|mingw"; then
+            echo "unexpected mingw runtime import" >&2; exit 1
+          fi
+          HITS=$(strings -a "$EXE" | grep -Eic '本地登录 fixture|fixture_value|bridge-fixture|MockBackend::demo|dev-login-fixture' || true)
+          echo "fixture_hits=$HITS"
+          test "$HITS" = "0"
+          strings -a "$EXE" | grep -q "P8-R1"
+          echo "head=$(git rev-parse --short=7 HEAD)"
+
+      - name: Upload Windows sidecar
+        uses: actions/upload-artifact@v4
+        with:
+          name: kordwin-sidecar-win
+          retention-days: 14
+          path: target/x86_64-pc-windows-gnu/release/kordwin-sidecar.exe
+
+  compose-desktop:
+    runs-on: windows-latest
+    needs: cargo-sidecar
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Windows sidecar
+        uses: actions/download-artifact@v4
+        with:
+          name: kordwin-sidecar-win
+          path: desktop/sidecar-dist
+
+      - name: Set up JDK 25 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Set up Gradle 9.5.0
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.5.0'
+
+      - name: Kotlin tests and release distributable (AOT ON)
+        shell: pwsh
+        run: |
+          gradle -p desktop test createReleaseDistributable packageReleaseMsi packageReleaseExe --no-daemon --stacktrace
+
+      - name: Package portable zip, render screenshots, measure cold start and memory
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $reports = "desktop/build/reports-cmp"
+          New-Item -ItemType Directory -Force -Path $reports, "out" | Out-Null
+          $appDir = Get-ChildItem "desktop/build/compose/binaries/main-release/app" -Directory | Select-Object -First 1
+          if ($null -eq $appDir) { throw "Compose app-image directory not found" }
+          $sidecar = (Resolve-Path "desktop/sidecar-dist/kordwin-sidecar.exe").Path
+          powershell -ExecutionPolicy Bypass -File "desktop/scripts/ci-package.ps1" -AppDir $appDir.FullName -SidecarExe $sidecar -OutDir "out" -Reports $reports
+
+      - name: Upload CMP R1 portable package and measurements
+        uses: actions/upload-artifact@v4
+        with:
+          name: kordwin-cmp-r1-windows
+          retention-days: 14
+          path: |
+            out/kordwin-cmp-win.zip
+            desktop/build/reports-cmp
+            desktop/build/compose/binaries/**/*.msi
+            desktop/build/compose/binaries/**/Kordwin-*.exe
+          if-no-files-found: error

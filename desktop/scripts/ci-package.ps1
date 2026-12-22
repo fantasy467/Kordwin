@@ -31,7 +31,7 @@ $sizeLines += "APP_IMAGE_BYTES=$(Get-DirBytes $AppDir)"
 $sizeLines += "PORTABLE_ZIP_BYTES=$((Get-Item $zip).Length)"
 $sizeLines += "SIDECAR_BYTES=$((Get-Item (Join-Path $AppDir 'kordwin-sidecar.exe')).Length)"
 $msi = Get-ChildItem "desktop/build/compose/binaries" -Recurse -Filter '*.msi' -ErrorAction SilentlyContinue | Select-Object -First 1
-$inst = Get-ChildItem "desktop/build/compose/binaries" -Recurse -Filter 'Kordwin-*.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+$inst = Get-ChildItem "desktop/build/compose/binaries" -Recurse -Filter 'Kordwin-0.*.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($msi) { $sizeLines += "MSI_BYTES=$($msi.Length)" } else { $sizeLines += "MSI_BYTES=MISSING" }
 if ($inst) { $sizeLines += "INSTALLER_EXE_BYTES=$($inst.Length)" } else { $sizeLines += "INSTALLER_EXE_BYTES=MISSING" }
 $sizeLines | Set-Content -Path (Join-Path $Reports 'sizes.txt') -Encoding UTF8
@@ -57,6 +57,17 @@ for ($i = 0; $i -lt 3; $i++) {
         $line = Get-Content $ff | Select-Object -First 1
         if ($line -match 'cold_from_process_ms=(\d+)') { $starts += [int]$Matches[1] }
         Write-Host "COLD_START_RUN_$i=$($starts[-1])"
+    }
+    $klog = Join-Path $dd 'logs\kordwin.log'
+    if (Test-Path $klog) {
+        $logText = Get-Content $klog -Raw
+        $scStart = $logText -match 'kordwin-sidecar starting'
+        $scStage = $logText -match 'stage=P8-R1'
+        Write-Host "SIDECAR_LOG_RUN_$i started=$scStart stage_p8r1=$scStage"
+        if ($i -eq 0 -and (-not $scStart -or -not $scStage)) { throw "sidecar did not launch during smoke run; log=$klog" }
+    } else {
+        Write-Host "SIDECAR_LOG_RUN_$i missing=$klog"
+        if ($i -eq 0) { throw "missing sidecar log after smoke: $klog" }
     }
     Start-Sleep -Milliseconds 400
     Get-Process -Name 'Kordwin','kordwin-sidecar' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue

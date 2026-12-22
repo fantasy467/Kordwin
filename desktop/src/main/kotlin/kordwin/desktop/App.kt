@@ -218,7 +218,7 @@ private fun KordwinShell(
     }
 
     fun loadLibrary(showSpinner: Boolean = true) {
-        if (client == null || connection != SidecarConnection.CONNECTED) return
+        if (client == null || connection != SidecarConnection.CONNECTED || libraryLoading) return
         if (showSpinner) libraryLoading = true
         libraryError = null
         scope.launch {

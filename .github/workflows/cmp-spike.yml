@@ -92,19 +92,23 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "ci-measure.ps1 failed with exit code $LASTEXITCODE" }
 
           # ---- font metrics ----
-          $metrics = "$reports/font-metrics.txt"
-          & $onExe.FullName --page fonts --theme light --load-covers=0 --metrics-out=$metrics --smoke | Out-Host
-          Start-Sleep -Milliseconds 300
+          $reportsAbs = (Resolve-Path $reports).Path
+          $metrics = Join-Path $reportsAbs "font-metrics.txt"
+          $diagMetrics = Join-Path $reportsAbs "diag-metrics.txt"
+          & $onExe.FullName --page fonts --theme light --load-covers=0 "--metrics-out=$metrics" "--diag-out=$diagMetrics" --smoke | Out-Host
           if (Test-Path $metrics) {
             Write-Host "FONT_METRICS:"
             Get-Content $metrics | ForEach-Object { Write-Host $_ }
           } else {
             Write-Host "FONT_METRICS_MISSING"
+            if (Test-Path $diagMetrics) { Get-Content $diagMetrics | ForEach-Object { Write-Host "DIAG_METRICS $_" } }
           }
 
           # ---- offscreen density-override renders (Compose density on Windows host; NOT OS scaling) ----
-          & $onExe.FullName --render-dir="$reports/render" | Out-Host
+          $renderAbs = Join-Path $reportsAbs "render"
+          & $onExe.FullName "--render-dir=$renderAbs" | Out-Host
           Write-Host "RENDER_EXIT=$LASTEXITCODE"
+          Write-Host "RENDER_COUNT=$((Get-ChildItem $renderAbs -Filter *.png -ErrorAction SilentlyContinue | Measure-Object).Count)"
 
           # ---- real-window 100% capture via AWT Robot ----
           try {
@@ -113,10 +117,12 @@ jobs:
             $w = [Math]::Min(1280, [Math]::Max(900, $screen.Width - 80))
             $h = [Math]::Min(860, [Math]::Max(620, $screen.Height - 120))
           } catch { $w = 980; $h = 700 }
+          $shotsAbs = Join-Path $reportsAbs "shots"
           foreach ($page in @("main", "fonts")) {
             foreach ($theme in @("light", "dark")) {
-              $out = "$reports/shots/cmp-window-$page-$theme-100pct.png"
-              & $onExe.FullName --page $page --theme $theme --window-width=$w --window-height=$h --window-capture=$out | Out-Host
+              $out = Join-Path $shotsAbs "cmp-window-$page-$theme-100pct.png"
+              $diagShot = Join-Path $shotsAbs "diag-window-$page-$theme.txt"
+              & $onExe.FullName --page $page --theme $theme "--window-width=$w" "--window-height=$h" "--window-capture=$out" "--diag-out=$diagShot" | Out-Host
               if (Test-Path $out) { Write-Host "WINDOW_SHOT_OK $out bytes=$((Get-Item $out).Length)" } else { Write-Host "WINDOW_SHOT_FAILED $out" }
             }
           }

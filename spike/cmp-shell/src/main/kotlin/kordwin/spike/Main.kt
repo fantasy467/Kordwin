@@ -86,6 +86,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.platform.LoadedFont
 import androidx.compose.ui.text.platform.SystemFont
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
@@ -120,6 +121,7 @@ data class SpikeConfig(
     val smoke: Boolean = false,
     val windowWidth: Int = 1280,
     val windowHeight: Int = 860,
+    val diagOut: String? = null,
 )
 
 fun parseConfig(args: Array<String>): SpikeConfig {
@@ -139,6 +141,7 @@ fun parseConfig(args: Array<String>): SpikeConfig {
             "--smoke" -> cfg.copy(smoke = true)
             "--window-width" -> cfg.copy(windowWidth = value.toIntOrNull() ?: 1280)
             "--window-height" -> cfg.copy(windowHeight = value.toIntOrNull() ?: 860)
+            "--diag-out" -> cfg.copy(diagOut = value)
             else -> cfg
         }
     }
@@ -288,9 +291,23 @@ private fun captureWindow(win: java.awt.Window, out: File) {
 // App root
 // ---------------------------------------------------------------------------
 
+private fun appendDiag(cfg: SpikeConfig, line: String) {
+    val path = cfg.diagOut ?: return
+    runCatching {
+        val f = File(path)
+        f.parentFile?.mkdirs()
+        f.appendText(line + "\n")
+    }
+}
+
 fun main(args: Array<String>) {
     val cfg = parseConfig(args)
     spikeMetricsOut = cfg.metricsOut
+    if (cfg.captureFile != null) {
+        // GDI/Robot capture of a headless runner cannot read a D3D flip-model surface; use software Skia for captures.
+        System.setProperty("skiko.renderApi", "SOFTWARE")
+    }
+    appendDiag(cfg, "DIAG_MAIN args=${args.joinToString(" ")} page=${cfg.page} theme=${cfg.theme} smoke=${cfg.smoke} firstFrameOut=${cfg.firstFrameOut}")
     if (cfg.renderDir != null) {
         renderOffscreen(File(cfg.renderDir!!), cfg)
         println("RENDER_DONE dir=${cfg.renderDir}")
@@ -305,27 +322,32 @@ fun main(args: Array<String>) {
         ) {
             val win = window
             LaunchedEffect(Unit) {
+                appendDiag(cfg, "DIAG_LAUNCHED_EFFECT_BEGIN")
                 withFrameNanos { }
                 val epoch = System.currentTimeMillis()
+                val processStart = ProcessHandle.current().info().startInstant().map { it.toEpochMilli() }.orElse(0L)
+                val jvmStart = java.lang.management.ManagementFactory.getRuntimeMXBean().startTime
                 cfg.firstFrameOut?.let { path ->
                     val f = File(path)
                     f.parentFile?.mkdirs()
                     f.writeText(
-                        "FIRST_FRAME epoch_ms=$epoch jvm_start_ms=${java.lang.management.ManagementFactory.getRuntimeMXBean().startTime}\n"
+                        "FIRST_FRAME epoch_ms=$epoch process_start_ms=$processStart jvm_start_ms=$jvmStart cold_from_process_ms=${epoch - processStart} cold_from_jvm_ms=${epoch - jvmStart}\n"
                     )
                 }
+                appendDiag(cfg, "DIAG_FIRST_FRAME_WRITTEN path=${cfg.firstFrameOut}")
                 if (System.getProperty("compose.aot.training-run") == "true") {
                     delay(1200)
                     exitApplication()
                     return@LaunchedEffect
                 }
                 if (cfg.captureFile != null) {
-                    delay(1700)
+                    win.isVisible = true
+                    delay(2600)
                     runCatching { captureWindow(win, File(cfg.captureFile)) }
                         .onFailure { println("WINDOW_CAPTURE_FAILED ${it.message}") }
                     exitApplication()
                 } else if (cfg.smoke) {
-                    delay(700)
+                    delay(1800)
                     exitApplication()
                 }
             }
@@ -518,11 +540,14 @@ private fun MainPage(cfg: SpikeConfig, dark: Boolean, onOpenFonts: () -> Unit) {
     var progress by remember { mutableStateOf(0.42f) }
     var paused by remember { mutableStateOf(false) }
     var waveWidth by remember { mutableStateOf(1) }
-    var covers by remember { mutableStateOf<List<ImageBitmap>>(emptyList()) }
-    var loadedCount by remember { mutableStateOf(0) }
+    val initialCovers = remember {
+        if (cfg.loadCovers in 1..19) generateCovers(cfg.loadCovers) else emptyList()
+    }
+    var covers by remember { mutableStateOf<List<ImageBitmap>>(initialCovers) }
+    var loadedCount by remember { mutableStateOf(initialCovers.size) }
 
     LaunchedEffect(cfg.loadCovers) {
-        if (cfg.loadCovers > 0) {
+        if (cfg.loadCovers > 0 && covers.isEmpty()) {
             if (cfg.loadCovers >= 20) delay(700)
             covers = generateCovers(cfg.loadCovers)
             loadedCount = covers.size
@@ -839,26 +864,53 @@ private fun SettingsPage(dark: Boolean) {
 
 @Composable
 private fun FontsPage(dark: Boolean) {
-    var tnumWidths by remember { mutableStateOf(listOf(0, 0, 0)) }
-    var propWidths by remember { mutableStateOf(listOf(0, 0, 0)) }
-    val mixedWidths = remember { mutableStateOf(List(4) { 0 }) }
-    val mixedHeights = remember { mutableStateOf(List(4) { 0 }) }
+    val measurer = rememberTextMeasurer()
+    val timeStrings = listOf("0:58", "0:59", "1:00")
+    val tnumStyle = remember {
+        TextStyle(
+            fontFamily = FontStore.roboto(700),
+            fontSize = 22.sp,
+            fontFeatureSettings = "tnum",
+        )
+    }
+    val propStyle = remember {
+        TextStyle(
+            fontFamily = FontStore.roboto(400),
+            fontSize = 22.sp,
+        )
+    }
+    val tnumWidths = remember { timeStrings.map { measurer.measure(it, tnumStyle).size.width } }
+    val propWidths = remember { timeStrings.map { measurer.measure(it, propStyle).size.width } }
+    val mixedSizes = listOf(12, 14, 16, 20)
+    val mixedStyles = remember {
+        mixedSizes.map { sp ->
+            TextStyle(
+                fontFamily = FontStore.mixed(500),
+                fontSize = sp.sp,
+                lineHeight = (sp * 1.45f).sp,
+            )
+        }
+    }
+    val mixedSample = "正在播放 Now Playing · 夜曲 0:42 / 3:34 · 键盘可达 · 150%"
+    val mixedLayouts = remember { mixedStyles.map { measurer.measure(mixedSample, it) } }
+    val mixedWidths = mixedLayouts.map { it.size.width }
+    val mixedHeights = mixedLayouts.map { it.size.height }
     val metricsOut = remember { spikeMetricsOut }
+    val metricsText = buildString {
+        appendLine("ROBOTO_FLEX_TNUM_WIDTHS_PX ${tnumWidths.joinToString(",")}")
+        appendLine("ROBOTO_FLEX_PROP_WIDTHS_PX ${propWidths.joinToString(",")}")
+        appendLine("MIXED_LINE_WIDTHS_PX ${mixedWidths.joinToString(",")}")
+        appendLine("MIXED_LINE_HEIGHTS_PX ${mixedHeights.joinToString(",")}")
+        appendLine("MATERIAL_SYMBOLS_AXES FILL=0/1,wght=300/400/700,opsz=24")
+        appendLine("METRICS_DONE")
+    }
 
-    LaunchedEffect(tnumWidths, propWidths, mixedWidths.value) {
-        if (metricsOut != null && tnumWidths.all { it > 0 } && propWidths.all { it > 0 } && mixedWidths.value.all { it > 0 }) {
+    LaunchedEffect(metricsOut, metricsText) {
+        if (metricsOut != null) {
             val f = File(metricsOut)
             f.parentFile?.mkdirs()
-            f.writeText(
-                buildString {
-                    appendLine("ROBOTO_FLEX_TNUM_WIDTHS_PX ${tnumWidths.joinToString(",")}")
-                    appendLine("ROBOTO_FLEX_PROP_WIDTHS_PX ${propWidths.joinToString(",")}")
-                    appendLine("MIXED_LINE_WIDTHS_PX ${mixedWidths.value.joinToString(",")}")
-                    appendLine("MIXED_LINE_HEIGHTS_PX ${mixedHeights.value.joinToString(",")}")
-                    appendLine("MATERIAL_SYMBOLS_AXES FILL=0/1,wght=300/400/700,opsz=24")
-                    appendLine("METRICS_DONE")
-                }
-            )
+            f.writeText(metricsText)
+            println("FONT_METRICS_WRITTEN path=${f.absolutePath}")
         }
     }
 
@@ -936,8 +988,7 @@ private fun FontsPage(dark: Boolean) {
             modifier = Modifier.fillMaxWidth(),
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                val times = listOf("0:58", "0:59", "1:00")
-                times.forEachIndexed { idx, s ->
+                timeStrings.forEach { s ->
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = MaterialTheme.colorScheme.primaryContainer,
@@ -948,16 +999,7 @@ private fun FontsPage(dark: Boolean) {
                             text = s,
                             modifier = Modifier.padding(vertical = 8.dp),
                             textAlign = TextAlign.Center,
-                            style = TextStyle(
-                                fontFamily = FontStore.roboto(700),
-                                fontSize = 22.sp,
-                                fontFeatureSettings = "tnum",
-                            ),
-                            onTextLayout = { l ->
-                                val list = tnumWidths.toMutableList()
-                                list[idx] = l.size.width
-                                tnumWidths = list
-                            },
+                            style = tnumStyle,
                         )
                     }
                 }
@@ -978,18 +1020,12 @@ private fun FontsPage(dark: Boolean) {
             }
             Spacer(Modifier.height(6.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                listOf("0:58", "0:59", "1:00").forEachIndexed { idx, s ->
+                timeStrings.forEach { s ->
                     Box(modifier = Modifier.width(82.dp), contentAlignment = Alignment.Center) {
                         Text(
                             text = s,
                             textAlign = TextAlign.Center,
-                            fontFamily = FontStore.roboto(400),
-                            fontSize = 22.sp,
-                            onTextLayout = { l ->
-                                val list = propWidths.toMutableList()
-                                list[idx] = l.size.width
-                                propWidths = list
-                            },
+                            style = propStyle,
                         )
                     }
                 }
@@ -1010,9 +1046,8 @@ private fun FontsPage(dark: Boolean) {
             subtitle = "12 / 14 / 16 / 20sp：英文与中文基线对齐、行高正常、无裁字/豆腐块",
             modifier = Modifier.fillMaxWidth(),
         ) {
-            val sizes = listOf(12, 14, 16, 20)
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                sizes.forEachIndexed { idx, sp ->
+                mixedSizes.forEachIndexed { idx, sp ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             "${sp}sp",
@@ -1022,25 +1057,15 @@ private fun FontsPage(dark: Boolean) {
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Text(
-                            "正在播放 Now Playing · 夜曲 0:42 / 3:34 · 键盘可达 · 150%",
-                            fontFamily = FontStore.mixed(500),
-                            fontSize = sp.sp,
-                            lineHeight = (sp * 1.45f).sp,
-                            onTextLayout = { l ->
-                                val w = mixedWidths.value.toMutableList()
-                                val h = mixedHeights.value.toMutableList()
-                                w[idx] = l.size.width
-                                h[idx] = l.size.height
-                                mixedWidths.value = w
-                                mixedHeights.value = h
-                            },
+                            mixedSample,
+                            style = mixedStyles[idx],
                         )
                     }
                 }
             }
             Spacer(Modifier.height(4.dp))
             Text(
-                "行宽(px)：${mixedWidths.value.joinToString(" / ")} · 行高(px)：${mixedHeights.value.joinToString(" / ")}",
+                "行宽(px)：${mixedWidths.joinToString(" / ")} · 行高(px)：${mixedHeights.joinToString(" / ")}",
                 style = MaterialTheme.typography.bodySmall,
                 fontFamily = FontStore.mixed(400),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,

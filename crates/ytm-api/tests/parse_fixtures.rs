@@ -730,3 +730,150 @@ fn h3m_album_card_ignores_nested_artist_chip() {
     );
     println!("H3M_CARD kind=album browse_id=MPREb_MPU6eis6IlG albums=1 artists=0 PASS");
 }
+
+const LIBRARY_PLAYLISTS: &str = include_str!("fixtures/library_playlists.json");
+const EXPLORE_MOODS: &str = include_str!("fixtures/explore_moods.json");
+const EXPLORE_MOOD_CONTENT: &str = include_str!("fixtures/explore_mood_content.json");
+const EXPLORE_CHARTS: &str = include_str!("fixtures/explore_charts.json");
+const EXPLORE_NEW_RELEASES: &str = include_str!("fixtures/explore_new_releases.json");
+const SEARCH_H3M: &str = include_str!("fixtures/search_h3m.json");
+
+#[test]
+fn library_playlists_have_cover_urls_even_with_empty_overlay_list() {
+    let page = ytm_api::parse::parse_library_hint(&v(LIBRARY_PLAYLISTS), Some("playlists"));
+    assert_eq!(
+        page.playlists.len(),
+        2,
+        "playlists={}",
+        page.playlists.len()
+    );
+    assert!(
+        page.playlists.iter().all(|p| !p.thumbnails.is_empty()),
+        "every library playlist card must carry a cover URL"
+    );
+    assert_eq!(
+        page.playlists[0].thumbnails[0].url,
+        "https://lh3.googleusercontent.com/liked=w226-h226-l90-rj"
+    );
+    assert!(page.playlists[0]
+        .browse_id
+        .as_deref()
+        .unwrap()
+        .starts_with("VL"));
+    let with_cover = page
+        .playlists
+        .iter()
+        .filter(|p| !p.thumbnails.is_empty())
+        .count();
+    println!(
+        "LIBRARY_COVERS playlists={} with_cover={} PASS",
+        page.playlists.len(),
+        with_cover
+    );
+}
+
+#[test]
+fn explore_mood_categories_parse_params_and_titles() {
+    let page = ytm_api::parse::parse_explore_browse(&v(EXPLORE_MOODS));
+    assert_eq!(page.sections.len(), 1);
+    assert_eq!(page.sections[0].title, "流派");
+    assert_eq!(page.sections[0].items.len(), 2);
+    let chill = &page.sections[0].items[0];
+    assert_eq!(chill.title, "Chill");
+    assert_eq!(
+        chill.browse_id.as_deref(),
+        Some("FEmusic_moods_and_genres_category")
+    );
+    assert_eq!(chill.params.as_deref(), Some("ggMPOg1uXzVuc0dnZlhpV3Ba"));
+    assert_eq!(chill.icon.as_deref(), Some("STICKER_EMOTICON"));
+    println!(
+        "MOOD_CATEGORIES sections={} items={} first={} params={} PASS",
+        page.sections.len(),
+        page.sections[0].items.len(),
+        chill.title,
+        chill.params.is_some()
+    );
+}
+
+#[test]
+fn explore_mood_content_parses_playlist_cards() {
+    let page = ytm_api::parse::parse_explore_browse(&v(EXPLORE_MOOD_CONTENT));
+    assert_eq!(page.sections.len(), 1);
+    assert_eq!(page.sections[0].title, "Chill");
+    let item = &page.sections[0].items[0];
+    assert_eq!(item.browse_id.as_deref(), Some("VLPLchillmix"));
+    assert!(!item.thumbnails.is_empty());
+    println!(
+        "MOOD_CONTENT sections={} items={} playlist={} thumbnails={} PASS",
+        page.sections.len(),
+        page.total_items(),
+        item.browse_id.as_deref().unwrap_or(""),
+        item.thumbnails.len()
+    );
+}
+
+#[test]
+fn explore_charts_and_new_releases_parse_real_shapes() {
+    let charts = ytm_api::parse::parse_explore_browse(&v(EXPLORE_CHARTS));
+    let chart_items: Vec<_> = charts
+        .sections
+        .iter()
+        .flat_map(|s| s.items.iter())
+        .collect();
+    assert!(
+        chart_items
+            .iter()
+            .any(|i| i.browse_id.as_deref() == Some("VLPLchart_top")),
+        "chart playlist missing"
+    );
+    assert!(
+        chart_items
+            .iter()
+            .any(|i| i.browse_id.as_deref() == Some("UCchartartist")),
+        "chart artist missing"
+    );
+    let releases = ytm_api::parse::parse_explore_browse(&v(EXPLORE_NEW_RELEASES));
+    let album = releases
+        .sections
+        .iter()
+        .flat_map(|s| s.items.iter())
+        .find(|i| i.browse_id.as_deref() == Some("MPREb_newalbum"))
+        .expect("new release album");
+    assert_eq!(album.page_type.as_deref(), Some("MUSIC_PAGE_TYPE_ALBUM"));
+    assert!(!album.thumbnails.is_empty());
+    println!(
+        "EXPLORE_CATEGORIES charts_sections={} charts_items={} releases_sections={} releases_items={} PASS",
+        charts.sections.len(),
+        charts.total_items(),
+        releases.sections.len(),
+        releases.total_items()
+    );
+}
+
+#[test]
+fn search_h3m_returns_clickable_album_result() {
+    let res = parse_search(&v(SEARCH_H3M));
+    let top = res.top_result.as_ref().expect("top result");
+    assert_eq!(top.title, "H3M");
+    assert_eq!(top.browse_id.as_deref(), Some("MPREb_MPU6eis6IlG"));
+    assert_eq!(top.page_type.as_deref(), Some("MUSIC_PAGE_TYPE_ALBUM"));
+    assert!(!top.thumbnails.is_empty());
+    let album = res
+        .albums
+        .iter()
+        .find(|a| a.browse_id.as_deref() == Some("MPREb_MPU6eis6IlG"))
+        .expect("H3M album bucket");
+    assert_eq!(album.page_type.as_deref(), Some("MUSIC_PAGE_TYPE_ALBUM"));
+    assert_eq!(res.artists.len(), 0);
+    // The album detail fixture still parses its 11-track layout (album route target).
+    let detail = parse_album(&v(ALBUM), "MPREb_uCGLYKfIZNj");
+    assert_eq!(detail.tracks.len(), 11);
+    println!(
+        "SEARCH_H3M top={} albums={} artists={} album_id={} album_tracks_fixture={} PASS",
+        top.title,
+        res.albums.len(),
+        res.artists.len(),
+        album.browse_id.as_deref().unwrap_or(""),
+        detail.tracks.len()
+    );
+}

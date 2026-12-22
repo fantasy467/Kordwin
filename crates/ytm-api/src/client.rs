@@ -231,14 +231,101 @@ impl YtmClient {
         let v = self
             .post("browse", json!({ "browseId": "FEmusic_home" }))
             .await?;
-        Ok(parse::parse_home(&v))
+        let page = parse::parse_home(&v);
+        log::info!(
+            "home loaded sections={} items={} skipped={}",
+            page.sections.len(),
+            page.total_items(),
+            page.skipped_renderers
+        );
+        for sec in &page.sections {
+            let with_cover = sec
+                .items
+                .iter()
+                .filter(|i| !i.thumbnails.is_empty())
+                .count();
+            let collections = sec
+                .items
+                .iter()
+                .filter(|i| {
+                    let b = i.browse_id.as_deref().unwrap_or("");
+                    let p = i.page_type.as_deref().unwrap_or("");
+                    b.starts_with("MPRE")
+                        || b.starts_with("VL")
+                        || p.contains("ALBUM")
+                        || p.contains("PLAYLIST")
+                })
+                .count();
+            log::info!(
+                "home section kind={:?} title_len={} items={} with_cover={} collections={}",
+                sec.shelf_kind,
+                sec.title.chars().count(),
+                sec.items.len(),
+                with_cover,
+                collections
+            );
+        }
+        Ok(page)
     }
 
     pub async fn browse_explore(&self) -> Result<HomePage, ApiError> {
         let v = self
             .post("browse", json!({ "browseId": "FEmusic_explore" }))
             .await?;
-        Ok(parse::parse_explore(&v))
+        let page = parse::parse_explore(&v);
+        log::info!(
+            "explore loaded sections={} items={} skipped={}",
+            page.sections.len(),
+            page.total_items(),
+            page.skipped_renderers
+        );
+        Ok(page)
+    }
+
+    /// Browse an explore category. `browse_id` is e.g. `FEmusic_moods_and_genres_
+    /// category` (with `params` from the mood card), `FEmusic_charts`,
+    /// `FEmusic_new_releases` or `FEmusic_moods_and_genres` (category grid).
+    pub async fn explore_browse(
+        &self,
+        browse_id: &str,
+        params: Option<&str>,
+    ) -> Result<HomePage, ApiError> {
+        let mut body = json!({ "browseId": browse_id });
+        if let Some(p) = params.filter(|p| !p.is_empty()) {
+            body["params"] = json!(p);
+        }
+        let v = self.post("browse", body).await?;
+        let mut page = parse::parse_explore_browse(&v);
+        let mut used = browse_id.to_string();
+        // Real explore payload links the "New releases" tile to
+        // FEmusic_new_releases; if that landing is empty, resolve its known
+        // albums carousel id (`FEmusic_new_releases_albums`) from explore.
+        if page.total_items() == 0 && browse_id == "FEmusic_new_releases" {
+            log::info!("explore category browseId=FEmusic_new_releases empty -> fallback FEmusic_new_releases_albums");
+            if let Ok(v2) = self
+                .post(
+                    "browse",
+                    json!({ "browseId": "FEmusic_new_releases_albums" }),
+                )
+                .await
+            {
+                let p2 = parse::parse_explore_browse(&v2);
+                if p2.total_items() > 0 {
+                    page = p2;
+                    used = "FEmusic_new_releases_albums".to_string();
+                }
+            }
+        }
+        log::info!(
+            "explore category browseId={} used={} params={} sections={} items={} skipped={}",
+            browse_id,
+            used,
+            params.is_some(),
+            page.sections.len(),
+            page.total_items(),
+            page.skipped_renderers
+        );
+        Ok(page)
     }
 
     pub async fn search(&self, query: &str) -> Result<SearchResults, ApiError> {
@@ -255,7 +342,24 @@ impl YtmClient {
             body["params"] = json!(p);
         }
         let v = self.post("search", body).await?;
-        Ok(parse::parse_search(&v))
+        let res = parse::parse_search(&v);
+        let q = query
+            .chars()
+            .take(80)
+            .collect::<String>()
+            .replace('\n', " ");
+        log::info!(
+            "search query={} results={} albums={} artists={} songs={} playlists={} top={} skipped={}",
+            q,
+            res.total(),
+            res.albums.len(),
+            res.artists.len(),
+            res.songs.len(),
+            res.playlists.len(),
+            res.top_result.is_some(),
+            res.skipped_unknown
+        );
+        Ok(res)
     }
 
     pub async fn album(&self, browse_id: &str) -> Result<AlbumDetail, ApiError> {
@@ -325,10 +429,14 @@ impl YtmClient {
                     any_ok = true;
                     let page = parse::parse_library_hint(&v, Some(section));
                     log::info!(
-                        "library probe section={} browseId={} status=200 playlists={} liked={} albums={} artists={} songs={} skipped={} continuation={}",
+                        "library probe section={} browseId={} status=200 playlists={} covers={} liked={} albums={} artists={} songs={} skipped={} continuation={}",
                         section,
                         bid,
                         page.playlists.len(),
+                        page.playlists
+                            .iter()
+                            .filter(|p| !p.thumbnails.is_empty())
+                            .count(),
                         page.liked_songs.len(),
                         page.albums.len(),
                         page.artists.len(),

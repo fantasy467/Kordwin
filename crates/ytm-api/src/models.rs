@@ -19,6 +19,12 @@ pub struct TrackItem {
     pub page_type: Option<String>,
     pub subtitle: Option<String>,
     pub plays_text: Option<String>,
+    /// Browse params for category/navigation cards (e.g. moods/genre params).
+    #[serde(default)]
+    pub params: Option<String>,
+    /// Optional iconType hint (e.g. MUSIC_NEW_RELEASE / TRENDING_UP).
+    #[serde(default)]
+    pub icon: Option<String>,
 }
 
 impl TrackItem {

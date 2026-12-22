@@ -111,10 +111,8 @@ fn prefix_page_type(browse_id: &str) -> Option<String> {
 }
 
 fn thumbnails_from(v: &Value) -> Vec<Thumbnail> {
-    let mut lists = Vec::new();
-    collect_by_key(v, "thumbnails", &mut lists);
-    let mut out = Vec::new();
-    if let Some(list) = lists.into_iter().next() {
+    fn parse_list(list: &Value) -> Vec<Thumbnail> {
+        let mut out = Vec::new();
         if let Some(arr) = list.as_array() {
             for t in arr {
                 let url = t.get("url").and_then(|x| x.as_str()).unwrap_or("");
@@ -128,8 +126,39 @@ fn thumbnails_from(v: &Value) -> Vec<Thumbnail> {
                 });
             }
         }
+        out
     }
-    out
+    // P7-F1c: library playlist/album cards put their cover inside
+    // `thumbnailRenderer.musicThumbnailRenderer.thumbnail.thumbnails` (or
+    // `thumbnail.musicThumbnailRenderer...`). Some cards also carry an empty
+    // `thumbnails` array elsewhere; never stop at the first empty list — pick
+    // the first list with a usable URL.
+    const CANDIDATE_PATHS: &[&str] = &[
+        "/thumbnailRenderer/musicThumbnailRenderer/thumbnail/thumbnails",
+        "/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails",
+        "/thumbnailRenderer/musicThumbnailRenderer/thumbnails",
+        "/thumbnail/musicThumbnailRenderer/thumbnails",
+        "/thumbnail/thumbnails",
+        "/thumbnailRenderer/thumbnails",
+        "/thumbnail/thumbnails",
+    ];
+    for p in CANDIDATE_PATHS {
+        if let Some(list) = v.pointer(p) {
+            let out = parse_list(list);
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
+    let mut lists = Vec::new();
+    collect_by_key(v, "thumbnails", &mut lists);
+    for list in lists {
+        let out = parse_list(list);
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    Vec::new()
 }
 
 fn parse_duration_token(tok: &str) -> Option<u32> {
@@ -372,6 +401,8 @@ pub fn parse_responsive_item(item: &Value, fallback_thumbs: &[Thumbnail]) -> Opt
         page_type,
         subtitle: (!sub_raw.is_empty()).then_some(sub_raw),
         plays_text,
+        params: None,
+        icon: None,
     })
 }
 
@@ -817,6 +848,8 @@ pub fn parse_two_row(item: &Value) -> Option<TrackItem> {
         page_type,
         subtitle: (!subtitle.is_empty()).then_some(subtitle),
         plays_text: None,
+        params: None,
+        icon: None,
     })
 }
 
@@ -826,16 +859,36 @@ fn parse_nav_button(item: &Value) -> Option<TrackItem> {
     if title.is_empty() {
         return None;
     }
-    let browse_id = nb
-        .get("clickCommand")
-        .and_then(|c| c.get("browseEndpoint"))
+    let browse = nb.get("clickCommand").and_then(|c| c.get("browseEndpoint"));
+    let params = browse
+        .and_then(|b| b.get("params"))
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let browse_id = browse
         .and_then(|b| b.get("browseId"))
         .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            // Mood/genre category cards often carry params only.
+            params
+                .as_ref()
+                .map(|_| "FEmusic_moods_and_genres_category".to_string())
+        });
+    let icon = nb
+        .pointer("/iconStyle/icon/iconType")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
         .map(String::from);
+    let thumbnails = thumbnails_from(nb);
     Some(TrackItem {
         browse_id,
         title,
         page_type: Some("MUSIC_PAGE_TYPE_MOOD_CATEGORY".to_string()),
+        thumbnails,
+        params,
+        icon,
         ..Default::default()
     })
 }
@@ -916,8 +969,16 @@ pub fn parse_sections(contents: &[Value], skipped: &mut usize) -> Vec<HomeSectio
                 }
             }
             if !items.is_empty() {
+                let header_title = grid
+                    .pointer("/header/gridHeaderRenderer/title")
+                    .map(flat_text)
+                    .unwrap_or_default();
                 sections.push(HomeSection {
-                    title: "分类".to_string(),
+                    title: if header_title.is_empty() {
+                        "分类".to_string()
+                    } else {
+                        header_title
+                    },
                     shelf_kind: ShelfKind::Grid,
                     items,
                 });
@@ -955,16 +1016,117 @@ fn home_tab_sections(v: &Value) -> Vec<Value> {
 }
 
 pub fn parse_home(v: &Value) -> HomePage {
-    parse_home_like(&home_tab_sections(v))
+    let page = parse_home_like(&home_tab_sections(v));
+    if page.sections.is_empty() {
+        parse_any_browse_sections(v)
+    } else {
+        page
+    }
 }
 
 pub fn parse_explore(v: &Value) -> HomePage {
-    parse_home_like(&home_tab_sections(v))
+    let page = parse_home_like(&home_tab_sections(v));
+    if page.sections.is_empty() {
+        parse_any_browse_sections(v)
+    } else {
+        page
+    }
+}
+
+/// Parse an explore/category browse response (moods & genres root or category
+/// content, charts, new releases). Uses the standard tab section list first
+/// and falls back to scanning grid/carousel/shelf containers anywhere.
+pub fn parse_explore_browse(v: &Value) -> HomePage {
+    let page = parse_home_like(&home_tab_sections(v));
+    if page.sections.is_empty() {
+        parse_any_browse_sections(v)
+    } else {
+        page
+    }
 }
 
 fn parse_home_like(contents: &[Value]) -> HomePage {
     let mut skipped = 0usize;
     let sections = parse_sections(contents, &mut skipped);
+    HomePage {
+        sections,
+        skipped_renderers: skipped,
+    }
+}
+
+/// Fallback browse parser: collect every grid/carousel/shelf renderer outside
+/// another matched container (used by charts/new-releases/mood-category pages
+/// whose payload nests section lists under itemSectionRenderer or similar).
+fn parse_any_browse_sections(v: &Value) -> HomePage {
+    fn collect<'a>(value: &'a Value, out: &mut Vec<(&'static str, &'a Value)>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(n) = map.get("musicCarouselShelfRenderer") {
+                    out.push(("carousel", n));
+                    return;
+                } else if let Some(n) = map.get("gridRenderer") {
+                    out.push(("grid", n));
+                    return;
+                } else if let Some(n) = map.get("musicShelfRenderer") {
+                    out.push(("shelf", n));
+                    return;
+                }
+                for val in map.values() {
+                    collect(val, out);
+                }
+            }
+            Value::Array(arr) => {
+                for x in arr {
+                    collect(x, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut containers = Vec::new();
+    collect(v, &mut containers);
+    let mut sections = Vec::new();
+    let mut skipped = 0usize;
+    for (kind, node) in containers {
+        let title = match kind {
+            "carousel" => node
+                .pointer("/header/musicCarouselShelfBasicHeaderRenderer/title")
+                .map(flat_text)
+                .unwrap_or_default(),
+            "grid" => node
+                .pointer("/header/gridHeaderRenderer/title")
+                .map(flat_text)
+                .unwrap_or_default(),
+            _ => flat_text(node.get("title").unwrap_or(&Value::Null)),
+        };
+        let items_val = match kind {
+            "grid" => node.get("items"),
+            _ => node.get("contents"),
+        };
+        let mut items = Vec::new();
+        if let Some(arr) = items_val.and_then(|c| c.as_array()) {
+            for it in arr {
+                if let Some(t) = parse_shelf_item(it, &mut skipped) {
+                    items.push(t);
+                } else if skipped > 0 && items.is_empty() && arr.len() == 1 {
+                    // counted by parse_shelf_item
+                }
+            }
+        }
+        if items.is_empty() {
+            skipped += 1;
+            continue;
+        }
+        sections.push(HomeSection {
+            title,
+            shelf_kind: match kind {
+                "grid" => ShelfKind::Grid,
+                "shelf" => ShelfKind::Shelf,
+                _ => ShelfKind::Carousel,
+            },
+            items,
+        });
+    }
     HomePage {
         sections,
         skipped_renderers: skipped,
@@ -1011,6 +1173,8 @@ pub fn parse_search(v: &Value) -> SearchResults {
                     page_type,
                     subtitle: (!subtitle.is_empty()).then_some(subtitle),
                     plays_text: None,
+                    params: None,
+                    icon: None,
                 });
             }
             // The top card also embeds a few responsive rows (e.g. top songs).

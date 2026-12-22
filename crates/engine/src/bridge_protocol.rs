@@ -522,7 +522,14 @@ pub fn bridge_init_script() -> String {
   } catch(e) {}
   if (isYtm()) {
     var initVid = urlVideoId();
-    if (initVid) { window.__kordwinState.videoId = initVid; }
+    if (initVid) {
+      // Host load_url(watch?v=<id>) is authoritative: if the old document
+      // could not persist desired state, bootstrap it from the URL so the
+      // new document still replays play/volume/seek.
+      var initD = readDesired();
+      if (initD.vid !== initVid) { initD.vid = initVid; initD.playing = true; initD.pos = 0; saveDesired(initD); }
+      window.__kordwinState.videoId = initVid;
+    }
   }
   setInterval(function(){
     refreshMeta();
@@ -1068,6 +1075,10 @@ mod tests {
         assert!(
             !s.contains("location.assign"),
             "P7-F1d: bridge JS must not navigate the page itself"
+        );
+        assert!(
+            s.contains("initD.vid !== initVid"),
+            "new document must bootstrap desired from host URL"
         );
         assert!(s.contains("var DOC_ID"), "per-document id missing");
     }

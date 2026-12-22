@@ -737,11 +737,14 @@ pub fn run_bridge_process(args: &BridgeArgs) -> Result<()> {
             match bridge_command_plan(&cmd) {
                 BridgeCommandPlan::Navigate { video_id, url, js } => {
                     loop_logger.log("cmd eval label=load");
+                    // The old document may already be gone (that is exactly the
+                    // failure this path replaces). Persisting desired state on
+                    // it is best-effort; host navigation must still happen.
                     if let Err(e) = _keep.0.evaluate_script(&js) {
                         let err = short_log(&format!("{e}"));
-                        loop_logger.log(&format!("cmd eval_error label=load error={err}"));
-                        emit_line(&json!({"type":"cmd_timeout","cmd":label,"error":err}));
-                        continue;
+                        loop_logger.log(&format!(
+                            "cmd eval_error label=load error={err} action=continue_host_load"
+                        ));
                     }
                     // P7-F1d: host-driven navigation (no in-page location.assign).
                     // The old document just persisted desired {vid, playing=true,

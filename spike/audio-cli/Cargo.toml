@@ -1,0 +1,35 @@
+[package]
+name = "kordwin-audio-spike"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+sha1 = "0.10"
+rusqlite = { version = "0.32", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "socks", "json"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util", "sync"] }
+url = "2"
+cpal = "0.18"
+symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4", "ogg", "wav", "flac", "pcm"] }
+kordwin-core = { path = "../../crates/core" }
+kordwin-proxy = { path = "../../crates/proxy" }
+kordwin-ytm-auth = { path = "../../crates/ytm-auth" }
+ytm-api = { path = "../../crates/ytm-api" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 4
+panic = "abort"
+strip = true

@@ -1,0 +1,156 @@
+name: P8-N1 Spike
+
+on:
+  push:
+    branches:
+      - spike/lightweight-rust
+    paths:
+      - 'spike/**'
+      - '.github/workflows/p8-n1-spike.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: "1.100.1"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  windows-spikes:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare Rust 1.100.1
+        shell: powershell
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          rustup default 1.100.1
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: p8-n1-spike
+          workspaces: |
+            spike/audio-cli -> target
+            spike/ui-slint -> target
+            spike/ui-gpui-kit -> target
+
+      - name: Create output directory
+        shell: powershell
+        run: New-Item -ItemType Directory -Force -Path out/p8-n1-windows | Out-Null
+
+      - name: Build Slint spike (release)
+        shell: powershell
+        run: cargo build --release --manifest-path spike/ui-slint/Cargo.toml
+
+      - name: Smoke Slint spike (Windows)
+        shell: powershell
+        run: |
+          $log = "out/p8-n1-windows/slint-smoke-windows.log"
+          & .\spike\ui-slint\target\release\kordwin-ui-slint-spike.exe --smoke *> $log
+          $code = $LASTEXITCODE
+          "SLINT_SMOKE_EXIT=$code" | Out-File -Append -Encoding utf8 $log
+          Get-Content $log
+          exit 0
+
+      - name: Screenshot Slint spike (Windows)
+        shell: powershell
+        continue-on-error: true
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms
+          Add-Type -AssemblyName System.Drawing
+          $exe = (Resolve-Path "spike/ui-slint/target/release/kordwin-ui-slint-spike.exe").Path
+          foreach ($theme in @("dark", "light")) {
+            $out = (Join-Path (Get-Location) "out/p8-n1-windows/slint-$theme-windows.png")
+            $p = Start-Process -FilePath $exe -ArgumentList "--$theme --page 2" -PassThru
+            Start-Sleep -Seconds 5
+            try {
+              $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+              $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+              $g = [System.Drawing.Graphics]::FromImage($bmp)
+              $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+              $bmp.Save($out, [System.Drawing.Imaging.ImageFormat]::Png)
+              $g.Dispose(); $bmp.Dispose()
+              "SCREENSHOT_OK slint $theme $($b.Width)x$($b.Height)"
+            } finally {
+              Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            }
+            Start-Sleep -Seconds 1
+          }
+
+      - name: Build GPUI spike (release)
+        shell: powershell
+        run: cargo build --release --manifest-path spike/ui-gpui-kit/Cargo.toml
+
+      - name: Smoke GPUI spike (Windows)
+        shell: powershell
+        run: |
+          $out = "out/p8-n1-windows/gpui-smoke-windows.log"
+          $err = "out/p8-n1-windows/gpui-smoke-windows.err.log"
+          $exe = (Resolve-Path "spike/ui-gpui-kit/target/release/kordwin-ui-gpui-spike.exe").Path
+          $p = Start-Process -FilePath $exe -ArgumentList "--smoke" -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+          if (-not $p.WaitForExit(90000)) {
+            try { $p.Kill() } catch {}
+            "GPUI_SMOKE_EXIT=timeout" | Out-File -Append -Encoding utf8 $out
+          } else {
+            "GPUI_SMOKE_EXIT=$($p.ExitCode)" | Out-File -Append -Encoding utf8 $out
+          }
+          if (Test-Path $out) { Get-Content $out }
+          if (Test-Path $err) { "--- STDERR ---"; Get-Content $err }
+          exit 0
+
+      - name: Screenshot GPUI spike (Windows)
+        shell: powershell
+        continue-on-error: true
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms
+          Add-Type -AssemblyName System.Drawing
+          $exe = (Resolve-Path "spike/ui-gpui-kit/target/release/kordwin-ui-gpui-spike.exe").Path
+          foreach ($theme in @("dark", "light")) {
+            $out = (Join-Path (Get-Location) "out/p8-n1-windows/gpui-$theme-windows.png")
+            $p = Start-Process -FilePath $exe -ArgumentList "--$theme --page 2" -PassThru
+            Start-Sleep -Seconds 6
+            try {
+              if ($p.HasExited) { "GPUI_EXITED_BEFORE_SHOT exit=$($p.ExitCode)"; continue }
+              $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+              $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+              $g = [System.Drawing.Graphics]::FromImage($bmp)
+              $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+              $bmp.Save($out, [System.Drawing.Imaging.ImageFormat]::Png)
+              $g.Dispose(); $bmp.Dispose()
+              "SCREENSHOT_OK gpui $theme $($b.Width)x$($b.Height)"
+            } finally {
+              Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            }
+            Start-Sleep -Seconds 1
+          }
+
+      - name: Build Audio CLI spike (release)
+        shell: powershell
+        run: cargo build --release --manifest-path spike/audio-cli/Cargo.toml
+
+      - name: Smoke Audio CLI spike (Windows)
+        shell: powershell
+        run: |
+          $log = "out/p8-n1-windows/audio-smoke-windows.log"
+          & .\spike\audio-cli\target\release\kordwin-audio-spike.exe --smoke *> $log
+          $code = $LASTEXITCODE
+          "AUDIO_SMOKE_EXIT=$code" | Out-File -Append -Encoding utf8 $log
+          Get-Content $log
+          exit 0
+
+      - name: Upload spike logs and screenshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: p8-n1-windows-spikes
+          path: |
+            out/p8-n1-windows/**
+            spike/audio-cli/target/release/kordwin-audio-spike.exe
+            spike/ui-slint/target/release/kordwin-ui-slint-spike.exe
+            spike/ui-gpui-kit/target/release/kordwin-ui-gpui-spike.exe
+          if-no-files-found: warn

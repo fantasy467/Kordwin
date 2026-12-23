@@ -1,0 +1,13 @@
+{
+  "playabilityStatus": {"status": "OK", "reason": ""},
+  "streamingData": {
+    "expiresInSeconds": "21600",
+    "adaptiveFormats": [
+      {"itag": 137, "mimeType": "video/mp4; codecs=\"avc1.640028\"", "bitrate": 2500000, "url": "https://rr1.googlevideo.com/videoplayback?itag=137&sig=video_only"},
+      {"itag": 251, "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 160000, "contentLength": "4800000", "approxDurationMs": "240000", "audioQuality": "AUDIO_QUALITY_MEDIUM", "url": "https://rr1.googlevideo.com/videoplayback?itag=251&n=abcDEF123&expire=1799999999"},
+      {"itag": 250, "mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 70000, "contentLength": "2100000", "approxDurationMs": "240000", "audioQuality": "AUDIO_QUALITY_LOW", "url": "https://rr1.googlevideo.com/videoplayback?itag=250&n=zzz"},
+      {"itag": 140, "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "bitrate": 129999, "contentLength": "3900000", "approxDurationMs": "240000", "audioQuality": "AUDIO_QUALITY_MEDIUM", "url": "https://rr2.googlevideo.com/videoplayback?itag=140&n=abcDEF123&expire=1799999999"},
+      {"itag": 139, "mimeType": "audio/mp4; codecs=\"mp4a.40.5\"", "bitrate": 48000, "contentLength": "1440000", "approxDurationMs": "240000", "audioQuality": "AUDIO_QUALITY_LOW", "signatureCipher": "s=AQ%3D%3D&sp=sig&url=https%3A%2F%2Frr3.googlevideo.com%2Fvideoplayback%3Fitag%3D139%26expire%3D1799999999"}
+    ]
+  }
+}

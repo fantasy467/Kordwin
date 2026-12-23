@@ -1,0 +1,419 @@
+import { Button, LineEdit, Slider, ListView, ScrollView, Palette, AboutSlint } from "std-widgets.slint";
+
+export global Theme {
+    in-out property <bool> dark: true;
+    out property <brush> bg: dark ? #111318 : #f3f4f8;
+    out property <brush> sidebar: dark ? #0b0d12 : #e8eaf0;
+    out property <brush> card: dark ? #1b1e26 : #ffffff;
+    out property <brush> card-border: dark ? #2c313d : #d8dce6;
+    out property <brush> fg: dark ? #f1f3f8 : #171a21;
+    out property <brush> muted: dark ? #98a0b3 : #5d6575;
+    out property <brush> accent: dark ? #8ab4ff : #3157d5;
+    out property <brush> player: dark ? #151820 : #ffffff;
+    out property <length> radius: 14px;
+}
+
+export struct Playlist {
+    title: string,
+    subtitle: string,
+    cover: image,
+}
+export struct Track {
+    index: int,
+    title: string,
+    artist: string,
+    duration: string,
+    cover: image,
+}
+
+export component KordwinWindow inherits Window {
+    title: "Kordwin — 原生 UI spike (Slint software)";
+    width: 1280px;
+    height: 800px;
+    background: Theme.bg;
+    default-font-family: "Microsoft YaHei UI";
+
+    in-out property <bool> dark <=> Theme.dark;
+    in-out property <int> page: 0;
+    in-out property <string> search-text: "";
+    in-out property <float> progress: 0.0;
+    in-out property <float> volume: 0.75;
+    in-out property <bool> playing: false;
+    in-out property <string> now-title: "晚风与霓虹";
+    in-out property <string> now-artist: "林间电台 · 每日推荐";
+    in-out property <[Playlist]> playlists;
+    in-out property <[Track]> tracks;
+    in-out property <length> track-scroll-y: 0px;
+
+    callback toggle-theme();
+    callback toggle-play();
+    callback seek(float);
+    callback volume-changed(float);
+    callback nav-clicked(int);
+    callback search-edited(string);
+
+    init => {
+        Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light;
+    }
+    changed dark => {
+        Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light;
+    }
+
+    VerticalLayout {
+        padding: 0px;
+        spacing: 0px;
+
+        HorizontalLayout {
+            vertical-stretch: 1;
+            spacing: 0px;
+
+            // Sidebar
+            Rectangle {
+                width: 216px;
+                background: Theme.sidebar;
+                VerticalLayout {
+                    padding: 20px;
+                    spacing: 10px;
+                    Text {
+                        text: "Kordwin";
+                        color: Theme.fg;
+                        font-size: 28px;
+                        font-weight: 800;
+                    }
+                    Text {
+                        text: "原生低内存实验";
+                        color: Theme.muted;
+                        font-size: 12px;
+                    }
+                    Rectangle { height: 6px; background: transparent; }
+                    Button {
+                        text: "首页";
+                        clicked => { root.nav-clicked(0); root.page = 0; }
+                    }
+                    Button {
+                        text: "探索";
+                        clicked => { root.nav-clicked(1); root.page = 1; }
+                    }
+                    Button {
+                        text: "曲库";
+                        clicked => { root.nav-clicked(2); root.page = 2; }
+                    }
+                    Button {
+                        text: "设置";
+                        clicked => { root.nav-clicked(3); root.page = 3; }
+                    }
+                    Rectangle { vertical-stretch: 1; background: transparent; }
+                    Text {
+                        text: "MIT · Slint software renderer";
+                        color: Theme.muted;
+                        font-size: 11px;
+                    }
+                    Text {
+                        text: "无 JVM · 无 Skia · 无 WebView2";
+                        color: Theme.muted;
+                        font-size: 11px;
+                    }
+                }
+            }
+
+            // Main area
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 0px;
+
+                // Top bar
+                Rectangle {
+                    width: 100%;
+                    height: 64px;
+                    background: Theme.bg;
+                    HorizontalLayout {
+                        width: 100%;
+                        padding-left: 24px;
+                        padding-right: 24px;
+                        spacing: 12px;
+                        Text {
+                            text: root.page == 0 ? "首页" : root.page == 1 ? "探索" : root.page == 2 ? "曲库" : "设置";
+                            color: Theme.fg;
+                            font-size: 22px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                        Rectangle { horizontal-stretch: 1; background: transparent; }
+                        LineEdit {
+                            width: 280px;
+                            placeholder-text: "搜索歌曲、艺人、歌单…";
+                            text <=> root.search-text;
+                            edited(text) => { root.search-edited(text); }
+                        }
+                        Button {
+                            text: root.dark ? "浅色主题" : "深色主题";
+                            clicked => {
+                                root.dark = !root.dark;
+                                root.toggle-theme();
+                            }
+                        }
+                    }
+                }
+
+                // Pages
+                if root.page == 0 : Rectangle {
+                    width: 100%;
+                    background: Theme.bg;
+                    VerticalLayout {
+                        padding-left: 24px;
+                        padding-right: 24px;
+                        padding-top: 8px;
+                        spacing: 8px;
+                        Text { text: "首页"; color: Theme.fg; font-size: 26px; font-weight: 700; }
+                        Text { text: "继续聆听你喜欢的音乐"; color: Theme.muted; font-size: 14px; }
+                        Rectangle { vertical-stretch: 1; background: transparent; }
+                    }
+                }
+                if root.page == 1 : Rectangle {
+                    width: 100%;
+                    background: Theme.bg;
+                    VerticalLayout {
+                        padding-left: 24px;
+                        padding-right: 24px;
+                        padding-top: 8px;
+                        spacing: 8px;
+                        Text { text: "探索"; color: Theme.fg; font-size: 26px; font-weight: 700; }
+                        Text { text: "发现新歌、心情电台与榜单"; color: Theme.muted; font-size: 14px; }
+                        Rectangle { vertical-stretch: 1; background: transparent; }
+                    }
+                }
+                if root.page == 2 : Rectangle {
+                    width: 100%;
+                    background: Theme.bg;
+                    VerticalLayout {
+                        padding-left: 24px;
+                        padding-right: 24px;
+                        padding-top: 8px;
+                        spacing: 10px;
+
+                        Text {
+                            text: "曲库 / 你的歌单 / 喜欢的歌曲";
+                            color: Theme.fg;
+                            font-size: 26px;
+                            font-weight: 700;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text { text: "你的歌单"; color: Theme.fg; font-size: 17px; font-weight: 700; }
+                            Rectangle { horizontal-stretch: 1; background: transparent; }
+                            Text { text: "10 张 · 横向滚动"; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                        }
+                        ScrollView {
+                            height: 176px;
+                            horizontal-scrollbar-policy: as-needed;
+                            vertical-scrollbar-policy: always-off;
+                            HorizontalLayout {
+                                spacing: 12px;
+                                for p in root.playlists : Rectangle {
+                                    width: 152px;
+                                    height: 166px;
+                                    border-radius: Theme.radius;
+                                    background: Theme.card;
+                                    border-width: 1px;
+                                    border-color: Theme.card-border;
+                                    VerticalLayout {
+                                        padding: 10px;
+                                        spacing: 6px;
+                                        Rectangle {
+                                            width: 128px;
+                                            height: 104px;
+                                            border-radius: 10px;
+                                            clip: true;
+                                            Image {
+                                                source: p.cover;
+                                                width: 128px;
+                                                height: 104px;
+                                                image-fit: cover;
+                                            }
+                                        }
+                                        Text {
+                                            text: p.title;
+                                            color: Theme.fg;
+                                            font-size: 14px;
+                                            font-weight: 700;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: p.subtitle;
+                                            color: Theme.muted;
+                                            font-size: 11px;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text { text: "喜欢的歌曲"; color: Theme.fg; font-size: 17px; font-weight: 700; }
+                            Text { text: "50 首 · 虚拟列表"; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                        }
+                        track_list := ListView {
+                            width: 100%;
+                            content-y <=> root.track-scroll-y;
+                            vertical-stretch: 1;
+                            min-height: 220px;
+                            for t in root.tracks : Rectangle {
+                                width: 100%;
+                                height: 54px;
+                                background: touch.pressed ? Theme.card : transparent;
+                                touch := TouchArea {
+                                    clicked => {
+                                        root.now-title = t.title;
+                                        root.now-artist = t.artist;
+                                    }
+                                }
+                                HorizontalLayout {
+                                    width: 100%;
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    spacing: 12px;
+                                                Rectangle {
+                                        width: 40px;
+                                        height: 40px;
+                                        border-radius: 8px;
+                                        clip: true;
+                                        Image {
+                                            source: t.cover;
+                                            width: 40px;
+                                            height: 40px;
+                                            image-fit: cover;
+                                        }
+                                    }
+                                    Text {
+                                        width: 28px;
+                                        text: t.index;
+                                        color: Theme.muted;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                    }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: 2px;
+                                        Text { text: t.title; color: Theme.fg; font-size: 14px; font-weight: 600; overflow: elide; }
+                                        Text { text: t.artist; color: Theme.muted; font-size: 12px; overflow: elide; }
+                                    }
+                                    Text {
+                                        text: t.duration;
+                                        color: Theme.muted;
+                                        font-size: 12px;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if root.page == 3 : Rectangle {
+                    width: 100%;
+                    background: Theme.bg;
+                    VerticalLayout {
+                        padding-left: 24px;
+                        padding-right: 24px;
+                        padding-top: 8px;
+                        spacing: 14px;
+                        Text { text: "设置"; color: Theme.fg; font-size: 26px; font-weight: 700; }
+                        Text { text: "外观"; color: Theme.muted; font-size: 13px; }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Button {
+                                text: root.dark ? "当前：深色" : "切换到深色";
+                                clicked => { root.dark = true; root.toggle-theme(); }
+                            }
+                            Button {
+                                text: !root.dark ? "当前：浅色" : "切换到浅色";
+                                clicked => { root.dark = false; root.toggle-theme(); }
+                            }
+                        }
+                        Rectangle { height: 1px; background: Theme.card-border; }
+                        Text { text: "搜索（IME 基础验证）"; color: Theme.muted; font-size: 13px; }
+                        LineEdit {
+                            width: 360px;
+                            placeholder-text: "输入中文或英文…";
+                            text <=> root.search-text;
+                            edited(text) => { root.search-edited(text); }
+                        }
+                        Rectangle { vertical-stretch: 1; background: transparent; }
+                        AboutSlint {}
+                    }
+                }
+            }
+        }
+
+        // Bottom player bar
+        Rectangle {
+            width: 100%;
+            height: 104px;
+            background: Theme.player;
+            border-width: 1px;
+            border-color: Theme.card-border;
+            HorizontalLayout {
+                width: 100%;
+                padding-left: 20px;
+                padding-right: 20px;
+                spacing: 16px;
+
+                Rectangle {
+                    width: 64px;
+                    height: 64px;
+                    border-radius: 10px;
+                    clip: true;
+                    Image {
+                        source: root.playlists[0].cover;
+                        width: 64px;
+                        height: 64px;
+                        image-fit: cover;
+                    }
+                }
+                VerticalLayout {
+                    width: 190px;
+                    spacing: 3px;
+                    Text { text: root.now-title; color: Theme.fg; font-size: 15px; font-weight: 700; overflow: elide; }
+                    Text { text: root.now-artist; color: Theme.muted; font-size: 12px; overflow: elide; }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Button { height: 36px; text: "上一首"; clicked => { root.progress = 0; } }
+                    Button {
+                        height: 36px;
+                        text: root.playing ? "暂停" : "播放";
+                        clicked => {
+                            root.playing = !root.playing;
+                            root.toggle-play();
+                        }
+                    }
+                    Button { height: 36px; text: "下一首"; clicked => { root.progress = 0; } }
+                }
+                Slider {
+                    horizontal-stretch: 1;
+                    min-width: 140px;
+                    minimum: 0;
+                    maximum: 100;
+                    value: root.progress * 100;
+                    changed(v) => { root.progress = v / 100; }
+                    released(v) => { root.progress = v / 100; root.seek(v / 100); }
+                }
+                Text {
+                    text: round(root.progress * 100) + "% / 04:00";
+                    color: Theme.muted;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+                Text { text: "音量"; color: Theme.muted; font-size: 12px; vertical-alignment: center; }
+                Slider {
+                    width: 110px;
+                    minimum: 0;
+                    maximum: 100;
+                    value: root.volume * 100;
+                    changed(v) => { root.volume = v / 100; }
+                    released(v) => { root.volume = v / 100; root.volume-changed(v / 100); }
+                }
+            }
+        }
+    }
+}

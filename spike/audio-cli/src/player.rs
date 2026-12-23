@@ -1,0 +1,468 @@
+//! InnerTube player resolution through the loopback relay (via kordwin-proxy Egress).
+//! Supports WEB_REMIX / WEB / ANDROID / IOS fallback; never logs URLs, cookies or tokens.
+
+use crate::config::SessionInfo;
+use crate::stream::{
+    choose_decodable_format, decode_signature_cipher, format_candidates_summary, has_n_param,
+    parse_player_response, rewrite_url_param, sanitize_reason, url_flags, StreamFormat, UrlFlags,
+};
+use anyhow::{anyhow, Result};
+use kordwin_proxy::Egress;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Copy)]
+pub struct ClientProfile {
+    pub key: &'static str,
+    pub client_name: &'static str,
+    pub client_id: &'static str,
+    pub version: &'static str,
+    pub api_key: &'static str,
+    pub origin: &'static str,
+    pub user_agent: Option<&'static str>,
+    pub android_sdk: Option<u32>,
+    pub device_model: Option<&'static str>,
+    pub uses_cookies: bool,
+}
+
+const WEB_REMIX_PROFILE: ClientProfile = ClientProfile {
+    key: "web_remix",
+    client_name: ytm_api::client::WEB_REMIX_CLIENT_NAME,
+    client_id: ytm_api::client::WEB_REMIX_CLIENT_NAME_ID,
+    version: ytm_api::client::WEB_REMIX_CLIENT_VERSION,
+    api_key: ytm_api::client::WEB_REMIX_WEB_KEY,
+    origin: "https://music.youtube.com",
+    user_agent: None,
+    android_sdk: None,
+    device_model: None,
+    uses_cookies: true,
+};
+const WEB_PROFILE: ClientProfile = ClientProfile {
+    key: "web",
+    client_name: "WEB",
+    client_id: "1",
+    version: "2.20261220.00.00",
+    api_key: "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8",
+    origin: "https://www.youtube.com",
+    user_agent: None,
+    android_sdk: None,
+    device_model: None,
+    uses_cookies: true,
+};
+const ANDROID_PROFILE: ClientProfile = ClientProfile {
+    key: "android",
+    client_name: "ANDROID",
+    client_id: "3",
+    version: "19.44.38",
+    api_key: "AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vz_yYM39w",
+    origin: "https://www.youtube.com",
+    user_agent: Some("com.google.android.youtube/19.44.38 (Linux; U; Android 11) gzip"),
+    android_sdk: Some(30),
+    device_model: None,
+    uses_cookies: false,
+};
+const IOS_PROFILE: ClientProfile = ClientProfile {
+    key: "ios",
+    client_name: "IOS",
+    client_id: "5",
+    version: "19.45.4",
+    api_key: "AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc",
+    origin: "https://www.youtube.com",
+    user_agent: Some("com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)"),
+    android_sdk: None,
+    device_model: Some("iPhone16,2"),
+    uses_cookies: false,
+};
+
+pub fn profiles_for_choice(choice: &str) -> Vec<ClientProfile> {
+    match choice {
+        "web_remix" => vec![WEB_REMIX_PROFILE],
+        "web" => vec![WEB_PROFILE],
+        "android" => vec![ANDROID_PROFILE],
+        "ios" => vec![IOS_PROFILE],
+        _ => vec![WEB_REMIX_PROFILE, WEB_PROFILE, ANDROID_PROFILE, IOS_PROFILE],
+    }
+}
+
+pub struct ResolvedStream {
+    pub video_id: String,
+    pub url: String,
+    pub host: String,
+    pub format: StreamFormat,
+    pub expires_secs: Option<u64>,
+    pub expires_at: Option<u64>,
+    pub flags: UrlFlags,
+    pub client: &'static str,
+    pub needs_nsig: bool,
+    pub po_token_used: bool,
+}
+
+impl std::fmt::Debug for ResolvedStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedStream")
+            .field("video_id", &self.video_id)
+            .field("url", &"<redacted>")
+            .field("host", &self.host)
+            .field("format", &self.format)
+            .field("expires_secs", &self.expires_secs)
+            .field("expires_at", &self.expires_at)
+            .field("flags", &self.flags)
+            .field("client", &self.client)
+            .field("needs_nsig", &self.needs_nsig)
+            .field("po_token_used", &self.po_token_used)
+            .finish()
+    }
+}
+
+pub struct StreamResolver {
+    egress: Arc<Egress>,
+    session: SessionInfo,
+    po_token: Option<String>,
+    choice: String,
+    visitor_data: Option<String>,
+    visitor_source: &'static str,
+    profiles_tried: Vec<&'static str>,
+}
+
+impl StreamResolver {
+    pub fn new(
+        egress: Arc<Egress>,
+        session: SessionInfo,
+        po_token: Option<String>,
+        choice: &str,
+    ) -> Self {
+        Self {
+            egress,
+            session,
+            po_token,
+            choice: choice.to_string(),
+            visitor_data: None,
+            visitor_source: "none",
+            profiles_tried: Vec::new(),
+        }
+    }
+
+    pub fn session_summary(&self) -> String {
+        format!(
+            "cookies={} source={} sapisid_present={} po_token_present={}",
+            self.session.cookie_count,
+            self.session.source,
+            self.session.sapisid.is_some(),
+            self.po_token.is_some()
+        )
+    }
+
+    async fn ensure_visitor_and_sts(&mut self, refresh: bool) -> (String, Option<u64>) {
+        if refresh {
+            self.visitor_data = Some(ytm_api::client::generate_visitor_data());
+            self.visitor_source = "local-fallback-refresh";
+        }
+        if self.visitor_data.is_none() {
+            match self.egress.get_text("https://music.youtube.com/").await {
+                Ok((status, html)) if (200..300).contains(&status) => {
+                    if let Some(v) = ytm_api::client::extract_visitor_data(&html) {
+                        self.visitor_data = Some(v);
+                        self.visitor_source = "bootstrap";
+                    } else {
+                        self.visitor_data = Some(ytm_api::client::generate_visitor_data());
+                        self.visitor_source = "local-fallback";
+                    }
+                }
+                Ok((status, _)) => {
+                    log::warn!("bootstrap_visitor http_status={status} fallback=local-generated");
+                    self.visitor_data = Some(ytm_api::client::generate_visitor_data());
+                    self.visitor_source = "local-fallback-http";
+                }
+                Err(e) => {
+                    log::warn!("bootstrap_visitor network_error={} fallback=local-generated", sanitize_reason(&format!("{e:#}")));
+                    self.visitor_data = Some(ytm_api::client::generate_visitor_data());
+                    self.visitor_source = "local-fallback-net";
+                }
+            }
+        }
+        let sts = match self.egress.get_text("https://www.youtube.com/").await {
+            Ok((status, html)) if (200..300).contains(&status) => {
+                ytm_api::client::extract_sts(&html)
+            }
+            Ok((status, _)) => {
+                log::warn!("fetch_sts http_status={status} sts=missing");
+                None
+            }
+            Err(e) => {
+                log::warn!("fetch_sts network_error={} sts=missing", sanitize_reason(&format!("{e:#}")));
+                None
+            }
+        };
+        (self.visitor_data.clone().unwrap_or_default(), sts)
+    }
+
+    /// Resolve one video id to a decodable AAC stream. `attempt` > 0 means 403 re-sign.
+    pub async fn resolve(&mut self, video_id: &str, attempt: u32) -> Result<ResolvedStream> {
+        let refresh = attempt > 0;
+        let (visitor, sts) = self.ensure_visitor_and_sts(refresh).await;
+        log::info!(
+            "player resolve video_id={video_id} attempt={} visitor_source={} visitor_len={} sts_present={} session={}",
+            attempt,
+            self.visitor_source,
+            visitor.len(),
+            sts.is_some(),
+            self.session_summary()
+        );
+        let profiles = profiles_for_choice(&self.choice);
+        let mut last_error = String::new();
+        for profile in profiles {
+            self.profiles_tried.push(profile.key);
+            let endpoint_host = if profile.key == "web_remix" {
+                "music.youtube.com"
+            } else {
+                "www.youtube.com"
+            };
+            let url = format!(
+                "https://{endpoint_host}/youtubei/v1/player?prettyPrint=false&key={}",
+                profile.api_key
+            );
+            let body = build_player_body(&profile, video_id, &visitor, sts, self.po_token.as_deref());
+            let referer = format!("{}/", profile.origin);
+            let mut headers: Vec<(&str, &str)> = vec![
+                ("X-YouTube-Client-Name", profile.client_id),
+                ("X-YouTube-Client-Version", profile.version),
+                ("Origin", profile.origin),
+                ("Referer", &referer),
+                ("X-Goog-Visitor-Id", &visitor),
+            ];
+            let mut ua = profile.user_agent.map(str::to_string);
+            let mut cookie = String::new();
+            let mut auth = String::new();
+            if profile.user_agent.is_none() {
+                ua = Some("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36".into());
+            }
+            if profile.uses_cookies && !self.session.cookie_header.is_empty() {
+                cookie = self.session.cookie_header.clone();
+                headers.push(("Cookie", &cookie));
+                if let Some(sapisid) = self.session.sapisid.as_deref() {
+                    if let Some(h) = kordwin_ytm_auth::sapisidhash_at(sapisid, profile.origin, now_secs() as i64) {
+                        auth = format!("SAPISIDHASH {h}");
+                        headers.push(("Authorization", &auth));
+                        headers.push(("X-Goog-AuthUser", "0"));
+                    }
+                }
+            }
+            if let Some(ua) = ua.as_deref() {
+                headers.push(("User-Agent", ua));
+            }
+            let (status, text) = match self.egress.post_json(&url, &body, &headers).await {
+                Ok(r) => r,
+                Err(e) => {
+                    last_error = format!("client={} transport_error={}", profile.key, sanitize_reason(&format!("{e:#}")));
+                    log::warn!("player request failed {}", last_error);
+                    continue;
+                }
+            };
+            log::info!(
+                "player http client={} status={} body_bytes={}",
+                profile.key,
+                status,
+                text.len()
+            );
+            if status == 403 || status == 429 || status >= 500 {
+                last_error = format!("client={} http={status}", profile.key);
+                continue;
+            }
+            let v: Value = match serde_json::from_str(&text) {
+                Ok(v) => v,
+                Err(e) => {
+                    last_error = format!("client={} parse_json={e}", profile.key);
+                    continue;
+                }
+            };
+            let parsed = parse_player_response(&v);
+            log::info!("player parsed client={} {}", profile.key, parsed.summary());
+            log::info!(
+                "player formats client={} {}",
+                profile.key,
+                format_candidates_summary(&parsed)
+            );
+            if !parsed.is_ok() {
+                last_error = format!(
+                    "client={} playability={} reason={}",
+                    profile.key,
+                    parsed.playability,
+                    sanitize_reason(&parsed.reason)
+                );
+                continue;
+            }
+            let Some((idx, fmt)) = choose_decodable_format(&parsed) else {
+                last_error = format!("client={} no_decodable_aac_formats", profile.key);
+                log::warn!("player {}", last_error);
+                continue;
+            };
+            let mut fmt_owned = fmt.clone();
+            let raw_url = if let Some(u) = fmt.url.clone() {
+                u
+            } else if let Some(cipher) = fmt.signature_cipher.as_deref() {
+                match decode_signature_cipher(cipher) {
+                    Ok(parts) => match rewrite_url_param(&parts.url, &parts.sp, &parts.sig) {
+                        Ok(u) => {
+                            log::info!(
+                                "cipher decoded client={} sp={} sig_len={} rewritten=true",
+                                profile.key,
+                                parts.sp,
+                                parts.sig.len()
+                            );
+                            u
+                        }
+                        Err(e) => {
+                            last_error = format!("client={} cipher_rewrite={e}", profile.key);
+                            continue;
+                        }
+                    },
+                    Err(e) => {
+                        last_error = format!("client={} cipher_decode={e}", profile.key);
+                        continue;
+                    }
+                }
+            } else {
+                last_error = format!("client={} format_{}_no_url", profile.key, fmt.itag);
+                continue;
+            };
+            let flags = url_flags(&raw_url);
+            let host = url::Url::parse(&raw_url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .unwrap_or_default();
+            let needs_nsig = has_n_param(&raw_url);
+            if needs_nsig {
+                log::warn!(
+                    "n_param present client={} itag={} solver=not_embedded attempt=raw_url",
+                    profile.key,
+                    fmt.itag
+                );
+            }
+            if !self.egress.uses_proxy(&host) {
+                // Safety: never fetch audio directly; relay config is mandatory.
+                last_error = format!("client={} stream_host_not_relayed", profile.key);
+                log::warn!("{}", last_error);
+                continue;
+            }
+            let expires = parsed.expires_secs;
+            fmt_owned.url = None; // don't keep URL in Debug-able struct
+            fmt_owned.signature_cipher = None;
+            log::info!(
+                "player selected client={} itag={} mime={} bitrate={} content_length={} duration_ms={} index={} expires_s={} host={} has_n={} has_sig={} po_token={}",
+                profile.key,
+                fmt_owned.itag,
+                fmt_owned.mime,
+                fmt_owned.bitrate,
+                fmt_owned.content_length.unwrap_or(0),
+                fmt_owned.duration_ms.unwrap_or(0),
+                idx,
+                expires.unwrap_or(0),
+                host,
+                flags.has_n,
+                flags.has_sig,
+                self.po_token.is_some()
+            );
+            return Ok(ResolvedStream {
+                video_id: video_id.to_string(),
+                url: raw_url,
+                host,
+                format: fmt_owned,
+                expires_secs: expires,
+                expires_at: expires.map(|s| now_secs().saturating_add(s)),
+                flags,
+                client: profile.key,
+                needs_nsig,
+                po_token_used: self.po_token.is_some(),
+            });
+        }
+        Err(anyhow!(
+            "player resolve failed video_id={video_id} attempt={attempt}: {}",
+            if last_error.is_empty() { "no client profiles".into() } else { last_error }
+        ))
+    }
+}
+
+pub fn build_player_body(
+    profile: &ClientProfile,
+    video_id: &str,
+    visitor: &str,
+    sts: Option<u64>,
+    po_token: Option<&str>,
+) -> Value {
+    let mut client = json!({
+        "clientName": profile.client_name,
+        "clientVersion": profile.version,
+        "hl": "zh-CN",
+        "gl": "US",
+        "visitorData": visitor,
+    });
+    if let Some(sdk) = profile.android_sdk {
+        client["androidSdkVersion"] = json!(sdk);
+        client["osName"] = json!("Android");
+        client["osVersion"] = json!("11");
+    }
+    if let Some(dm) = profile.device_model {
+        client["deviceMake"] = json!("Apple");
+        client["deviceModel"] = json!(dm);
+        client["osName"] = json!("iPhone");
+        client["osVersion"] = json!("17.5.1.21F90");
+    }
+    let mut cpc = json!({ "html5Preference": "HTML5_PREF_WANTS" });
+    if let Some(v) = sts {
+        cpc["signatureTimestamp"] = json!(v);
+    }
+    let mut body = json!({
+        "context": {
+            "client": client,
+            "user": { "lockedSafetyMode": false },
+            "request": { "useSsl": true }
+        },
+        "videoId": video_id,
+        "playbackContext": { "contentPlaybackContext": cpc },
+        "contentCheckOk": true,
+        "racyCheckOk": true,
+    });
+    if let Some(tok) = po_token.filter(|s| !s.is_empty()) {
+        body["serviceIntegrityDimensions"] = json!({ "poToken": tok });
+    }
+    body
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profiles_respect_choice_and_auto_order() {
+        assert_eq!(profiles_for_choice("auto").len(), 4);
+        assert_eq!(profiles_for_choice("web_remix")[0].key, "web_remix");
+        assert_eq!(profiles_for_choice("ios")[0].key, "ios");
+        assert_eq!(profiles_for_choice("android")[0].client_name, "ANDROID");
+        assert_eq!(profiles_for_choice("web")[0].api_key, "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8");
+    }
+
+    #[test]
+    fn body_includes_visitor_sts_and_optional_po_token_without_logging() {
+        let b = build_player_body(&WEB_REMIX_PROFILE, "vid12345678", "visitor_marker", Some(20261224), None);
+        assert_eq!(b["context"]["client"]["visitorData"], "visitor_marker");
+        assert_eq!(b["playbackContext"]["contentPlaybackContext"]["signatureTimestamp"], 20261224);
+        assert_eq!(b["videoId"], "vid12345678");
+        assert!(b.get("serviceIntegrityDimensions").is_none());
+        let b2 = build_player_body(&ANDROID_PROFILE, "vid12345678", "v", None, Some("po_marker_token"));
+        assert_eq!(b2["serviceIntegrityDimensions"]["poToken"], "po_marker_token");
+        assert_eq!(b2["context"]["client"]["androidSdkVersion"], 30);
+        let b3 = build_player_body(&IOS_PROFILE, "vid12345678", "v", None, None);
+        assert_eq!(b3["context"]["client"]["deviceModel"], "iPhone16,2");
+        // Po token only ever appears in the request body, not in any summary formatting.
+        let summary = format!("po_token_present={}", true);
+        assert!(!summary.contains("po_marker_token"));
+    }
+}

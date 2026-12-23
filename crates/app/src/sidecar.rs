@@ -476,6 +476,34 @@ impl SidecarService {
             "error": error,
             "queue_index": core.queue.pos,
             "queue_len": core.queue.len(),
+            "shuffle": core.queue.shuffle,
+            "repeat": repeat_str(core.queue.repeat),
+        })
+    }
+
+    fn queue_json(&self) -> Value {
+        let mut player = self.player.lock().unwrap();
+        player.poll_backend();
+        let core = player.core();
+        let items: Vec<Value> = core
+            .queue
+            .items
+            .iter()
+            .map(|t| {
+                json!({
+                    "video_id": t.video_id,
+                    "title": t.title,
+                    "artist": t.artists,
+                    "duration_s": t.duration_secs,
+                    "cover_url": t.thumb_url,
+                })
+            })
+            .collect();
+        json!({
+            "items": items,
+            "index": core.queue.pos,
+            "shuffle": core.queue.shuffle,
+            "repeat": repeat_str(core.queue.repeat),
         })
     }
 
@@ -528,7 +556,7 @@ impl SidecarService {
                     "sidecar_stderr": self.data_dir.join("logs").join("sidecar-stderr.log").to_string_lossy(),
                     "dir": self.data_dir.join("logs").to_string_lossy(),
                 },
-                "capabilities": ["auth","library","cover","search","detail","home","explore","playback","proxy","diag","diag_open_folder","self_test"]
+                "capabilities": ["auth","library","cover","search","detail","home","explore","playback","queue","lyrics","proxy","diag","diag_open_folder","self_test"]
             })),
             "app.ping" => Ok(json!({"ok": true})),
             "auth.status" => Ok(json!({"state": self.auth_state().as_str()})),
@@ -580,7 +608,12 @@ impl SidecarService {
                 Ok(json!({"muted": muted}))
             }
             "playback.get_state" => Ok(self.playback_state_json()),
-            "diag.export" => self.method_diag_export(),
+            "playback.get_queue" => Ok(self.queue_json()),
+            "playback.jump" => self.method_playback_jump(params),
+            "playback.set_shuffle" => self.method_playback_set_shuffle(params),
+            "playback.set_repeat" => self.method_playback_set_repeat(params),
+            "lyrics.get" => self.method_lyrics_get(params),
+            "diag.export" => self.method_diag_export(params),
             "diag.open_folder" => self.method_diag_open_folder(params),
             other => Err(RpcError::new(-32601, format!("method_not_found:{other}"))),
         }
@@ -1215,6 +1248,108 @@ impl SidecarService {
         Ok(self.playback_state_json())
     }
 
+    fn method_playback_jump(self: &Arc<Self>, params: &Value) -> Result<Value, RpcError> {
+        let index = params
+            .get("index")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| RpcError::new(-32602, "invalid_params:index"))?
+            as usize;
+        let len = self.player.lock().unwrap().core().queue.len();
+        if len == 0 {
+            return Err(RpcError::new(-32030, "playback_error:queue is empty"));
+        }
+        if index >= len {
+            return Err(RpcError::new(-32602, "invalid_params:index_out_of_range"));
+        }
+        {
+            let mut p = self.player.lock().unwrap();
+            p.handle_op(QueueOp::Play { index: Some(index) })
+                .map_err(|e| RpcError::new(-32030, format!("playback_error:{}", e.0)))?;
+        }
+        Ok(self.playback_state_json())
+    }
+
+    fn method_playback_set_shuffle(self: &Arc<Self>, params: &Value) -> Result<Value, RpcError> {
+        let shuffle = params
+            .get("shuffle")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| RpcError::new(-32602, "invalid_params:shuffle"))?;
+        {
+            let mut p = self.player.lock().unwrap();
+            p.handle_op(QueueOp::Shuffle(shuffle))
+                .map_err(|e| RpcError::new(-32030, format!("playback_error:{}", e.0)))?;
+        }
+        Ok(self.queue_json())
+    }
+
+    fn method_playback_set_repeat(self: &Arc<Self>, params: &Value) -> Result<Value, RpcError> {
+        let mode = match params.get("repeat").and_then(Value::as_str) {
+            Some("off") => RepeatMode::Off,
+            Some("all") => RepeatMode::All,
+            Some("one") => RepeatMode::One,
+            _ => return Err(RpcError::new(-32602, "invalid_params:repeat")),
+        };
+        {
+            let mut p = self.player.lock().unwrap();
+            p.handle_op(QueueOp::Repeat(mode))
+                .map_err(|e| RpcError::new(-32030, format!("playback_error:{}", e.0)))?;
+        }
+        Ok(self.queue_json())
+    }
+
+    fn method_lyrics_get(self: &Arc<Self>, params: &Value) -> Result<Value, RpcError> {
+        let video_id = params
+            .get("video_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .ok_or_else(|| RpcError::new(-32602, "invalid_params:video_id"))?
+            .to_string();
+        let client = self.make_client();
+        let res = self.handle.block_on(async {
+            let mut client = client;
+            self.ensure_visitor(&mut client).await;
+            client.lyrics(&video_id).await
+        });
+        let (status, text, message) = match res {
+            Ok(None) => ("none", None, None),
+            Ok(Some(l)) if l.is_empty() => ("none", None, None),
+            Ok(Some(l)) => (
+                "ok",
+                Some(l.text.chars().take(40_000).collect::<String>()),
+                None,
+            ),
+            Err(e) => {
+                log::warn!(
+                    "sidecar lyrics failed video_id={} kind={}",
+                    video_id,
+                    api_err_kind(&e)
+                );
+                if self.handle_library_auth_error(&e) {
+                    ("unavailable", None, Some("需要登录后查看歌词".to_string()))
+                } else {
+                    (
+                        "error",
+                        None,
+                        Some(
+                            explain_api(&e)
+                                .replace(['\r', '\n'], " ")
+                                .chars()
+                                .take(240)
+                                .collect::<String>(),
+                        ),
+                    )
+                }
+            }
+        };
+        Ok(json!({
+            "video_id": video_id,
+            "status": status,
+            "text": text,
+            "message": message,
+        }))
+    }
+
     fn method_diag_open_folder(&self, params: &Value) -> Result<Value, RpcError> {
         let raw = params
             .get("path")
@@ -1253,8 +1388,29 @@ impl SidecarService {
             })
     }
 
-    fn method_diag_export(&self) -> Result<Value, RpcError> {
-        let out = crate::diag::default_export_path(&self.data_dir);
+    fn method_diag_export(&self, params: &Value) -> Result<Value, RpcError> {
+        let out = match params
+            .get("dir")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+        {
+            Some(dir) => {
+                let target_dir = PathBuf::from(dir);
+                if target_dir.exists() && !target_dir.is_dir() {
+                    return Err(RpcError::new(-32602, "invalid_params:dir_not_directory"));
+                }
+                std::fs::create_dir_all(&target_dir)
+                    .map_err(|_| RpcError::new(-32040, "diagnostics_dir_unavailable"))?;
+                let default = crate::diag::default_export_path(&self.data_dir);
+                let name = default
+                    .file_name()
+                    .map(|n| n.to_os_string())
+                    .unwrap_or_default();
+                target_dir.join(name)
+            }
+            None => crate::diag::default_export_path(&self.data_dir),
+        };
         match crate::diag::export_diagnostics(&self.data_dir, &out, None) {
             Ok(sum) => {
                 log::info!(
@@ -1340,6 +1496,14 @@ fn open_in_file_manager(path: &std::path::Path) -> Result<(), String> {
 
 fn error_frame(id: &Value, err: RpcError) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":err.code,"message":err.message}})
+}
+
+fn repeat_str(mode: RepeatMode) -> &'static str {
+    match mode {
+        RepeatMode::Off => "off",
+        RepeatMode::All => "all",
+        RepeatMode::One => "one",
+    }
 }
 
 fn api_err_kind(e: &ApiError) -> &'static str {
@@ -1861,6 +2025,104 @@ mod tests {
         drop(service);
         let _ = std::fs::remove_dir_all(dir);
         println!("SIDECAR_OPEN_FOLDER outside_rejected=true missing_rejected=true PASS");
+    }
+
+    #[test]
+    fn queue_ops_and_state_roundtrip() {
+        let (service, _writer, dir) = svc("queue");
+        let tracks = vec![
+            TrackRef::new("vid-a", "曲目 A", "艺人一", Some(180)),
+            TrackRef::new("vid-b", "曲目 B", "艺人二", Some(200))
+                .with_thumb(Some("https://lh3.googleusercontent.com/x=w226-h226".into())),
+        ];
+        {
+            let mut p = service.player.lock().unwrap();
+            p.core_mut()
+                .restore_queue(tracks, Some(1), false, RepeatMode::Off, None);
+        }
+        let q = service.dispatch(&json!({"jsonrpc":"2.0","id":1,"method":"playback.get_queue"}));
+        assert_eq!(q["result"]["items"].as_array().unwrap().len(), 2);
+        assert_eq!(q["result"]["index"], 1);
+        assert_eq!(q["result"]["shuffle"], false);
+        assert_eq!(q["result"]["repeat"], "off");
+        assert_eq!(q["result"]["items"][0]["video_id"], "vid-a");
+        assert_eq!(q["result"]["items"][1]["duration_s"], 200);
+        let st = service.dispatch(&json!({"jsonrpc":"2.0","id":2,"method":"playback.get_state"}));
+        assert_eq!(st["result"]["shuffle"], false);
+        assert_eq!(st["result"]["repeat"], "off");
+        let sh = service.dispatch(&json!({"jsonrpc":"2.0","id":3,"method":"playback.set_shuffle","params":{"shuffle":true}}));
+        assert_eq!(sh["result"]["shuffle"], true);
+        let rp = service.dispatch(&json!({"jsonrpc":"2.0","id":4,"method":"playback.set_repeat","params":{"repeat":"all"}}));
+        assert_eq!(rp["result"]["repeat"], "all");
+        let st2 = service.dispatch(&json!({"jsonrpc":"2.0","id":5,"method":"playback.get_state"}));
+        assert_eq!(st2["result"]["shuffle"], true);
+        assert_eq!(st2["result"]["repeat"], "all");
+        let bad = service.dispatch(&json!({"jsonrpc":"2.0","id":6,"method":"playback.set_repeat","params":{"repeat":"bogus"}}));
+        assert_eq!(bad["error"]["code"], -32602);
+        let bad_sh = service.dispatch(&json!({"jsonrpc":"2.0","id":7,"method":"playback.set_shuffle","params":{"shuffle":"yes"}}));
+        assert_eq!(bad_sh["error"]["code"], -32602);
+        let bad_jump = service.dispatch(
+            &json!({"jsonrpc":"2.0","id":8,"method":"playback.jump","params":{"index":9}}),
+        );
+        assert_eq!(bad_jump["error"]["code"], -32602);
+        let bad_idx =
+            service.dispatch(&json!({"jsonrpc":"2.0","id":9,"method":"playback.jump","params":{}}));
+        assert_eq!(bad_idx["error"]["code"], -32602);
+        drop(service);
+        let _ = std::fs::remove_dir_all(dir);
+        println!(
+            "SIDECAR_QUEUE items=2 index=1 shuffle=true repeat=all errors=invalid_params PASS"
+        );
+    }
+
+    #[test]
+    fn queue_empty_jump_and_lyrics_invalid_params() {
+        let (service, _writer, dir) = svc("queue-empty");
+        let jump = service.dispatch(
+            &json!({"jsonrpc":"2.0","id":1,"method":"playback.jump","params":{"index":0}}),
+        );
+        assert_eq!(jump["error"]["code"], -32030);
+        let lyr_empty =
+            service.dispatch(&json!({"jsonrpc":"2.0","id":2,"method":"lyrics.get","params":{}}));
+        assert_eq!(lyr_empty["error"]["code"], -32602);
+        let lyr_blank = service.dispatch(
+            &json!({"jsonrpc":"2.0","id":3,"method":"lyrics.get","params":{"video_id":"  "}}),
+        );
+        assert_eq!(lyr_blank["error"]["code"], -32602);
+        let lyr_huge = service.dispatch(&json!({"jsonrpc":"2.0","id":4,"method":"lyrics.get","params":{"video_id":"x".repeat(200)}}));
+        assert_eq!(lyr_huge["error"]["code"], -32602);
+        drop(service);
+        let _ = std::fs::remove_dir_all(dir);
+        println!("SIDECAR_QUEUE_EMPTY jump=-32030 lyrics_invalid=-32602 PASS");
+    }
+
+    #[test]
+    fn diag_export_to_chosen_directory() {
+        let (service, _writer, dir) = svc("diag-dir");
+        let chosen =
+            std::env::temp_dir().join(format!("kordwin-diag-chosen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&chosen);
+        let res = service.dispatch(&json!({
+            "jsonrpc":"2.0","id":1,"method":"diag.export",
+            "params":{"dir": chosen.to_string_lossy()}
+        }));
+        assert!(res.get("error").is_none(), "diag export failed: {res}");
+        let zip = res["result"]["zip_path"].as_str().unwrap();
+        assert!(PathBuf::from(zip).starts_with(&chosen));
+        assert!(PathBuf::from(zip).is_file());
+        let blocker =
+            std::env::temp_dir().join(format!("kordwin-diag-file-{}", std::process::id()));
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let bad = service.dispatch(&json!({
+            "jsonrpc":"2.0","id":2,"method":"diag.export",
+            "params":{"dir": blocker.to_string_lossy()}
+        }));
+        assert_eq!(bad["error"]["code"], -32602);
+        let _ = std::fs::remove_file(&blocker);
+        let _ = std::fs::remove_dir_all(&chosen);
+        drop(service);
+        let _ = std::fs::remove_dir_all(dir);
+        println!("SIDECAR_DIAG_DIR chosen_dir=true zip_written=true PASS");
     }
 
     #[test]

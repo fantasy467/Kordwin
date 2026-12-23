@@ -6,12 +6,17 @@
 package kordwin.desktop
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -25,6 +30,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -34,7 +40,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonGroup
 import androidx.compose.material3.Card
@@ -52,16 +60,20 @@ import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialExpressiveTheme
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.MotionScheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.ShortNavigationBar
 import androidx.compose.material3.ShortNavigationBarItem
 import androidx.compose.material3.Slider
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.rememberSliderState
 import androidx.compose.material3.SplitButtonDefaults
 import androidx.compose.material3.SplitButtonLayout
 import androidx.compose.material3.Surface
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -81,6 +93,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -101,7 +116,9 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.Image
 import androidx.compose.runtime.produceState
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -147,7 +164,17 @@ fun KordwinRoot(
     forcedDark: Boolean? = null,
     renderPage: String? = null,
 ) {
-    var dark by remember(forcedDark) { mutableStateOf(forcedDark ?: false) }
+    val systemDark = isSystemInDarkTheme()
+    var themeMode by remember {
+        mutableStateOf(
+            when {
+                forcedDark != null -> if (forcedDark) ThemeMode.Dark else ThemeMode.Light
+                renderPage != null -> ThemeMode.Light
+                else -> UiPrefs.loadThemeMode()
+            }
+        )
+    }
+    val dark = resolveDark(themeMode, forcedDark, systemDark)
     val scheme = remember(dark) { KordwinThemes.scheme(dark) }
     val typography = remember { KordwinThemes.typography() }
     MaterialExpressiveTheme(
@@ -156,10 +183,18 @@ fun KordwinRoot(
         typography = typography,
     ) {
         Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
-            if (renderPage == "theme") {
-                ThemeShowcasePage(dark)
-            } else {
-                KordwinShell(client = client, dark = dark, onToggleTheme = { dark = !dark })
+            when {
+                renderPage == "theme" -> ThemeShowcasePage(dark)
+                renderPage != null -> RenderPreviewPage(renderPage, dark)
+                else -> KordwinShell(
+                    client = client,
+                    themeMode = themeMode,
+                    systemDark = systemDark,
+                    onThemeModeChange = {
+                        themeMode = it
+                        UiPrefs.saveThemeMode(it)
+                    },
+                )
             }
         }
     }
@@ -168,8 +203,9 @@ fun KordwinRoot(
 @Composable
 private fun KordwinShell(
     client: SidecarClient?,
-    dark: Boolean,
-    onToggleTheme: () -> Unit,
+    themeMode: ThemeMode,
+    systemDark: Boolean,
+    onThemeModeChange: (ThemeMode) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val connection = client?.connection?.collectAsState()?.value ?: SidecarConnection.NO_SIDECAR
@@ -205,6 +241,76 @@ private fun KordwinShell(
     var lastSearchText by remember { mutableStateOf("") }
     var loggingIn by remember { mutableStateOf(false) }
     var loginMessage by remember { mutableStateOf<String?>(null) }
+
+    var nowPlayingOpen by remember { mutableStateOf(false) }
+    var queueSheetOpen by remember { mutableStateOf(false) }
+    var queueData by remember { mutableStateOf<QueueData?>(null) }
+    var queueLoading by remember { mutableStateOf(false) }
+    var queueError by remember { mutableStateOf<String?>(null) }
+    var lyricsData by remember { mutableStateOf<LyricsData?>(null) }
+    var lyricsLoading by remember { mutableStateOf(false) }
+    var lyricsForVideo by remember { mutableStateOf<String?>(null) }
+    var lyricsExpanded by remember { mutableStateOf(false) }
+    val nowPlayingFocus = remember { FocusRequester() }
+    val queueSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    fun fetchQueue() {
+        if (client == null || connection != SidecarConnection.CONNECTED) return
+        queueLoading = true
+        queueError = null
+        scope.launch {
+            try {
+                val res = client.callAsync("playback.get_queue", buildJsonObject { }, 15_000)
+                queueData = JsonCodec.parseQueue(res)
+            } catch (e: Exception) {
+                queueError = friendlyError("队列读取失败", e)
+            } finally {
+                queueLoading = false
+            }
+        }
+    }
+
+    fun fetchLyrics(videoId: String, force: Boolean = false) {
+        if (client == null || connection != SidecarConnection.CONNECTED) return
+        if (videoId.isBlank()) {
+            lyricsData = null
+            lyricsForVideo = null
+            lyricsLoading = false
+            return
+        }
+        if (!force && lyricsForVideo == videoId && (lyricsData != null || lyricsLoading)) return
+        lyricsForVideo = videoId
+        lyricsData = null
+        lyricsLoading = true
+        scope.launch {
+            try {
+                val res = client.callAsync("lyrics.get", buildJsonObject { put("video_id", videoId) }, 30_000)
+                val currentVideo = client.playback.value.videoId
+                if (!shouldApplyLyrics(videoId, currentVideo, lyricsForVideo)) return@launch
+                lyricsData = JsonCodec.parseLyrics(res)
+                lyricsLoading = false
+            } catch (e: Exception) {
+                val currentVideo = client.playback.value.videoId
+                if (!shouldApplyLyrics(videoId, currentVideo, lyricsForVideo)) return@launch
+                lyricsData = LyricsData(
+                    videoId = videoId,
+                    status = "error",
+                    text = "",
+                    message = friendlyError("歌词加载失败", e),
+                )
+                lyricsLoading = false
+            }
+        }
+    }
+
+    fun jumpToQueueIndex(index: Int) {
+        if (client == null || connection != SidecarConnection.CONNECTED) return
+        scope.launch {
+            runCatching { client.callAsync("playback.jump", buildJsonObject { put("index", index) }, 15_000) }
+                .onFailure { queueError = friendlyError("切换队列曲目失败", it) }
+            fetchQueue()
+        }
+    }
 
     fun runSearch(text: String) {
         val q = text.trim()
@@ -305,6 +411,30 @@ private fun KordwinShell(
         if (q.length < 2 || q == lastSearchText) return@LaunchedEffect
         delay(550)
         if (q == searchQuery.trim() && q != lastSearchText) runSearch(q)
+    }
+
+    LaunchedEffect(nowPlayingOpen, queueSheetOpen, playback.videoId, playback.queueIndex, connection) {
+        if ((nowPlayingOpen || queueSheetOpen) && connection == SidecarConnection.CONNECTED) fetchQueue()
+    }
+
+    LaunchedEffect(nowPlayingOpen, lyricsExpanded, playback.videoId, connection) {
+        if (!nowPlayingOpen) return@LaunchedEffect
+        val vid = playback.videoId
+        if (lyricsExpanded && connection == SidecarConnection.CONNECTED && !vid.isNullOrBlank()) {
+            fetchLyrics(vid, force = false)
+        } else if (vid.isNullOrBlank()) {
+            lyricsData = null
+            lyricsForVideo = null
+            lyricsLoading = false
+        } else if (lyricsForVideo != vid) {
+            lyricsData = null
+            lyricsForVideo = null
+            lyricsLoading = false
+        }
+    }
+
+    LaunchedEffect(nowPlayingOpen) {
+        if (nowPlayingOpen) runCatching { nowPlayingFocus.requestFocus() }
     }
 
     val motionScheme = MaterialTheme.motionScheme
@@ -465,8 +595,9 @@ private fun KordwinShell(
                                     connection = connection,
                                     hello = hello,
                                     authState = authState,
-                                    dark = dark,
-                                    onToggleTheme = onToggleTheme,
+                                    themeMode = themeMode,
+                                    systemDark = systemDark,
+                                    onThemeModeChange = onThemeModeChange,
                                     notice = notice,
                                     loggingIn = loggingIn,
                                     loginMessage = loginMessage,
@@ -502,6 +633,7 @@ private fun KordwinShell(
                 client = client,
                 loader = loader,
                 playback = playback,
+                onExpand = { nowPlayingOpen = true },
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .padding(
@@ -513,6 +645,67 @@ private fun KordwinShell(
                     .fillMaxWidth()
                     .height(86.dp),
             )
+            AnimatedVisibility(
+                visible = nowPlayingOpen,
+                enter = fadeIn(animationSpec = motionScheme.defaultEffectsSpec<Float>()) +
+                    scaleIn(animationSpec = motionScheme.defaultSpatialSpec<Float>(), initialScale = 0.97f),
+                exit = fadeOut(animationSpec = motionScheme.fastEffectsSpec<Float>()) +
+                    scaleOut(animationSpec = motionScheme.fastSpatialSpec<Float>(), targetScale = 0.98f),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .focusRequester(nowPlayingFocus)
+                        .onPreviewKeyEvent { ev ->
+                            if (ev.type == KeyEventType.KeyDown && ev.key == Key.Escape) {
+                                nowPlayingOpen = false
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        .focusable(),
+                ) {
+                    NowPlayingPage(
+                        client = client,
+                        connected = connection == SidecarConnection.CONNECTED,
+                        playback = playback,
+                        queue = queueData,
+                        lyrics = lyricsData,
+                        lyricsLoading = lyricsLoading,
+                        showLyrics = lyricsExpanded,
+                        onToggleLyrics = { lyricsExpanded = !lyricsExpanded },
+                        onOpenQueue = {
+                            queueSheetOpen = true
+                            fetchQueue()
+                        },
+                        onRetryLyrics = {
+                            playback.videoId?.takeIf { it.isNotBlank() }?.let { fetchLyrics(it, force = true) }
+                        },
+                        onClose = { nowPlayingOpen = false },
+                        loader = loader,
+                    )
+                }
+            }
+            if (queueSheetOpen) {
+                ModalBottomSheet(
+                    onDismissRequest = { queueSheetOpen = false },
+                    sheetState = queueSheetState,
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                ) {
+                    QueueSheetContent(
+                        queue = queueData,
+                        currentVideoId = playback.videoId,
+                        loading = queueLoading,
+                        error = queueError,
+                        onRetry = { fetchQueue() },
+                        onJump = { jumpToQueueIndex(it) },
+                        onClose = { queueSheetOpen = false },
+                        loader = loader,
+                    )
+                }
+            }
         }
     }
 }
@@ -568,7 +761,7 @@ private fun TopBar(
                 fontFamily = FontStore.roboto(700),
                 color = MaterialTheme.colorScheme.onSurface,
             )
-            OutlinedTextField(
+            TextField(
                 value = query,
                 onValueChange = onQueryChange,
                 modifier = Modifier.weight(1f).widthIn(max = 520.dp).onPreviewKeyEvent { ev ->
@@ -581,8 +774,14 @@ private fun TopBar(
                 },
                 singleLine = true,
                 shape = RoundedCornerShape(50),
+                textStyle = MaterialTheme.typography.bodyLarge.copy(fontFamily = FontStore.mixed(400)),
                 placeholder = {
-                    Text("搜索歌曲、专辑、艺人", fontFamily = FontStore.mixed(400))
+                    Text(
+                        "搜索歌曲、专辑、艺人",
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontFamily = FontStore.mixed(400),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 },
                 leadingIcon = { SymbolIcon("search", size = 20.dp) },
                 trailingIcon = {
@@ -592,6 +791,18 @@ private fun TopBar(
                         }
                     }
                 },
+                colors = TextFieldDefaults.colors(
+                    focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    disabledContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    focusedIndicatorColor = Color.Transparent,
+                    unfocusedIndicatorColor = Color.Transparent,
+                    disabledIndicatorColor = Color.Transparent,
+                    errorIndicatorColor = Color.Transparent,
+                    cursorColor = MaterialTheme.colorScheme.primary,
+                    focusedTextColor = MaterialTheme.colorScheme.onSurface,
+                    unfocusedTextColor = MaterialTheme.colorScheme.onSurface,
+                ),
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = { onSearch() }),
             )
@@ -1389,126 +1600,131 @@ private fun DetailPage(
             loading && detail == null -> LoadingState("正在加载详情…")
             error != null -> ErrorState("详情加载失败", error!!, onRetry = ::refresh)
             detail == null -> ErrorState("暂无详情内容", "服务端未返回该条目。下一步：点击重试。", onRetry = ::refresh)
-            else -> {
-                val d = detail!!
-                val playable = d.tracks.filter { !it.videoId.isNullOrBlank() }
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = contentPadding, vertical = 4.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    item {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                            horizontalArrangement = Arrangement.spacedBy(16.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            CoverArt(loader, d.coverUrl, size = "w226", modifier = Modifier.size(164.dp), corner = 22.dp)
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    d.title,
-                                    style = MaterialTheme.typography.headlineMediumEmphasized,
-                                    fontFamily = FontStore.mixed(700),
-                                )
-                                Spacer(Modifier.height(4.dp))
-                                Text(
-                                    d.subtitle,
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    fontFamily = FontStore.mixed(400),
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                val meta = buildList {
-                                    if (d.trackCount > 0) add("${d.trackCount} 首")
-                                    if (!d.id.isNullOrBlank()) add(d.id.take(32))
-                                }.joinToString(" · ")
-                                if (meta.isNotBlank()) {
-                                    Text(
-                                        meta,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontFamily = FontStore.roboto(500),
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                                Spacer(Modifier.height(12.dp))
-                                SplitButtonLayout(
-                                    leadingButton = {
-                                        SplitButtonDefaults.LeadingButton(
-                                            onClick = {
-                                                if (playable.isNotEmpty()) {
-                                                    val start = if (shuffle) (playable.indices).random() else 0
-                                                    onPlayTracks(playable, start)
-                                                }
-                                            },
-                                            enabled = playable.isNotEmpty(),
-                                        ) {
-                                            SymbolIcon(if (shuffle) "shuffle" else "play_arrow", size = 20.dp)
-                                            Spacer(Modifier.width(6.dp))
-                                            Text(if (shuffle) "随机播放" else "播放全部", fontFamily = FontStore.mixed(500))
-                                        }
-                                    },
-                                    trailingButton = {
-                                        SplitButtonDefaults.TrailingButton(
-                                            checked = shuffle,
-                                            onCheckedChange = { shuffle = it },
-                                        ) {
-                                            SymbolIcon("shuffle", size = 20.dp)
-                                        }
-                                    },
-                                )
-                            }
-                        }
+            else -> DetailContent(
+                detail = detail!!,
+                loader = loader,
+                contentPadding = contentPadding,
+                onOpenDetail = onOpenDetail,
+                onPlayTracks = onPlayTracks,
+            )
+        }
+    }
+}
+
+
+@Composable
+private fun DetailContent(
+    detail: DetailData,
+    loader: CoverLoader?,
+    contentPadding: androidx.compose.ui.unit.Dp,
+    onOpenDetail: (String, String, String) -> Unit,
+    onPlayTracks: (List<TrackItem>, Int) -> Unit,
+) {
+    val d = detail
+    val playable = d.tracks.filter { !it.videoId.isNullOrBlank() }
+    var shuffle by remember { mutableStateOf(false) }
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = contentPadding, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CoverArt(loader, d.coverUrl, size = "w226", modifier = Modifier.size(164.dp), corner = 22.dp)
+                Column(modifier = Modifier.weight(1f)) {
+                    val meta = buildList {
+                        if (d.trackCount > 0) add("${d.trackCount} 首")
+                        if (!d.id.isNullOrBlank()) add(d.id.take(32))
+                    }.joinToString(" · ")
+                    if (meta.isNotBlank()) {
+                        Text(
+                            meta,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontFamily = FontStore.roboto(500),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
-                    if (d.description != null) {
-                        item {
-                            Text(
-                                d.description,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontFamily = FontStore.mixed(400),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(bottom = 6.dp),
-                            )
-                        }
-                    }
-                    if (playable.isNotEmpty()) {
-                        item {
-                            Text(
-                                "曲目 · ${playable.size}",
-                                style = MaterialTheme.typography.titleLargeEmphasized,
-                                fontFamily = FontStore.mixed(700),
-                            )
-                        }
-                        itemsIndexed(playable, key = { i, t -> "${t.videoId ?: i}-$i" }) { i, t ->
-                            TrackRow(i, t, loader, onClick = { onPlayTracks(playable, i) })
-                        }
-                    } else {
-                        item {
-                            EmptyState(
-                                icon = "music_off",
-                                title = "暂无可播放曲目",
-                                message = "该条目没有返回曲目列表。下一步：返回后尝试其他条目。",
-                            )
-                        }
-                    }
-                    for ((label, list) in listOf("专辑" to d.albums, "单曲" to d.singles, "歌单" to d.playlists)) {
-                        if (list.isNotEmpty()) {
-                            item {
-                                Text(label, style = MaterialTheme.typography.titleLargeEmphasized, fontFamily = FontStore.mixed(700))
-                                Spacer(Modifier.height(4.dp))
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                ) {
-                                    list.forEach { item ->
-                                        TrackCard(item, loader, onClick = {
-                                            val kind = item.kind.takeIf { it != "unknown" } ?: run {
-                                                when { label == "专辑" -> "album"; label == "歌单" -> "playlist"; else -> "artist" }
-                                            }
-                                            val id = item.browseId ?: item.id
-                                            if (id.isNotBlank()) onOpenDetail(kind, id, item.title)
-                                        })
+                    Spacer(Modifier.height(12.dp))
+                    SplitButtonLayout(
+                        leadingButton = {
+                            SplitButtonDefaults.LeadingButton(
+                                onClick = {
+                                    if (playable.isNotEmpty()) {
+                                        val start = if (shuffle) playable.indices.random() else 0
+                                        onPlayTracks(playable, start)
                                     }
-                                }
+                                },
+                                enabled = playable.isNotEmpty(),
+                            ) {
+                                SymbolIcon(if (shuffle) "shuffle" else "play_arrow", size = 20.dp)
+                                Spacer(Modifier.width(6.dp))
+                                Text(if (shuffle) "随机播放" else "播放全部", fontFamily = FontStore.mixed(500))
                             }
+                        },
+                        trailingButton = {
+                            SplitButtonDefaults.TrailingButton(
+                                checked = shuffle,
+                                onCheckedChange = { shuffle = it },
+                            ) {
+                                SymbolIcon("shuffle", size = 20.dp)
+                            }
+                        },
+                    )
+                }
+            }
+        }
+        if (d.description != null) {
+            item {
+                Text(
+                    d.description,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontFamily = FontStore.mixed(400),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(bottom = 6.dp),
+                )
+            }
+        }
+        if (playable.isNotEmpty()) {
+            item {
+                Text(
+                    "曲目 · ${playable.size}",
+                    style = MaterialTheme.typography.titleLargeEmphasized,
+                    fontFamily = FontStore.mixed(700),
+                )
+            }
+            itemsIndexed(playable, key = { i, t -> "${t.videoId ?: i}-$i" }) { i, t ->
+                TrackRow(i, t, loader, onClick = { onPlayTracks(playable, i) })
+            }
+        } else {
+            item {
+                EmptyState(
+                    icon = "music_off",
+                    title = "暂无可播放曲目",
+                    message = "该条目没有返回曲目列表。下一步：返回后尝试其他条目。",
+                )
+            }
+        }
+        for ((label, list) in listOf("专辑" to d.albums, "单曲" to d.singles, "歌单" to d.playlists)) {
+            if (list.isNotEmpty()) {
+                item {
+                    Text(label, style = MaterialTheme.typography.titleLargeEmphasized, fontFamily = FontStore.mixed(700))
+                    Spacer(Modifier.height(4.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        list.forEach { item ->
+                            TrackCard(item, loader, onClick = {
+                                val kind = item.kind.takeIf { it != "unknown" } ?: run {
+                                    when { label == "专辑" -> "album"; label == "歌单" -> "playlist"; else -> "artist" }
+                                }
+                                val id = item.browseId ?: item.id
+                                if (id.isNotBlank()) onOpenDetail(kind, id, item.title)
+                            })
                         }
                     }
                 }
@@ -1527,8 +1743,9 @@ private fun SettingsPage(
     connection: SidecarConnection,
     hello: HelloInfo?,
     authState: String,
-    dark: Boolean,
-    onToggleTheme: () -> Unit,
+    themeMode: ThemeMode,
+    systemDark: Boolean,
+    onThemeModeChange: (ThemeMode) -> Unit,
     notice: String?,
     loggingIn: Boolean,
     loginMessage: String?,
@@ -1536,7 +1753,9 @@ private fun SettingsPage(
     onReconnect: () -> Unit,
     contentPadding: androidx.compose.ui.unit.Dp,
     bottomPadding: androidx.compose.ui.unit.Dp,
+    previewProxy: ProxyData? = null,
 ) {
+    val dark = resolveDark(themeMode, null, systemDark)
     val scope = rememberCoroutineScope()
     val failureDetail = client?.failureDetail?.collectAsState()?.value
     val lastExit = client?.lastExitCode?.collectAsState()?.value
@@ -1555,17 +1774,17 @@ private fun SettingsPage(
     val stderrTailText = stderrTail
     val noticeText = notice
     var backendActionMsg by remember { mutableStateOf<String?>(null) }
-    var proxy by remember { mutableStateOf<ProxyData?>(null) }
+    var proxy by remember { mutableStateOf<ProxyData?>(previewProxy) }
     var proxyLoading by remember { mutableStateOf(false) }
     var proxyLoadError by remember { mutableStateOf<String?>(null) }
-    var proxyMode by remember { mutableStateOf("direct") }
-    var proxyScheme by remember { mutableStateOf("socks5") }
-    var proxyHost by remember { mutableStateOf("") }
-    var proxyPort by remember { mutableStateOf("1080") }
-    var proxyUsername by remember { mutableStateOf("") }
+    var proxyMode by remember { mutableStateOf(previewProxy?.mode ?: "direct") }
+    var proxyScheme by remember { mutableStateOf(previewProxy?.scheme ?: "socks5") }
+    var proxyHost by remember { mutableStateOf(previewProxy?.host ?: "") }
+    var proxyPort by remember { mutableStateOf(previewProxy?.port?.toString() ?: "1080") }
+    var proxyUsername by remember { mutableStateOf(previewProxy?.username ?: "") }
     var proxyPassword by remember { mutableStateOf("") }
-    var proxyAuthOn by remember { mutableStateOf(false) }
-    var proxyRules by remember { mutableStateOf<List<ProxyRule>>(emptyList()) }
+    var proxyAuthOn by remember { mutableStateOf(previewProxy?.authOn ?: false) }
+    var proxyRules by remember { mutableStateOf<List<ProxyRule>>(previewProxy?.rules ?: emptyList()) }
     var ruleInput by remember { mutableStateOf("") }
     var ruleAction by remember { mutableStateOf("proxy") }
     var proxyBusy by remember { mutableStateOf(false) }
@@ -1574,6 +1793,8 @@ private fun SettingsPage(
     var diagBusy by remember { mutableStateOf(false) }
     var diagPath by remember { mutableStateOf<String?>(null) }
     var diagMsg by remember { mutableStateOf<String?>(null) }
+    var diagDir by remember { mutableStateOf<String?>(null) }
+    var licenseView by remember { mutableStateOf<Pair<LicenseEntry, String>?>(null) }
 
     fun syncProxyForm(p: ProxyData) {
         proxy = p
@@ -1603,13 +1824,37 @@ private fun SettingsPage(
         }
     }
 
+    fun exportDiag(dir: String?) {
+        if (client == null || connection != SidecarConnection.CONNECTED) {
+            diagMsg = "导出失败：Kordwin 后端未连接。下一步：先重连后端。"
+            return
+        }
+        diagBusy = true
+        diagMsg = null
+        scope.launch {
+            try {
+                val params = buildJsonObject {
+                    if (!dir.isNullOrBlank()) put("dir", dir)
+                }
+                val res = client.callAsync("diag.export", params, 30_000)
+                val zip = res.str("zip_path") ?: ""
+                diagPath = zip
+                diagMsg = "诊断包已导出：$zip"
+            } catch (e: Exception) {
+                diagMsg = friendlyError("导出诊断包失败", e)
+            } finally {
+                diagBusy = false
+            }
+        }
+    }
+
     LaunchedEffect(connection, client) {
-        if (connection == SidecarConnection.CONNECTED) loadProxy()
+        if (connection == SidecarConnection.CONNECTED && client != null) loadProxy()
     }
 
     PageFrame(
         title = "设置",
-        subtitle = "P8-R2a · 网络与代理、登录与诊断已接通真实后端；播放/音质等将在后续迁移",
+        subtitle = "${hello?.stage ?: "P8-R2b"} · 外观、账号、网络与代理、诊断与许可证均使用真实后端/本地资源",
         contentPadding = contentPadding,
         bottomPadding = bottomPadding,
     ) {
@@ -1624,21 +1869,43 @@ private fun SettingsPage(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    SymbolIcon(if (dark) "dark_mode" else "light_mode", tint = MaterialTheme.colorScheme.primary)
+                    SymbolIcon(
+                        when (themeMode) {
+                            ThemeMode.Light -> "light_mode"
+                            ThemeMode.Dark -> "dark_mode"
+                            ThemeMode.System -> "brightness_auto"
+                        },
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("暗色主题", style = MaterialTheme.typography.titleMediumEmphasized, fontFamily = FontStore.mixed(600))
+                        Text("主题模式", style = MaterialTheme.typography.titleMediumEmphasized, fontFamily = FontStore.mixed(600))
                         Text(
-                            if (dark) "当前：暗色 · HCT SchemeExpressive 动态角色" else "当前：亮色 · HCT SchemeExpressive 动态角色",
+                            "当前：${themeMode.label} · 生效${if (dark) "暗色" else "亮色"} · 系统当前${if (systemDark) "暗色" else "亮色"}",
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = FontStore.mixed(400),
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    Switch(checked = dark, onCheckedChange = { onToggleTheme() })
+                }
+                Spacer(Modifier.height(10.dp))
+                ButtonGroup(
+                    overflowIndicator = { state ->
+                        FilledTonalButton(onClick = { state.show() }, shape = RoundedCornerShape(50)) {
+                            Text("更多", fontFamily = FontStore.mixed(500))
+                        }
+                    },
+                ) {
+                    ThemeMode.entries.forEach { mode ->
+                        toggleableItem(
+                            checked = themeMode == mode,
+                            label = mode.label,
+                            onCheckedChange = { if (themeMode != mode) onThemeModeChange(mode) },
+                        )
+                    }
                 }
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "配色由官方 material-color-utilities 的 HCT/CAM16 从种子色计算：Compose 48 个 ColorScheme 角色 + 8 个 Expressive 扩展角色（共 56 角色），亮暗切换不改变种子色。",
+                    "“跟随系统”通过 Compose isSystemInDarkTheme() 读取系统主题；切换立即生效并保存到本机偏好。配色由官方 material-color-utilities 的 HCT/CAM16 从种子色计算：Compose 48 个 ColorScheme 角色 + 8 个 Expressive 扩展角色（共 56 角色），切换不改变种子色。",
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontStore.mixed(400),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -2038,7 +2305,7 @@ private fun SettingsPage(
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "版本：Kordwin ${hello?.appVersion ?: "0.1.0"} · ${hello?.stage ?: "P8-R2a"} · ${hello?.buildId ?: "—"}",
+                    "版本：Kordwin ${hello?.appVersion ?: "0.1.0"} · ${hello?.stage ?: "P8-R2b"} · ${hello?.buildId ?: "—"}",
                     style = MaterialTheme.typography.bodyMedium.copy(
                         fontFamily = FontStore.roboto(500),
                         fontFeatureSettings = "tnum",
@@ -2131,32 +2398,37 @@ private fun SettingsPage(
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                     Button(
-                        onClick = {
-                            if (client == null || connection != SidecarConnection.CONNECTED) {
-                                diagMsg = "导出失败：Kordwin 后端未连接。下一步：先重连后端。"
-                                return@Button
-                            }
-                            diagBusy = true
-                            diagMsg = null
-                            scope.launch {
-                                try {
-                                    val res = client.callAsync("diag.export", buildJsonObject { }, 30_000)
-                                    val zip = res.str("zip_path") ?: ""
-                                    diagPath = zip
-                                    diagMsg = "诊断包已导出：$zip"
-                                } catch (e: Exception) {
-                                    diagMsg = friendlyError("导出诊断包失败", e)
-                                } finally {
-                                    diagBusy = false
-                                }
-                            }
-                        },
+                        onClick = { exportDiag(null) },
                         enabled = !diagBusy,
                         shape = RoundedCornerShape(50),
                     ) {
                         if (diagBusy) LoadingIndicator(modifier = Modifier.size(18.dp)) else SymbolIcon("clinical_notes", size = 18.dp)
                         Spacer(Modifier.width(6.dp))
                         Text("导出诊断包", fontFamily = FontStore.mixed(500))
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            if (diagBusy) return@OutlinedButton
+                            scope.launch {
+                                val startDir = diagDir ?: dataDir.takeIf { it != "—" }
+                                val chosen = withContext(Dispatchers.IO) {
+                                    FileDialogs.chooseDirectory(
+                                        title = "选择诊断包保存目录",
+                                        initialDir = startDir,
+                                    )
+                                }
+                                if (!chosen.isNullOrBlank()) {
+                                    diagDir = chosen
+                                    exportDiag(chosen)
+                                }
+                            }
+                        },
+                        enabled = !diagBusy,
+                        shape = RoundedCornerShape(50),
+                    ) {
+                        SymbolIcon("folder", size = 18.dp)
+                        Spacer(Modifier.width(6.dp))
+                        Text("另存为目录…", fontFamily = FontStore.mixed(500))
                     }
                     if (!diagPath.isNullOrBlank()) {
                         OutlinedButton(
@@ -2173,6 +2445,15 @@ private fun SettingsPage(
                         ) { Text("打开所在文件夹", fontFamily = FontStore.mixed(500)) }
                     }
                 }
+                if (!diagDir.isNullOrBlank()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "上次选择目录：$diagDir",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontStore.mixed(400),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 val dMsg = diagMsg
                 if (!dMsg.isNullOrBlank()) {
                     Spacer(Modifier.height(6.dp))
@@ -2185,9 +2466,77 @@ private fun SettingsPage(
                 }
             }
 
-            SettingsCard("其他设置") {
+            SettingsCard("关于 Kordwin") {
+                val version = hello?.appVersion ?: "0.1.0"
+                val stage = hello?.stage ?: "P8-R2b"
+                val buildId = hello?.buildId ?: "—"
                 Text(
-                    "播放音质、淡入淡出、更新检查与关于页等完整设置将在后续轮次迁移；当前网络与代理、登录、诊断导出已接通真实后端，所有出站仍经 Rust Egress/本地中继。",
+                    "Kordwin v$version",
+                    style = MaterialTheme.typography.titleLargeEmphasized,
+                    fontFamily = FontStore.roboto(700),
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "阶段：$stage · build_id：$buildId · 提交：$buildId",
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontFamily = FontStore.roboto(500),
+                        fontFeatureSettings = "tnum",
+                    ),
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "协议：JSON-RPC ${hello?.protocolVersion ?: "1.0"}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontStore.roboto(400),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    "数据目录：$dataDir",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontStore.mixed(400),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    "日志目录：$logsDir",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontStore.mixed(400),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(10.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "开源许可证",
+                    style = MaterialTheme.typography.titleMediumEmphasized,
+                    fontFamily = FontStore.mixed(700),
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Spacer(Modifier.height(4.dp))
+                Licenses.entries.forEach { entry ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        SymbolIcon("description", size = 20.dp, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(entry.title, style = MaterialTheme.typography.bodyMedium, fontFamily = FontStore.mixed(500))
+                            Text(
+                                "${entry.component} · ${entry.license}",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontStore.mixed(400),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = { licenseView = entry to Licenses.loadText(entry) },
+                            shape = RoundedCornerShape(50),
+                        ) { Text("查看", fontFamily = FontStore.mixed(500)) }
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "字体与配色均来自官方开源组件：Material Symbols Outlined（Apache-2.0，子集化保留可变轴与许可证）、Roboto Flex（OFL 1.1）、material-color-utilities（Apache-2.0）。旧版 egui 界面保留在仓库中，不作为 CMP 生产路径。零遥测。",
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontStore.mixed(400),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -2195,6 +2544,51 @@ private fun SettingsPage(
             }
             Spacer(Modifier.height(8.dp))
         }
+    }
+    val currentLicense = licenseView
+    if (currentLicense != null) {
+        val (entry, text) = currentLicense
+        AlertDialog(
+            onDismissRequest = { licenseView = null },
+            title = {
+                Text(
+                    entry.title,
+                    style = MaterialTheme.typography.titleLargeEmphasized,
+                    fontFamily = FontStore.mixed(700),
+                )
+            },
+            text = {
+                Column(modifier = Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
+                    Text(
+                        "${entry.component} · ${entry.license}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontFamily = FontStore.mixed(500),
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    if (text.isBlank()) {
+                        Text(
+                            "未找到许可证文本资源，请查看安装目录 licenses/${entry.resource.substringAfterLast('/')}。",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontStore.mixed(400),
+                        )
+                    } else {
+                        SelectionContainer {
+                            Text(
+                                text,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontStore.roboto(400),
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { licenseView = null }) {
+                    Text("关闭", fontFamily = FontStore.mixed(500))
+                }
+            },
+        )
     }
 }
 
@@ -2258,9 +2652,11 @@ private fun FloatingPlaybar(
     loader: CoverLoader?,
     playback: PlaybackState,
     modifier: Modifier = Modifier,
+    onExpand: () -> Unit = {},
+    forceConnected: Boolean = false,
 ) {
     val scope = rememberCoroutineScope()
-    val connected = client?.connection?.collectAsState()?.value == SidecarConnection.CONNECTED
+    val connected = forceConnected || client?.connection?.collectAsState()?.value == SidecarConnection.CONNECTED
     var dragProgress by remember(playback.videoId) { mutableStateOf<Float?>(null) }
     var waveWidth by remember { mutableStateOf(1) }
     var volume by remember(playback.volume) { mutableStateOf(playback.volume) }
@@ -2286,11 +2682,19 @@ private fun FloatingPlaybar(
             loader,
             playback.coverUrl,
             size = "w60",
-            modifier = Modifier.size(46.dp),
+            modifier = Modifier.size(46.dp).clip(RoundedCornerShape(12.dp)).clickable(
+                onClickLabel = "打开正在播放页",
+                onClick = onExpand,
+            ),
             corner = 12.dp,
         )
         Spacer(Modifier.width(10.dp))
-        Column(modifier = Modifier.width(190.dp)) {
+        Column(
+            modifier = Modifier.width(190.dp).clickable(
+                onClickLabel = "打开正在播放页",
+                onClick = onExpand,
+            ),
+        ) {
             Text(
                 playback.title.ifBlank { "未在播放" },
                 style = MaterialTheme.typography.titleSmallEmphasized,
@@ -2588,6 +2992,325 @@ private fun ThemeShowcasePage(dark: Boolean) {
 }
 
 // ---------------------------------------------------------------------------
+// Offscreen render preview (render-only paths; never used by production shell)
+// ---------------------------------------------------------------------------
+
+@Composable
+private fun RenderPreviewPage(renderPage: String, dark: Boolean) {
+    when (renderPage) {
+        "nowplaying" -> NowPlayingPage(
+            client = null,
+            connected = true,
+            playback = RenderData.playback,
+            queue = RenderData.queue,
+            lyrics = null,
+            lyricsLoading = false,
+            showLyrics = false,
+            onToggleLyrics = {},
+            onOpenQueue = {},
+            onRetryLyrics = {},
+            onClose = {},
+            loader = null,
+        )
+        "lyrics" -> NowPlayingPage(
+            client = null,
+            connected = true,
+            playback = RenderData.playback,
+            queue = RenderData.queue,
+            lyrics = RenderData.lyrics,
+            lyricsLoading = false,
+            showLyrics = true,
+            onToggleLyrics = {},
+            onOpenQueue = {},
+            onRetryLyrics = {},
+            onClose = {},
+            loader = null,
+        )
+        "queue" -> RenderQueuePreview(dark)
+        else -> RenderShellPreview(renderPage, dark)
+    }
+}
+
+@Composable
+private fun RenderQueuePreview(dark: Boolean) {
+    Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surfaceContainerLowest) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            Column(modifier = Modifier.padding(32.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "正在播放 · 队列",
+                    style = MaterialTheme.typography.headlineMediumEmphasized,
+                    fontFamily = FontStore.roboto(700),
+                )
+                Text(
+                    "队列使用官方 ModalBottomSheet 承载，点击曲目经 playback.jump 切换；当前项由 sidecar 返回的 index 指示。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontFamily = FontStore.mixed(400),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Surface(
+                modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().widthIn(max = 760.dp),
+                shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                tonalElevation = 3.dp,
+            ) {
+                Column {
+                    Box(modifier = Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 6.dp), contentAlignment = Alignment.Center) {
+                        Surface(
+                            modifier = Modifier.width(36.dp).height(4.dp),
+                            shape = RoundedCornerShape(50),
+                            color = MaterialTheme.colorScheme.outlineVariant,
+                        ) {}
+                    }
+                    QueueSheetContent(
+                        queue = RenderData.queue,
+                        currentVideoId = RenderData.playback.videoId,
+                        loading = false,
+                        error = null,
+                        onRetry = {},
+                        onJump = {},
+                        onClose = {},
+                        loader = null,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RenderShellPreview(renderPage: String, dark: Boolean) {
+    val connection = if (renderPage == "error") SidecarConnection.FAILED else SidecarConnection.CONNECTED
+    val selectedDest = when (renderPage) {
+        "home" -> NavDest.Home
+        "explore" -> NavDest.Explore
+        "settings" -> NavDest.Settings
+        else -> NavDest.Library
+    }
+    val motionScheme = MaterialTheme.motionScheme
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val wide = maxWidth >= 900.dp
+        Box(modifier = Modifier.fillMaxSize()) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                TopBar(
+                    query = if (renderPage == "search") "林间电台" else "",
+                    onQueryChange = {},
+                    onSearch = {},
+                    connection = connection,
+                    onHelp = {},
+                )
+                if (renderPage == "error") {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            SymbolIcon("error", size = 18.dp)
+                            Text(
+                                "后端连接失败。下一步：在设置→后端与连接查看退出码/stderr 日志并重连。",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontStore.mixed(500),
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(onClick = {}) {
+                                Text("查看设置", fontFamily = FontStore.mixed(500))
+                            }
+                        }
+                    }
+                }
+                Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    if (wide) {
+                        val railState = rememberWideNavigationRailState(WideNavigationRailValue.Expanded)
+                        WideNavigationRail(
+                            state = railState,
+                            modifier = Modifier.fillMaxHeight(),
+                            header = { BrandHeader() },
+                        ) {
+                            NavDest.entries.forEach { d ->
+                                val selected = d == selectedDest
+                                WideNavigationRailItem(
+                                    selected = selected,
+                                    onClick = {},
+                                    icon = { SymbolIcon(d.icon, selected = selected) },
+                                    label = { Text(d.label, fontFamily = FontStore.mixed(500)) },
+                                    railExpanded = true,
+                                )
+                            }
+                        }
+                    }
+                    Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                        val cp = if (wide) 24.dp else 12.dp
+                        val bp = if (wide) 132.dp else 188.dp
+                        when (renderPage) {
+                            "main", "library" -> LibraryPage(
+                                client = null,
+                                connection = SidecarConnection.CONNECTED,
+                                authState = "authenticated",
+                                library = RenderData.library,
+                                loading = false,
+                                error = null,
+                                loader = null,
+                                onLogin = {},
+                                onRetry = {},
+                                onOpenDetail = { _, _, _ -> },
+                                onPlayTracks = { _, _ -> },
+                                contentPadding = cp,
+                                bottomPadding = bp,
+                            )
+                            "home" -> {
+                                PageFrame(
+                                    title = "首页",
+                                    subtitle = "真实推荐流 · 来自 YTM browse home",
+                                    contentPadding = cp,
+                                    bottomPadding = bp,
+                                ) {
+                                    SectionsContent(
+                                        page = RenderData.home,
+                                        loader = null,
+                                        contentPadding = cp,
+                                        onOpenDetail = { _, _, _ -> },
+                                        onOpenCategory = { _, _, _ -> },
+                                        onPlayTrack = { _, _, _ -> },
+                                    )
+                                }
+                            }
+                            "explore" -> {
+                                PageFrame(
+                                    title = "探索",
+                                    subtitle = "分类、心情与流派 · 真实 YTM 探索",
+                                    contentPadding = cp,
+                                    bottomPadding = bp,
+                                ) {
+                                    SectionsContent(
+                                        page = RenderData.explore,
+                                        loader = null,
+                                        contentPadding = cp,
+                                        onOpenDetail = { _, _, _ -> },
+                                        onOpenCategory = { _, _, _ -> },
+                                        onPlayTrack = { _, _, _ -> },
+                                    )
+                                }
+                            }
+                            "search" -> SearchPage(
+                                query = "林间电台",
+                                data = RenderData.search,
+                                loading = false,
+                                error = null,
+                                loader = null,
+                                onRetry = {},
+                                onOpenDetail = { _, _, _ -> },
+                                onPlayTracks = { _, _ -> },
+                                contentPadding = cp,
+                                bottomPadding = bp,
+                            )
+                            "detail" -> {
+                                PageFrame(
+                                    title = RenderData.detail.title,
+                                    subtitle = RenderData.detail.subtitle,
+                                    contentPadding = cp,
+                                    bottomPadding = bp,
+                                    leading = { FilledTonalIconButton(onClick = {}) { SymbolIcon("arrow_back") } },
+                                ) {
+                                    DetailContent(
+                                        detail = RenderData.detail,
+                                        loader = null,
+                                        contentPadding = cp,
+                                        onOpenDetail = { _, _, _ -> },
+                                        onPlayTracks = { _, _ -> },
+                                    )
+                                }
+                            }
+                            "settings" -> SettingsPage(
+                                client = null,
+                                connection = SidecarConnection.CONNECTED,
+                                hello = RenderData.hello,
+                                authState = "authenticated",
+                                themeMode = if (dark) ThemeMode.Dark else ThemeMode.Light,
+                                systemDark = dark,
+                                onThemeModeChange = {},
+                                notice = null,
+                                loggingIn = false,
+                                loginMessage = null,
+                                onLogin = {},
+                                onReconnect = {},
+                                contentPadding = cp,
+                                bottomPadding = bp,
+                                previewProxy = RenderData.proxy,
+                            )
+                            "error" -> LibraryPage(
+                                client = null,
+                                connection = SidecarConnection.FAILED,
+                                authState = "anonymous",
+                                library = null,
+                                loading = false,
+                                error = null,
+                                loader = null,
+                                onLogin = {},
+                                onRetry = {},
+                                onOpenDetail = { _, _, _ -> },
+                                onPlayTracks = { _, _ -> },
+                                contentPadding = cp,
+                                bottomPadding = bp,
+                            )
+                            else -> LibraryPage(
+                                client = null,
+                                connection = SidecarConnection.CONNECTED,
+                                authState = "authenticated",
+                                library = RenderData.library,
+                                loading = false,
+                                error = null,
+                                loader = null,
+                                onLogin = {},
+                                onRetry = {},
+                                onOpenDetail = { _, _, _ -> },
+                                onPlayTracks = { _, _ -> },
+                                contentPadding = cp,
+                                bottomPadding = bp,
+                            )
+                        }
+                    }
+                }
+                if (!wide) {
+                    ShortNavigationBar {
+                        NavDest.entries.forEach { d ->
+                            val selected = d == selectedDest
+                            ShortNavigationBarItem(
+                                selected = selected,
+                                onClick = {},
+                                icon = { SymbolIcon(d.icon, selected = selected) },
+                                label = { Text(d.label, fontFamily = FontStore.mixed(500)) },
+                            )
+                        }
+                    }
+                }
+            }
+            FloatingPlaybar(
+                client = null,
+                loader = null,
+                playback = if (renderPage == "error") PlaybackState() else RenderData.playback,
+                onExpand = {},
+                forceConnected = renderPage != "error",
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(
+                        start = if (wide) 20.dp else 10.dp,
+                        end = if (wide) 20.dp else 10.dp,
+                        bottom = if (wide) 20.dp else 86.dp,
+                    )
+                    .widthIn(max = 1040.dp)
+                    .fillMaxWidth()
+                    .height(86.dp),
+            )
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
@@ -2632,7 +3355,7 @@ private fun formatTime(ms: Long): String {
     return "$m:${s.toString().padStart(2, '0')}"
 }
 
-private fun friendlyError(prefix: String, e: Throwable): String = when (e) {
+internal fun friendlyError(prefix: String, e: Throwable): String = when (e) {
     is SidecarException -> {
         val msg = e.message ?: ""
         when {

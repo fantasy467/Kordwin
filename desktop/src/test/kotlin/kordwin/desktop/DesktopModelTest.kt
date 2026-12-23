@@ -3,6 +3,7 @@ package kordwin.desktop
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import java.io.File
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -87,12 +88,12 @@ class DesktopModelTest {
         assertEquals(3, ps.queueLen)
 
         val hello = """
-        {"protocol_version":"1.0","app_version":"0.1.0","stage":"P8-R2a","build_id":"abc1234","data_dir":"/tmp/k",
+        {"protocol_version":"1.0","app_version":"0.1.0","stage":"P8-R2b","build_id":"abc1234","data_dir":"/tmp/k",
          "logs":{"kordwin":"/tmp/k/logs/kordwin.log","bridge":"/tmp/k/logs/bridge.log"},"capabilities":["auth","library","playback"]}
         """.trimIndent()
         val h = JsonCodec.parseHello(JsonCodec.json.parseToJsonElement(hello) as JsonObject)
         assertEquals("1.0", h.protocolVersion)
-        assertEquals("P8-R2a", h.stage)
+        assertEquals("P8-R2b", h.stage)
         assertEquals("abc1234", h.buildId)
         assertTrue(h.capabilities.contains("playback"))
     }
@@ -172,6 +173,130 @@ class DesktopModelTest {
         assertTrue(light.surfaceContainer != light.surface)
         assertTrue(light.onSurface == light.onBackground || light.onSurface != dark.onSurface)
         println("KOTLIN_THEME HCT_roles=48 extras=8 contrast_primary=checked light_surface!=dark_surface=true PASS")
+    }
+
+
+    @Test
+    fun queueLyricsAndRepeatModesParse() {
+        val queue = """
+        {"items":[
+          {"video_id":"v1","title":"第一首","artist":"A","duration_s":123,"cover_url":"https://lh3/a"},
+          {"video_id":"v2","title":"第二首","artist":"B","duration_s":241}
+        ],"index":1,"shuffle":true,"repeat":"all"}
+        """.trimIndent()
+        val q = JsonCodec.parseQueue(JsonCodec.json.parseToJsonElement(queue) as JsonObject)
+        assertEquals(2, q.items.size)
+        assertEquals("v2", q.items[1].videoId)
+        assertEquals(241, q.items[1].durationS)
+        assertEquals(1, q.index)
+        assertTrue(q.shuffle)
+        assertEquals("all", q.repeat)
+
+        val ok = JsonCodec.parseLyrics(JsonCodec.json.parseToJsonElement(
+            """{"video_id":"v2","status":"ok","text":"第一行\n第二行"}""",
+        ) as JsonObject)
+        assertTrue(ok.hasText)
+        assertEquals("第一行\n第二行", ok.text)
+        val none = JsonCodec.parseLyrics(JsonCodec.json.parseToJsonElement(
+            """{"video_id":"v2","status":"none"}""",
+        ) as JsonObject)
+        assertFalse(none.hasText)
+        assertEquals("暂无歌词", lyricsStatusLabel(none.status))
+        val unavailable = JsonCodec.parseLyrics(JsonCodec.json.parseToJsonElement(
+            """{"video_id":"v2","status":"unavailable","message":"需要重新登录"}""",
+        ) as JsonObject)
+        assertFalse(unavailable.hasText)
+        assertEquals("需要重新登录", unavailable.message)
+        assertEquals("歌词暂不可用", lyricsStatusLabel(unavailable.status))
+        val err = JsonCodec.parseLyrics(JsonCodec.json.parseToJsonElement(
+            """{"video_id":"v2","status":"error","message":"timeout"}""",
+        ) as JsonObject)
+        assertEquals("歌词加载失败", lyricsStatusLabel(err.status))
+
+        assertEquals("all", repeatModeAfter("off"))
+        assertEquals("one", repeatModeAfter("all"))
+        assertEquals("off", repeatModeAfter("one"))
+        assertEquals("one", repeatModeAfter("off", "one"))
+        assertEquals("列表循环", repeatLabel("all"))
+        assertEquals("单曲循环", repeatLabel("one"))
+        assertEquals("不循环", repeatLabel("off"))
+        println("KOTLIN_QUEUE_LYRICS items=2 index=1 shuffle=true repeat=all statuses=ok|none|unavailable|error PASS")
+    }
+
+    @Test
+    fun staleLyricsResponseIsDroppedAndThemeModesResolve() {
+        assertTrue(shouldApplyLyrics("v2", "v2", "v2"))
+        assertFalse(shouldApplyLyrics("v1", "v2", "v1"), "video changed while lyrics request in flight")
+        assertFalse(shouldApplyLyrics("v1", "v1", "v2"), "newer request superseded old response")
+        assertFalse(shouldApplyLyrics("", "", ""), "blank video id never applies")
+
+        assertEquals(ThemeMode.System, ThemeMode.parse("system"))
+        assertEquals(ThemeMode.Dark, ThemeMode.parse(" DARK "))
+        assertEquals(ThemeMode.System, ThemeMode.parse("unknown"))
+        assertFalse(resolveDark(ThemeMode.Light, null, systemDark = true))
+        assertTrue(resolveDark(ThemeMode.Dark, null, systemDark = false))
+        assertTrue(resolveDark(ThemeMode.System, null, systemDark = true))
+        assertFalse(resolveDark(ThemeMode.System, null, systemDark = false))
+        assertTrue(resolveDark(ThemeMode.Light, forcedDark = true, systemDark = false))
+        assertFalse(resolveDark(ThemeMode.Dark, forcedDark = false, systemDark = true))
+
+        val original = UiPrefs.loadThemeMode()
+        try {
+            UiPrefs.saveThemeMode(ThemeMode.Dark)
+            assertEquals(ThemeMode.Dark, UiPrefs.loadThemeMode())
+            UiPrefs.saveThemeMode(ThemeMode.System)
+            assertEquals(ThemeMode.System, UiPrefs.loadThemeMode())
+        } finally {
+            UiPrefs.saveThemeMode(original)
+        }
+        println("KOTLIN_LYRICS_STALE drop_video_changed=true drop_superseded=true prefs_roundtrip=true PASS")
+    }
+
+    @Test
+    fun bundledSymbolSubsetIsSmallAndCoversAllUsedIcons() {
+        val font = FontStore.symbolsBytes
+        assertTrue(font.isNotEmpty())
+        assertTrue(font.size <= 1_500_000, "subset font must stay <= 1.5MB, got ${font.size}")
+        assertTrue(FontStore.robotoBytes.isNotEmpty())
+        val manifest = javaClass.classLoader.getResourceAsStream("fonts/icons-used.txt")
+            ?.bufferedReader()?.use { it.readLines() }?.filter { it.isNotBlank() } ?: emptyList()
+        assertTrue(manifest.size >= 60, "expected >=60 icons in manifest, got ${manifest.size}")
+        val missing = manifest.filter { it !in ICON_CODEPOINTS }
+        assertTrue(missing.isEmpty(), "manifest icons missing from ICON_CODEPOINTS: $missing")
+        assertEquals(manifest.sorted(), manifest, "manifest must be sorted")
+        val licenses = listOf(
+            "licenses/MaterialSymbols-LICENSE.txt",
+            "licenses/RobotoFlex-OFL.txt",
+            "licenses/MaterialColorUtilities-LICENSE.txt",
+        )
+        licenses.forEach { path ->
+            val text = javaClass.classLoader.getResourceAsStream(path)?.bufferedReader()?.use { it.readText() }
+            assertNotNull(text)
+            assertTrue(text.isNotBlank(), "license resource empty: $path")
+        }
+        val sourceDir = listOf(File("src/main/kotlin/kordwin/desktop"), File("desktop/src/main/kotlin/kordwin/desktop"))
+            .firstOrNull { it.isDirectory }
+        if (sourceDir != null) {
+            val callRegex = Regex("""SymbolIcon\s*\(([\s\S]{0,320}?)\)""")
+            val literalRegex = Regex(""""([a-z][a-z0-9_]{1,40})"""")
+            val nonIcons = setOf("authenticated", "expired", "one", "all", "off", "light", "dark", "system", "error", "info")
+            sourceDir.listFiles { f -> f.extension == "kt" && f.name != "IconCodepoints.kt" }?.forEach { f ->
+                val text = f.readText()
+                callRegex.findAll(text).forEach { m ->
+                    val firstArg = m.groupValues[1].substringBefore(",")
+                    literalRegex.findAll(firstArg).forEach { lit ->
+                        val name = lit.groupValues[1]
+                        if (name !in nonIcons) {
+                            assertTrue(
+                                name in ICON_CODEPOINTS,
+                                "icon '$name' used in ${f.name} is absent from subset manifest",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        println("KOTLIN_SYMBOL_SUBSET bytes=${font.size} manifest=${manifest.size} licenses=${licenses.size} PASS")
     }
 
     @Test

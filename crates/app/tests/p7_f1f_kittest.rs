@@ -146,7 +146,7 @@ fn about_self_test_blocked_writes_report_and_zip_with_handoff_buttons() {
     assert!(report_path.starts_with(dir.join("logs")));
     let report = std::fs::read_to_string(&report_path).unwrap();
     assert!(
-        report.starts_with("KORDWIN SELF-TEST P8-R2a "),
+        report.starts_with("KORDWIN SELF-TEST P8-R2b "),
         "report={report}"
     );
     assert!(report.contains("STEP env_login BLOCKED"));

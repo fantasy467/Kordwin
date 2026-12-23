@@ -91,12 +91,38 @@ data class PlaybackState(
     val error: String? = null,
     val queueIndex: Int? = null,
     val queueLen: Int = 0,
+    val shuffle: Boolean = false,
+    val repeat: String = "off",
 ) {
     val isPlaying: Boolean get() = state == "playing"
     val isPaused: Boolean get() = state == "paused"
     val isLoading: Boolean get() = state == "loading" || state == "buffering"
     val isError: Boolean get() = state == "error"
     val hasTrack: Boolean get() = !videoId.isNullOrEmpty()
+}
+
+data class QueueItem(
+    val videoId: String = "",
+    val title: String = "",
+    val artist: String = "",
+    val durationS: Int = 0,
+    val coverUrl: String? = null,
+)
+
+data class QueueData(
+    val items: List<QueueItem> = emptyList(),
+    val index: Int? = null,
+    val shuffle: Boolean = false,
+    val repeat: String = "off",
+)
+
+data class LyricsData(
+    val videoId: String = "",
+    val status: String = "none",
+    val text: String = "",
+    val message: String = "",
+) {
+    val hasText: Boolean get() = status == "ok" && text.isNotBlank()
 }
 
 data class HelloInfo(
@@ -256,6 +282,32 @@ object JsonCodec {
         error = obj.str("error"),
         queueIndex = obj.int("queue_index"),
         queueLen = obj.int("queue_len") ?: 0,
+        shuffle = obj.bool("shuffle") ?: false,
+        repeat = obj.str("repeat") ?: "off",
+    )
+
+    fun parseQueue(obj: JsonObject): QueueData = QueueData(
+        items = (obj["items"] as? JsonArray)?.mapNotNull { el ->
+            (el as? JsonObject)?.let { q ->
+                QueueItem(
+                    videoId = q.str("video_id") ?: "",
+                    title = q.str("title") ?: "",
+                    artist = q.str("artist") ?: "",
+                    durationS = q.int("duration_s") ?: 0,
+                    coverUrl = q.str("cover_url"),
+                )
+            }
+        } ?: emptyList(),
+        index = obj.int("index"),
+        shuffle = obj.bool("shuffle") ?: false,
+        repeat = obj.str("repeat") ?: "off",
+    )
+
+    fun parseLyrics(obj: JsonObject): LyricsData = LyricsData(
+        videoId = obj.str("video_id") ?: "",
+        status = obj.str("status") ?: "none",
+        text = obj.str("text") ?: "",
+        message = obj.str("message") ?: "",
     )
 
     fun parseHello(obj: JsonObject): HelloInfo {
@@ -311,6 +363,34 @@ object JsonCodec {
             }
         } ?: emptyList(),
     )
+}
+
+fun shouldApplyLyrics(requestedVideoId: String, currentVideoId: String?, activeRequestVideoId: String?): Boolean =
+    requestedVideoId.isNotBlank() && requestedVideoId == currentVideoId && requestedVideoId == activeRequestVideoId
+
+fun repeatModeAfter(current: String, action: String = "cycle"): String = when (action) {
+    "cycle" -> when (current) {
+        "off" -> "all"
+        "all" -> "one"
+        else -> "off"
+    }
+    "off", "all", "one" -> action
+    else -> "off"
+}
+
+fun repeatLabel(repeat: String): String = when (repeat) {
+    "all" -> "列表循环"
+    "one" -> "单曲循环"
+    else -> "不循环"
+}
+
+fun lyricsStatusLabel(status: String): String = when (status) {
+    "ok" -> "歌词已加载"
+    "none" -> "暂无歌词"
+    "unavailable" -> "歌词暂不可用"
+    "error" -> "歌词加载失败"
+    "loading" -> "正在加载歌词…"
+    else -> "尚未加载歌词"
 }
 
 fun JsonObject.str(key: String): String? =

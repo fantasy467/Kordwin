@@ -86,10 +86,15 @@ private fun diag(cfg: DesktopConfig, line: String) {
 @OptIn(ExperimentalComposeUiApi::class)
 private fun renderOffscreen(outDir: File, cfg: DesktopConfig) {
     outDir.mkdirs()
-    val scales = listOf(1.0f, 1.25f, 1.5f, 2.0f)
-    val pages = listOf("main", "theme")
+    val allScales = listOf(1.0f, 1.25f, 1.5f, 2.0f)
+    val multiScalePages = setOf("main", "theme")
+    val pages = listOf(
+        "main", "home", "library", "search", "detail", "explore",
+        "nowplaying", "queue", "lyrics", "settings", "error", "theme",
+    )
     val themes = listOf("light", "dark")
     for (page in pages) {
+        val scales = if (page in multiScalePages) allScales else listOf(1.0f)
         for (theme in themes) {
             for (scale in scales) {
                 val w = (1280 * scale).roundToInt()
@@ -102,7 +107,7 @@ private fun renderOffscreen(outDir: File, cfg: DesktopConfig) {
                         KordwinRoot(
                             client = null,
                             forcedDark = theme == "dark",
-                            renderPage = if (page == "theme") "theme" else "main",
+                            renderPage = page,
                         )
                     },
                 )
@@ -180,7 +185,7 @@ fun main(args: Array<String>) {
                     runCatching { captureWindow(win, File(cfg.windowsCapture!!)) }
                     exitApplication()
                 } else if (cfg.smoke) {
-                    // P8-R2a: allow sidecar spawn + hello handshake and log flush.
+                    // P8-R2b: allow sidecar spawn + hello handshake and log flush.
                     delay(3500)
                     exitApplication()
                 }

@@ -120,9 +120,12 @@ fun SymbolIcon(
     tint: Color = LocalContentColor.current,
 ) {
     val family = remember(selected) { FontStore.symbols(fill = if (selected) 1f else 0f) }
+    val glyph = remember(name) {
+        ICON_CODEPOINTS[name]?.let { String(Character.toChars(it)) } ?: name
+    }
     Box(modifier = modifier.size(size), contentAlignment = Alignment.Center) {
         Text(
-            text = name,
+            text = glyph,
             fontFamily = family,
             fontSize = (size.value * 0.9f).sp,
             lineHeight = size.value.sp,

@@ -31,15 +31,44 @@ $appList = Get-Content (Join-Path $Reports 'app-image-files.txt') -Raw
 if ($appList -notmatch 'kordwin-sidecar\.exe') { throw "app-image-files.txt missing kordwin-sidecar.exe" }
 Write-Host "APP_IMAGE_HAS_SIDECAR=True APP_IMAGE_HAS_README=$($appList -match 'README\.txt') APP_IMAGE_HAS_LICENSES=$($appList -match 'licenses')"
 
+# Packaged font subset validation: the Material Symbols subset and its icon
+# manifest must be inside the application jar, <= 1.5MB, and the licenses must
+# be present in the app-image.
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$fontBytes = -1L
+$iconsListed = 0
+foreach ($jar in Get-ChildItem -Path $AppDir -Recurse -Filter '*.jar' -File) {
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($jar.FullName)
+    try {
+        $fontEntry = $zip.Entries | Where-Object { $_.FullName -eq 'fonts/MaterialSymbolsOutlined.ttf' } | Select-Object -First 1
+        if ($null -ne $fontEntry) {
+            $fontBytes = $fontEntry.Length
+            $iconsEntry = $zip.Entries | Where-Object { $_.FullName -eq 'fonts/icons-used.txt' } | Select-Object -First 1
+            if ($null -eq $iconsEntry) { throw "fonts/icons-used.txt missing next to subset font in $($jar.Name)" }
+            $reader = New-Object System.IO.StreamReader($iconsEntry.Open())
+            try { $iconsListed = ($reader.ReadToEnd() -split "`r?`n" | Where-Object { $_.Trim() -ne '' }).Count } finally { $reader.Dispose() }
+        }
+    } finally {
+        $zip.Dispose()
+    }
+}
+if ($fontBytes -lt 0) { throw "fonts/MaterialSymbolsOutlined.ttf missing from packaged app jars" }
+if ($fontBytes -gt 1500000) { throw "subset font too large: $fontBytes > 1500000" }
+if ($iconsListed -lt 60) { throw "icons-used.txt too small/empty: $iconsListed" }
+if (-not (Test-Path (Join-Path $AppDir 'licenses\MaterialSymbols-LICENSE.txt'))) { throw "MaterialSymbols license missing in app-image" }
+if (-not (Test-Path (Join-Path $AppDir 'licenses\RobotoFlex-OFL.txt'))) { throw "RobotoFlex license missing in app-image" }
+if (-not (Test-Path (Join-Path $AppDir 'licenses\MaterialColorUtilities-LICENSE.txt'))) { throw "MaterialColorUtilities license missing in app-image" }
+Write-Host "FONT_BUNDLED_BYTES=$fontBytes ICONS_LISTED=$iconsListed FONT_VERIFY=PASS"
+
 # Locate installers produced by Gradle packageReleaseMsi/packageReleaseExe
 $msi = Get-ChildItem "desktop/build/compose/binaries" -Recurse -Filter '*.msi' -ErrorAction SilentlyContinue | Select-Object -First 1
 $instBuilt = Get-ChildItem "desktop/build/compose/binaries" -Recurse -Filter 'Kordwin-0.*.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($null -eq $instBuilt) { throw "jpackage installer EXE not found under desktop/build/compose/binaries" }
-$setupOut = Join-Path $OutDir 'kordwin-cmp-r2a-setup.exe'
+$setupOut = Join-Path $OutDir 'kordwin-cmp-r2b-setup.exe'
 Copy-Item -Force $instBuilt.FullName $setupOut
 $msiOut = $null
 if ($msi) {
-    $msiOut = Join-Path $OutDir 'kordwin-cmp-r2a.msi'
+    $msiOut = Join-Path $OutDir 'kordwin-cmp-r2b.msi'
     Copy-Item -Force $msi.FullName $msiOut
 }
 
@@ -72,16 +101,20 @@ if ($msi) {
     $sidecarInMsi = Get-ChildItem $extract -Recurse -Filter 'kordwin-sidecar.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
     $readmeInMsi = Get-ChildItem $extract -Recurse -Filter 'README.txt' -ErrorAction SilentlyContinue | Select-Object -First 1
     $licInMsi = Get-ChildItem $extract -Recurse -Filter 'MaterialSymbols-LICENSE.txt' -ErrorAction SilentlyContinue | Select-Object -First 1
+    $robotoLicInMsi = Get-ChildItem $extract -Recurse -Filter 'RobotoFlex-OFL.txt' -ErrorAction SilentlyContinue | Select-Object -First 1
+    $mcuLicInMsi = Get-ChildItem $extract -Recurse -Filter 'MaterialColorUtilities-LICENSE.txt' -ErrorAction SilentlyContinue | Select-Object -First 1
     $msiList = Join-Path $Reports 'msi-admin-files.txt'
     if (Test-Path $extract) {
         Get-ChildItem $extract -Recurse -File | ForEach-Object { $_.FullName.Substring($extract.Length).TrimStart('\') } | Sort-Object | Set-Content $msiList -Encoding UTF8
     }
-    Write-Host "MSI_ADMIN_EXIT=$($msiProc.ExitCode) MSI_HAS_SIDECAR=$([bool]$sidecarInMsi) MSI_HAS_README=$([bool]$readmeInMsi) MSI_HAS_LICENSE=$([bool]$licInMsi)"
+    Write-Host "MSI_ADMIN_EXIT=$($msiProc.ExitCode) MSI_HAS_SIDECAR=$([bool]$sidecarInMsi) MSI_HAS_README=$([bool]$readmeInMsi) MSI_HAS_LICENSE=$([bool]$licInMsi) MSI_HAS_ROBOTO_OFL=$([bool]$robotoLicInMsi) MSI_HAS_MCU_LICENSE=$([bool]$mcuLicInMsi)"
     if (-not $sidecarInMsi) { throw "sidecar missing in MSI administrative install" }
+    if (-not $readmeInMsi) { throw "README missing in MSI administrative install" }
+    if (-not $licInMsi -or -not $robotoLicInMsi -or -not $mcuLicInMsi) { throw "licenses missing in MSI administrative install" }
     if ($msiProc.ExitCode -ne 0 -and $msiProc.ExitCode -ne 3010) { throw "msiexec /a failed exit=$($msiProc.ExitCode)" }
 }
 
-$zip = Join-Path $OutDir 'kordwin-cmp-r2a-win.zip'
+$zip = Join-Path $OutDir 'kordwin-cmp-r2b-win.zip'
 if (Test-Path $zip) { Remove-Item -Force $zip }
 Compress-Archive -Path (Join-Path $AppDir '*') -DestinationPath $zip -CompressionLevel Optimal
 
@@ -93,11 +126,40 @@ $sizeLines += "SETUP_EXE_BYTES=$((Get-Item $setupOut).Length)"
 if ($msi) { $sizeLines += "MSI_BYTES=$($msi.Length)" } else { $sizeLines += "MSI_BYTES=MISSING" }
 $sizeLines | Set-Content -Path (Join-Path $Reports 'sizes.txt') -Encoding UTF8
 $sizeLines | ForEach-Object { Write-Host $_ }
+if ((Get-DirBytes $AppDir) -gt 220000000) { throw "app-image exceeds 220MB target: $(Get-DirBytes $AppDir)" }
+if ((Get-Item $zip).Length -gt 95000000) { throw "portable zip exceeds 95MB target: $((Get-Item $zip).Length)" }
+if ((Get-Item $setupOut).Length -gt 95000000) { throw "setup exe exceeds 95MB target: $((Get-Item $setupOut).Length)" }
+Write-Host "SIZE_TARGETS=PASS app_image<=220MB zip<=95MB setup<=95MB"
 
 # Offscreen Compose renders (light/dark x 100/125/150/200% density overrides; NOT OS scaling)
 $renderDir = Join-Path $Reports 'render'
 & $exe --render-dir $renderDir | Out-Host
-Write-Host "RENDER_COUNT=$((Get-ChildItem $renderDir -Filter *.png -ErrorAction SilentlyContinue | Measure-Object).Count)"
+$renderFiles = Get-ChildItem $renderDir -Filter *.png -ErrorAction SilentlyContinue
+$renderCount = ($renderFiles | Measure-Object).Count
+Write-Host "RENDER_COUNT=$renderCount"
+if ($renderCount -lt 20) { throw "expected >=20 offscreen renders, got $renderCount" }
+$requiredRenders = @(
+    'kordwin-main-light-100pct.png', 'kordwin-main-dark-100pct.png',
+    'kordwin-main-light-125pct.png', 'kordwin-main-dark-150pct.png',
+    'kordwin-main-light-200pct.png', 'kordwin-main-dark-200pct.png',
+    'kordwin-theme-light-200pct.png', 'kordwin-theme-dark-200pct.png',
+    'kordwin-home-light-100pct.png', 'kordwin-home-dark-100pct.png',
+    'kordwin-library-light-100pct.png', 'kordwin-library-dark-100pct.png',
+    'kordwin-search-light-100pct.png', 'kordwin-search-dark-100pct.png',
+    'kordwin-detail-light-100pct.png', 'kordwin-detail-dark-100pct.png',
+    'kordwin-explore-light-100pct.png', 'kordwin-explore-dark-100pct.png',
+    'kordwin-nowplaying-light-100pct.png', 'kordwin-nowplaying-dark-100pct.png',
+    'kordwin-queue-light-100pct.png', 'kordwin-queue-dark-100pct.png',
+    'kordwin-lyrics-light-100pct.png', 'kordwin-lyrics-dark-100pct.png',
+    'kordwin-settings-light-100pct.png', 'kordwin-settings-dark-100pct.png',
+    'kordwin-error-light-100pct.png', 'kordwin-error-dark-100pct.png'
+)
+foreach ($name in $requiredRenders) {
+    $f = Join-Path $renderDir $name
+    if (-not (Test-Path $f)) { throw "missing required render: $name" }
+    if ((Get-Item $f).Length -lt 10000) { throw "render too small / blank: $name" }
+}
+Write-Host "RENDER_CHECK_OK required=$($requiredRenders.Count) total=$renderCount"
 
 function Assert-SmokeLogs([string]$dd, [string]$label, [bool]$expectLegacy) {
     $cmpLog = Join-Path $dd 'logs\cmp-ui.log'
@@ -110,8 +172,8 @@ function Assert-SmokeLogs([string]$dd, [string]$label, [bool]$expectLegacy) {
     $errText = if (Test-Path $errLog) { Get-Content $errLog -Raw } else { "" }
     $helloOk = $cmpText -match 'hello ok'
     $started = $kText -match 'kordwin-sidecar starting'
-    $stage = $kText -match 'stage=P8-R2a'
-    $cmpStage = $cmpText -match 'stage=P8-R2a'
+    $stage = $kText -match 'stage=P8-R2b'
+    $cmpStage = $cmpText -match 'stage=P8-R2b'
     $panic = $errText -match '(?i)panic|thread .* panicked'
     $lockLine = $kText -match 'old_egui_lock_present=true \(ignored for cmp sidecar\)'
     $lockFalse = $kText -match 'old_egui_lock_present=false \(ignored for cmp sidecar\)'
@@ -119,8 +181,8 @@ function Assert-SmokeLogs([string]$dd, [string]$label, [bool]$expectLegacy) {
     Write-Host "SMOKE_${label}_HELLO=$helloOk SIDECAR_STARTED=$started STAGE=$stage CMP_STAGE=$cmpStage PANIC=$panic OLD_LOCK_TRUE=$lockLine OLD_LOCK_FALSE=$lockFalse SENSITIVE_IN_CMP_LOG=$sensitive"
     if (-not $helloOk) { throw "[$label] cmp-ui.log missing 'hello ok'" }
     if (-not $started) { throw "[$label] kordwin.log missing 'kordwin-sidecar starting'" }
-    if (-not $stage) { throw "[$label] kordwin.log stage=P8-R2a missing" }
-    if (-not $cmpStage) { throw "[$label] cmp-ui.log stage=P8-R2a missing" }
+    if (-not $stage) { throw "[$label] kordwin.log stage=P8-R2b missing" }
+    if (-not $cmpStage) { throw "[$label] cmp-ui.log stage=P8-R2b missing" }
     if ($panic) { throw "[$label] sidecar-stderr.log contains panic" }
     if ($expectLegacy -and -not $lockLine) { throw "[$label] expected old_egui_lock_present=true" }
     if ($sensitive) { throw "[$label] cmp-ui.log contains sensitive-looking text" }

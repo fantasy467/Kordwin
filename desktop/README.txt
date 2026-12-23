@@ -1,12 +1,12 @@
-Kordwin Compose Desktop (P8-R2b)
+Kordwin Compose Desktop (P8-R3)
 
 安装（推荐）：
-1. 运行 kordwin-cmp-r2b-setup.exe（jpackage Windows 安装器，默认安装到
+1. 运行 kordwin-cmp-r3-setup.exe（jpackage Windows 安装器，默认安装到
    %LOCALAPPDATA%\Programs\Kordwin，支持覆盖升级；卸载不会删除用户数据）。
 2. 安装/升级前请先退出旧版 egui Kordwin（含系统托盘）和旧 CMP 实例。
    旧 egui 使用 instance.lock，CMP sidecar 使用独立的 kordwin-cmp.lock，
    两者共享同一数据目录但建议迁移期间不要同时运行，避免争用缓存/登录态。
-3. 便携包与安装器二选一：解压 kordwin-cmp-r2b-win.zip 后运行 Kordwin.exe
+3. 便携包与安装器二选一：解压 kordwin-cmp-r3-win.zip 后运行 Kordwin.exe
    （kordwin-sidecar.exe 必须与 Kordwin.exe 同目录）。
 
 数据与隐私：
@@ -15,11 +15,24 @@ Kordwin Compose Desktop (P8-R2b)
 - 所有网络、WebView2 登录/播放桥、代理(Egress)、Cookie 均由 kordwin-sidecar.exe 处理；
   所有出站强制经本地中继/Egress，零遥测。
 - 日志：logs\cmp-ui.log、logs\kordwin.log、logs\bridge.log、logs\sidecar-stderr.log；
-  日志不含 Cookie/密码/代理凭据。设置页可导出脱敏诊断 zip 并打开所在文件夹。
+  cmp-ui.log 与 sidecar-stderr.log 单文件上限 2MB，超过后轮转为主文件+1 个 .1 备份
+  （追加不无限增长、路径不变，轮转失败不崩溃）；日志不写 Cookie/密码/代理地址/完整 URL query，
+  诊断导出包含当前日志与备份并继续脱敏。设置页可导出脱敏诊断 zip 并打开所在文件夹。
+- 全局未捕获异常：写入脱敏后的 cmp-ui.log，并弹出中文错误对话框（复制日志路径/重试/退出），
+  不静默闪退；sidecar 既有 panic hook 保留。
 - 设置 → 网络与代理 可回显旧版保存的手动代理配置并修改保存；登录窗使用真实
   WebView2 Google 登录与持久 profile。
 
 界面与功能：
+- 键盘快捷键：Ctrl+K 聚焦顶栏搜索框并全选；Esc 关闭最上层覆盖层（快捷键帮助 > 设置子对话框 >
+  队列 Sheet > 正在播放）或清空/退出搜索焦点；Space 播放/暂停、Ctrl+← 上一首、Ctrl+→ 下一首、
+  Ctrl+M 静音（文本输入或弹窗打开时不拦截编辑/触发播放）；? 或顶栏帮助按钮打开官方“键盘快捷键”
+  AlertDialog（Esc/点击外部关闭）。所有图标按钮/可点击卡片/底栏控制提供 Tooltip 与无障碍语义标签。
+- 窗口状态：记住位置、尺寸、最大化状态并重启恢复；启动时按当前可见屏幕夹取越界窗口
+  （拔掉副屏/改分辨率后不会跑出屏幕），最小窗口 960×640。
+- 搜索与封面：搜索输入 300ms 防抖并丢弃过期响应（慢响应不覆盖新查询），空查询/无结果/
+  加载/失败重试使用官方组件；封面在 IO 协程加载、同 URL 并发去重并做内存/磁盘缓存，
+  失败显示官方形状+图标占位并有 10s 冷却防重试风暴，缺封面不塌陷、切换页面取消过期加载。
 - Compose Multiplatform 1.13.0 + org.jetbrains.compose.material3:material3:1.13.0
   + Material 3 Expressive 官方组件 + HCT 动态配色（material-color-utilities）。
 - 正在播放页：底部播放栏点击封面/标题打开；大封面、曲名/艺人、官方
@@ -32,6 +45,14 @@ Kordwin Compose Desktop (P8-R2b)
 - 设置：外观（亮色/暗色/跟随系统，官方 ButtonGroup，保存本机偏好）、账号登录、
   网络与代理、后端与连接详情、诊断包（默认导出、另存为目录、复制路径/打开
   所在文件夹）、关于与开源许可证查看。
+
+构建与渲染边界：
+- 演示数据/离屏预览仅存在于独立 render sourceSet（desktop/src/render/kotlin），
+  生产 jar/app-image 不包含 RenderData/RenderPreview/RenderRegistration 类与演示歌词；
+  离屏渲染使用 `gradle -p desktop renderOffscreen --args="--render-dir <dir>"`，继续产出 36 张 PNG。
+- 发布 app-image 裁剪 `runtime/bin/server/classes_nocoops.jsa`（64 位压缩指针默认使用
+  `classes.jsa`，保留该文件）；CI 硬断言 `classes.jsa` 存在且 `classes_nocoops.jsa` 不存在。
+  该裁剪用于满足 app-image ≤220MB 与冷启动目标，不改变 AOT ON 产物行为。
 
 字体与许可证：
 - Material Symbols Outlined variable（经 fontTools 子集化为 62 个实际使用图标，

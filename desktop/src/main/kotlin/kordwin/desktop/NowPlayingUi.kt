@@ -68,7 +68,7 @@ import kotlinx.serialization.json.put
 import kotlin.math.roundToInt
 
 @Composable
-internal fun NowPlayingPage(
+fun NowPlayingPage(
     client: SidecarClient?,
     connected: Boolean,
     playback: PlaybackState,
@@ -104,13 +104,15 @@ internal fun NowPlayingPage(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    IconButton(
-                        onClick = onClose,
-                        shapes = IconButtonDefaults.shapes(
-                            shape = IconButtonDefaults.mediumRoundShape,
-                            pressedShape = IconButtonDefaults.mediumPressedShape,
-                        ),
-                    ) { SymbolIcon("expand_more", size = 24.dp) }
+                    AppTooltip("关闭正在播放（Esc）") {
+                        IconButton(
+                            onClick = onClose,
+                            shapes = IconButtonDefaults.shapes(
+                                shape = IconButtonDefaults.mediumRoundShape,
+                                pressedShape = IconButtonDefaults.mediumPressedShape,
+                            ),
+                        ) { SymbolIcon("expand_more", size = 24.dp, contentDescription = "关闭正在播放") }
+                    }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             "正在播放",
@@ -385,37 +387,53 @@ private fun PlayerCore(
                 Spacer(Modifier.width(6.dp))
                 Text("随机", fontFamily = FontStore.mixed(500))
             }
-            FilledTonalIconButton(
-                onClick = { onCommand("playback.prev", buildJsonObject { }) },
-                enabled = enabled,
-                shapes = IconButtonDefaults.shapes(
-                    shape = IconButtonDefaults.mediumRoundShape,
-                    pressedShape = IconButtonDefaults.mediumPressedShape,
-                ),
-            ) { SymbolIcon("skip_previous", size = 24.dp) }
-            FilledTonalIconButton(
-                onClick = { onCommand("playback.play_pause", buildJsonObject { }) },
-                enabled = enabled,
-                modifier = Modifier.size(64.dp),
-                shapes = IconButtonDefaults.shapes(
-                    shape = IconButtonDefaults.largeRoundShape,
-                    pressedShape = IconButtonDefaults.largePressedShape,
-                ),
-            ) {
-                when {
-                    playback.isLoading -> LoadingIndicator(modifier = Modifier.size(26.dp))
-                    playback.isPlaying -> SymbolIcon("pause", size = 30.dp, selected = true)
-                    else -> SymbolIcon("play_arrow", size = 30.dp, selected = true)
+            AppTooltip("上一首（Ctrl+←）") {
+                FilledTonalIconButton(
+                    onClick = { onCommand("playback.prev", buildJsonObject { }) },
+                    enabled = enabled,
+                    shapes = IconButtonDefaults.shapes(
+                        shape = IconButtonDefaults.mediumRoundShape,
+                        pressedShape = IconButtonDefaults.mediumPressedShape,
+                    ),
+                ) { SymbolIcon("skip_previous", size = 24.dp, contentDescription = "上一首") }
+            }
+            AppTooltip(if (playback.isPlaying) "暂停（Space）" else "播放（Space）") {
+                FilledTonalIconButton(
+                    onClick = { onCommand("playback.play_pause", buildJsonObject { }) },
+                    enabled = enabled,
+                    modifier = Modifier.size(64.dp),
+                    shapes = IconButtonDefaults.shapes(
+                        shape = IconButtonDefaults.largeRoundShape,
+                        pressedShape = IconButtonDefaults.largePressedShape,
+                    ),
+                ) {
+                    when {
+                        playback.isLoading -> LoadingIndicator(modifier = Modifier.size(26.dp))
+                        playback.isPlaying -> SymbolIcon(
+                            "pause",
+                            size = 30.dp,
+                            selected = true,
+                            contentDescription = "暂停",
+                        )
+                        else -> SymbolIcon(
+                            "play_arrow",
+                            size = 30.dp,
+                            selected = true,
+                            contentDescription = "播放",
+                        )
+                    }
                 }
             }
-            FilledTonalIconButton(
-                onClick = { onCommand("playback.next", buildJsonObject { }) },
-                enabled = enabled,
-                shapes = IconButtonDefaults.shapes(
-                    shape = IconButtonDefaults.mediumRoundShape,
-                    pressedShape = IconButtonDefaults.mediumPressedShape,
-                ),
-            ) { SymbolIcon("skip_next", size = 24.dp) }
+            AppTooltip("下一首（Ctrl+→）") {
+                FilledTonalIconButton(
+                    onClick = { onCommand("playback.next", buildJsonObject { }) },
+                    enabled = enabled,
+                    shapes = IconButtonDefaults.shapes(
+                        shape = IconButtonDefaults.mediumRoundShape,
+                        pressedShape = IconButtonDefaults.mediumPressedShape,
+                    ),
+                ) { SymbolIcon("skip_next", size = 24.dp, contentDescription = "下一首") }
+            }
             FilledTonalToggleButton(
                 checked = playback.repeat != "off",
                 onCheckedChange = {
@@ -436,16 +454,24 @@ private fun PlayerCore(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            FilledTonalIconButton(
-                onClick = {
-                    if (connected) onCommand("playback.set_muted", buildJsonObject { put("muted", !playback.muted) })
-                },
-                enabled = connected,
-                shapes = IconButtonDefaults.shapes(
-                    shape = IconButtonDefaults.smallRoundShape,
-                    pressedShape = IconButtonDefaults.smallPressedShape,
-                ),
-            ) { SymbolIcon(if (playback.muted) "volume_off" else "volume_up", size = 20.dp) }
+            AppTooltip(if (playback.muted) "取消静音（Ctrl+M）" else "静音（Ctrl+M）") {
+                FilledTonalIconButton(
+                    onClick = {
+                        if (connected) onCommand("playback.set_muted", buildJsonObject { put("muted", !playback.muted) })
+                    },
+                    enabled = connected,
+                    shapes = IconButtonDefaults.shapes(
+                        shape = IconButtonDefaults.smallRoundShape,
+                        pressedShape = IconButtonDefaults.smallPressedShape,
+                    ),
+                ) {
+                    SymbolIcon(
+                        if (playback.muted) "volume_off" else "volume_up",
+                        size = 20.dp,
+                        contentDescription = if (playback.muted) "取消静音" else "静音",
+                    )
+                }
+            }
             val sliderState = rememberSliderState(value = volume, steps = 0)
             LaunchedEffect(playback.volume) {
                 volume = playback.volume
@@ -457,7 +483,7 @@ private fun PlayerCore(
                 onValueChangeFinished = {
                     if (connected) onCommand("playback.set_volume", buildJsonObject { put("volume", volume) })
                 },
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).accessibleLabel("音量"),
                 enabled = connected,
             )
             Text(
@@ -584,7 +610,7 @@ internal fun LyricsPane(
 }
 
 @Composable
-internal fun QueueSheetContent(
+fun QueueSheetContent(
     queue: QueueData?,
     currentVideoId: String?,
     loading: Boolean,
@@ -615,13 +641,15 @@ internal fun QueueSheetContent(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            IconButton(
-                onClick = onClose,
-                shapes = IconButtonDefaults.shapes(
-                    shape = IconButtonDefaults.smallRoundShape,
-                    pressedShape = IconButtonDefaults.smallPressedShape,
-                ),
-            ) { SymbolIcon("close", size = 20.dp) }
+            AppTooltip("关闭队列（Esc）") {
+                IconButton(
+                    onClick = onClose,
+                    shapes = IconButtonDefaults.shapes(
+                        shape = IconButtonDefaults.smallRoundShape,
+                        pressedShape = IconButtonDefaults.smallPressedShape,
+                    ),
+                ) { SymbolIcon("close", size = 20.dp, contentDescription = "关闭队列") }
+            }
         }
         Spacer(Modifier.height(10.dp))
         when {
@@ -678,7 +706,9 @@ internal fun QueueSheetContent(
                     val current = idx == (queue.index ?: -1) || (queue.index == null && item.videoId.isNotBlank() && item.videoId == currentVideoId)
                     Surface(
                         onClick = { if (!current) onJump(idx) },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier.fillMaxWidth().accessibleLabel(
+                            "${if (current) "正在播放，" else ""}${item.title.ifBlank { "未知曲目" }}，${item.artist.ifBlank { "未知艺人" }}",
+                        ),
                         shape = RoundedCornerShape(16.dp),
                         color = if (current) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
                         tonalElevation = 0.dp,

@@ -5,7 +5,8 @@
 //!   - `logs/kordwin.log*` (rotated logs, tail-capped, **sanitized**)
 //!   - `logs/crash-*.txt` (latest crash reports, **sanitized**)
 //!   - `logs/perf-report.txt` (latest perf smoke report, if present)
-//!   - `logs/cmp-ui.log` & `logs/sidecar-stderr.log` (P8-R2a Compose UI + sidecar stderr, sanitized)
+//!   - `logs/cmp-ui.log*` & `logs/sidecar-stderr.log*` (Compose UI + sidecar stderr and their
+//!     rotated `.1` backups, tail-capped, sanitized)
 //!   - `system.txt` (OS / CPU / memory / GPU adapter / build version)
 //!   - `MANIFEST.txt` (included + excluded list, zero-telemetry note)
 //!
@@ -31,7 +32,15 @@ pub const EXCLUDED: &[&str] = &[
 ];
 
 const MAX_LOG_BYTES: usize = 128 * 1024;
-const MAX_LOG_FILES: usize = 5;
+const MAX_LOG_FILES: usize = 10;
+fn rotated_log_index(name: &str, base: &str) -> Option<u32> {
+    let suffix = name.strip_prefix(base)?.strip_prefix('.')?;
+    if suffix.is_empty() || !suffix.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    suffix.parse::<u32>().ok()
+}
+
 const MAX_CRASH_FILES: usize = 4;
 
 /// Result of a diagnostics bundle export.
@@ -205,32 +214,34 @@ pub fn export_diagnostics(
                 || name == "self-test-report.txt"
                 || name == "cmp-ui.log"
                 || name == "sidecar-stderr.log"
-                || name
-                    .strip_prefix("kordwin.log.")
-                    .map(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
-                    .unwrap_or(false);
+                || rotated_log_index(&name, "kordwin.log").is_some()
+                || rotated_log_index(&name, "cmp-ui.log").is_some()
+                || rotated_log_index(&name, "sidecar-stderr.log").is_some();
             if is_log && e.path().is_file() {
                 log_names.push(name);
             }
         }
     }
-    // Current log first, then .1, .2 …; keep at most MAX_LOG_FILES.
+    // Current log first, then .1, .2 … backups; keep at most MAX_LOG_FILES.
     log_names.sort_by_key(|n| {
         if n == "kordwin.log" {
-            0
+            (0u8, 0u32)
         } else if n == "bridge.log" {
-            1
+            (1, 0)
         } else if n == "self-test-report.txt" {
-            2
+            (2, 0)
         } else if n == "cmp-ui.log" {
-            3
+            (3, 0)
         } else if n == "sidecar-stderr.log" {
-            4
+            (4, 0)
+        } else if let Some(idx) = rotated_log_index(n, "cmp-ui.log") {
+            (3, idx)
+        } else if let Some(idx) = rotated_log_index(n, "sidecar-stderr.log") {
+            (4, idx)
+        } else if let Some(idx) = rotated_log_index(n, "kordwin.log") {
+            (0, idx)
         } else {
-            n.rsplit('.')
-                .next()
-                .and_then(|v| v.parse::<u32>().ok())
-                .unwrap_or(99)
+            (9, 0)
         }
     });
     log_names.truncate(MAX_LOG_FILES);
@@ -410,6 +421,16 @@ mod tests {
             "sidecar stderr line ok\nproxy host=127.0.0.1 port=7890 pass=fake_password_marker\n",
         )
         .unwrap();
+        std::fs::write(
+            logs.join("cmp-ui.log.1"),
+            "old cmp-ui rotated ok\nCookie: SID=fake_cookie_marker_1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            logs.join("sidecar-stderr.log.1"),
+            "old sidecar stderr rotated ok\nproxy host=127.0.0.1 port=7890 pass=fake_password_marker\n",
+        )
+        .unwrap();
         // Unrelated file in logs must not be picked up (whitelist).
         std::fs::write(logs.join("secret-note.txt"), "sentinel_not_included_file").unwrap();
         // covers cache
@@ -426,7 +447,9 @@ mod tests {
             "logs/crash-20261221-220000.txt",
             "logs/perf-report.txt",
             "logs/cmp-ui.log",
+            "logs/cmp-ui.log.1",
             "logs/sidecar-stderr.log",
+            "logs/sidecar-stderr.log.1",
             "system.txt",
             "MANIFEST.txt",
         ] {

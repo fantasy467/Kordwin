@@ -95,10 +95,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
@@ -106,7 +110,9 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -183,10 +189,11 @@ fun KordwinRoot(
         typography = typography,
     ) {
         Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surface) {
-            when {
-                renderPage == "theme" -> ThemeShowcasePage(dark)
-                renderPage != null -> RenderPreviewPage(renderPage, dark)
-                else -> KordwinShell(
+            val preview = RenderHooks.preview
+            if (renderPage != null && preview != null) {
+                preview(renderPage, dark)
+            } else {
+                KordwinShell(
                     client = client,
                     themeMode = themeMode,
                     systemDark = systemDark,
@@ -239,6 +246,15 @@ private fun KordwinShell(
     var searchLoading by remember { mutableStateOf(false) }
     var searchError by remember { mutableStateOf<String?>(null) }
     var lastSearchText by remember { mutableStateOf("") }
+    var searchSeq by remember { mutableStateOf(0) }
+    var searchFocused by remember { mutableStateOf(false) }
+    var otherTextFocused by remember { mutableStateOf(false) }
+    var searchFocusTick by remember { mutableStateOf(0) }
+    var helpDialogOpen by remember { mutableStateOf(false) }
+    var settingsDialogOpen by remember { mutableStateOf(false) }
+    var settingsDialogCloseSignal by remember { mutableStateOf(0) }
+    var playbackFeedback by remember { mutableStateOf<String?>(null) }
+    var lastPlaybackAction by remember { mutableStateOf<ShortcutAction?>(null) }
     var loggingIn by remember { mutableStateOf(false) }
     var loginMessage by remember { mutableStateOf<String?>(null) }
 
@@ -252,7 +268,68 @@ private fun KordwinShell(
     var lyricsForVideo by remember { mutableStateOf<String?>(null) }
     var lyricsExpanded by remember { mutableStateOf(false) }
     val nowPlayingFocus = remember { FocusRequester() }
+    val searchFocus = remember { FocusRequester() }
+    val rootFocus = remember { FocusRequester() }
+    val focusManager = LocalFocusManager.current
     val queueSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    fun playbackCommand(method: String, params: JsonObject = buildJsonObject { }, action: ShortcutAction? = null) {
+        if (client == null || connection != SidecarConnection.CONNECTED) {
+            playbackFeedback = "播放控制失败：Kordwin 后端未连接。下一步：在设置→后端与连接中点击重连后重试。"
+            lastPlaybackAction = action
+            return
+        }
+        lastPlaybackAction = action
+        scope.launch {
+            runCatching { client.callAsync(method, params, 15_000) }
+                .onSuccess { playbackFeedback = null }
+                .onFailure { playbackFeedback = friendlyError("播放控制失败", it) }
+        }
+    }
+
+    fun performShortcut(action: ShortcutAction) {
+        when (action) {
+            ShortcutAction.FocusSearch -> {
+                nowPlayingOpen = false
+                queueSheetOpen = false
+                helpDialogOpen = false
+                settingsDialogOpen = false
+                settingsDialogCloseSignal += 1
+                focusManager.clearFocus()
+                searchFocusTick += 1
+            }
+            is ShortcutAction.CloseOverlay -> when (action.layer) {
+                OverlayLayer.HelpDialog -> helpDialogOpen = false
+                OverlayLayer.SettingsDialog -> {
+                    settingsDialogOpen = false
+                    settingsDialogCloseSignal += 1
+                }
+                OverlayLayer.QueueSheet -> queueSheetOpen = false
+                OverlayLayer.NowPlaying -> nowPlayingOpen = false
+                OverlayLayer.None -> Unit
+            }
+            ShortcutAction.ClearSearchAndBlur -> {
+                searchQuery = ""
+                searchFocused = false
+                focusManager.clearFocus()
+            }
+            ShortcutAction.BlurText -> {
+                otherTextFocused = false
+                searchFocused = false
+                focusManager.clearFocus()
+            }
+            ShortcutAction.PlayPause -> playbackCommand("playback.play_pause", action = action)
+            ShortcutAction.Previous -> playbackCommand("playback.prev", action = action)
+            ShortcutAction.Next -> playbackCommand("playback.next", action = action)
+            ShortcutAction.Mute -> playbackCommand(
+                "playback.set_muted",
+                buildJsonObject { put("muted", !playback.muted) },
+                action,
+            )
+            ShortcutAction.ShowHelp -> helpDialogOpen = true
+            ShortcutAction.None -> Unit
+        }
+    }
 
     fun fetchQueue() {
         if (client == null || connection != SidecarConnection.CONNECTED) return
@@ -316,17 +393,23 @@ private fun KordwinShell(
         val q = text.trim()
         if (q.isEmpty() || client == null || connection != SidecarConnection.CONNECTED) return
         lastSearchText = q
+        val seq = searchSeq + 1
+        searchSeq = seq
         searchLoading = true
         searchError = null
+        searchData = null
         openPage(Page.Search)
         scope.launch {
             try {
                 val res = client.callAsync("search.query", buildJsonObject { put("query", q) }, 30_000)
+                if (!shouldApplySearchResult(seq, searchSeq, q, searchQuery)) return@launch
                 searchData = JsonCodec.parseSearch(res)
+                searchError = null
             } catch (e: Exception) {
+                if (!shouldApplySearchResult(seq, searchSeq, q, searchQuery)) return@launch
                 searchError = friendlyError("搜索失败", e)
             } finally {
-                searchLoading = false
+                if (shouldApplySearchResult(seq, searchSeq, q, searchQuery)) searchLoading = false
             }
         }
     }
@@ -408,8 +491,16 @@ private fun KordwinShell(
     // Search debounce on typing (Enter/submit invokes immediately too).
     LaunchedEffect(searchQuery) {
         val q = searchQuery.trim()
-        if (q.length < 2 || q == lastSearchText) return@LaunchedEffect
-        delay(550)
+        if (q.isEmpty()) {
+            searchSeq += 1
+            searchLoading = false
+            searchError = null
+            searchData = null
+            lastSearchText = ""
+            return@LaunchedEffect
+        }
+        if (q == lastSearchText) return@LaunchedEffect
+        delay(SEARCH_DEBOUNCE_MS)
         if (q == searchQuery.trim() && q != lastSearchText) runSearch(q)
     }
 
@@ -437,8 +528,50 @@ private fun KordwinShell(
         if (nowPlayingOpen) runCatching { nowPlayingFocus.requestFocus() }
     }
 
+    LaunchedEffect(nowPlayingOpen, queueSheetOpen, helpDialogOpen, settingsDialogOpen) {
+        if (!nowPlayingOpen && !queueSheetOpen && !helpDialogOpen && !settingsDialogOpen) {
+            runCatching { rootFocus.requestFocus() }
+        }
+    }
+
     val motionScheme = MaterialTheme.motionScheme
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+    val overlayLayer = activeOverlay(nowPlayingOpen, queueSheetOpen, settingsDialogOpen, helpDialogOpen)
+    val focusKind = when {
+        searchFocused -> FocusKind.Search
+        otherTextFocused -> FocusKind.OtherText
+        else -> FocusKind.None
+    }
+    fun keyFrom(key: Key): ShortcutKey = when (key) {
+        Key.K -> ShortcutKey.K
+        Key.Escape -> ShortcutKey.ESCAPE
+        Key.Spacebar -> ShortcutKey.SPACE
+        Key.DirectionLeft -> ShortcutKey.LEFT
+        Key.DirectionRight -> ShortcutKey.RIGHT
+        Key.M -> ShortcutKey.M
+        Key.Slash -> ShortcutKey.SLASH
+        else -> ShortcutKey.OTHER
+    }
+    BoxWithConstraints(
+        modifier = Modifier.fillMaxSize().onPreviewKeyEvent { ev ->
+            if (ev.type != KeyEventType.KeyDown) {
+                false
+            } else {
+                val action = resolveShortcut(
+                    key = keyFrom(ev.key),
+                    ctrl = ev.isCtrlPressed,
+                    shift = ev.isShiftPressed,
+                    focus = focusKind,
+                    overlay = overlayLayer,
+                )
+                if (action == ShortcutAction.None) {
+                    false
+                } else {
+                    performShortcut(action)
+                    true
+                }
+            }
+        },
+    ) {
         val wide = maxWidth >= 900.dp
         Box(modifier = Modifier.fillMaxSize()) {
             Column(modifier = Modifier.fillMaxSize()) {
@@ -447,7 +580,10 @@ private fun KordwinShell(
                     onQueryChange = { searchQuery = it },
                     onSearch = { runSearch(searchQuery) },
                     connection = connection,
-                    onHelp = { openPage(Page.Settings) },
+                    onHelp = { helpDialogOpen = true },
+                    searchFocus = searchFocus,
+                    focusTick = searchFocusTick,
+                    onSearchFocusChanged = { searchFocused = it },
                 )
                 val connIssue = connection == SidecarConnection.FAILED ||
                     connection == SidecarConnection.DISCONNECTED ||
@@ -480,6 +616,65 @@ private fun KordwinShell(
                             )
                             TextButton(onClick = { openPage(Page.Settings) }) {
                                 Text("查看设置", fontFamily = FontStore.mixed(500))
+                            }
+                        }
+                    }
+                }
+                if (!connIssue && authState == "expired") {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            SymbolIcon("error", size = 18.dp)
+                            Text(
+                                "登录已过期。下一步：重新登录后曲库会自动刷新。",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontStore.mixed(500),
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(
+                                onClick = { startLogin() },
+                                enabled = canStartLogin(connection, loggingIn),
+                            ) {
+                                Text(if (loggingIn) "等待登录…" else "重新登录", fontFamily = FontStore.mixed(500))
+                            }
+                        }
+                    }
+                }
+                if (!playbackFeedback.isNullOrBlank()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            SymbolIcon("error", size = 18.dp)
+                            Text(
+                                playbackFeedback ?: "",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontStore.mixed(500),
+                                modifier = Modifier.weight(1f),
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            TextButton(
+                                onClick = {
+                                    val retry = lastPlaybackAction
+                                    if (retry != null) performShortcut(retry) else playbackFeedback = null
+                                },
+                            ) { Text("重试", fontFamily = FontStore.mixed(500)) }
+                            IconButton(onClick = { playbackFeedback = null }) {
+                                SymbolIcon("close", size = 18.dp, contentDescription = "关闭播放错误提示")
                             }
                         }
                     }
@@ -605,6 +800,9 @@ private fun KordwinShell(
                                     onReconnect = { client?.reconnect() },
                                     contentPadding = if (wide) 24.dp else 12.dp,
                                     bottomPadding = if (wide) 132.dp else 188.dp,
+                                    onTextInputFocus = { otherTextFocused = it },
+                                    licenseCloseSignal = settingsDialogCloseSignal,
+                                    onLicenseDialogChange = { settingsDialogOpen = it },
                                 )
                             }
                         }
@@ -633,7 +831,12 @@ private fun KordwinShell(
                 client = client,
                 loader = loader,
                 playback = playback,
-                onExpand = { nowPlayingOpen = true },
+                onExpand = {
+                    focusManager.clearFocus()
+                    searchFocused = false
+                    otherTextFocused = false
+                    nowPlayingOpen = true
+                },
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .padding(
@@ -706,6 +909,15 @@ private fun KordwinShell(
                     )
                 }
             }
+            if (helpDialogOpen) {
+                ShortcutHelpDialog(onDismiss = { helpDialogOpen = false })
+            }
+            Box(
+                modifier = Modifier
+                    .size(1.dp)
+                    .focusRequester(rootFocus)
+                    .focusable(),
+            )
         }
     }
 }
@@ -718,7 +930,7 @@ private fun defaultPage(d: NavDest): Page = when (d) {
 }
 
 @Composable
-private fun BrandHeader() {
+fun BrandHeader() {
     Row(
         modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -742,13 +954,28 @@ private fun BrandHeader() {
 }
 
 @Composable
-private fun TopBar(
+fun TopBar(
     query: String,
     onQueryChange: (String) -> Unit,
     onSearch: () -> Unit,
     connection: SidecarConnection,
     onHelp: () -> Unit,
+    searchFocus: FocusRequester? = null,
+    focusTick: Int = 0,
+    onSearchFocusChanged: (Boolean) -> Unit = {},
 ) {
+    var fieldValue by remember { mutableStateOf(TextFieldValue(query)) }
+    LaunchedEffect(query) {
+        if (fieldValue.text != query) {
+            fieldValue = TextFieldValue(query, TextRange(query.length))
+        }
+    }
+    LaunchedEffect(focusTick) {
+        if (focusTick > 0 && searchFocus != null) {
+            fieldValue = fieldValue.copy(selection = TextRange(0, fieldValue.text.length))
+            runCatching { searchFocus.requestFocus() }
+        }
+    }
     Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 0.dp) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
@@ -762,16 +989,25 @@ private fun TopBar(
                 color = MaterialTheme.colorScheme.onSurface,
             )
             TextField(
-                value = query,
-                onValueChange = onQueryChange,
-                modifier = Modifier.weight(1f).widthIn(max = 520.dp).onPreviewKeyEvent { ev ->
-                    if (ev.type == KeyEventType.KeyDown && (ev.key == Key.Enter || ev.key == Key.NumPadEnter)) {
-                        onSearch()
-                        true
-                    } else {
-                        false
-                    }
+                value = fieldValue,
+                onValueChange = {
+                    fieldValue = it
+                    onQueryChange(it.text)
                 },
+                modifier = Modifier
+                    .weight(1f)
+                    .widthIn(max = 520.dp)
+                    .then(if (searchFocus != null) Modifier.focusRequester(searchFocus) else Modifier)
+                    .onFocusChanged { onSearchFocusChanged(it.isFocused) }
+                    .accessibleLabel("搜索歌曲、专辑、艺人")
+                    .onPreviewKeyEvent { ev ->
+                        if (ev.type == KeyEventType.KeyDown && (ev.key == Key.Enter || ev.key == Key.NumPadEnter)) {
+                            onSearch()
+                            true
+                        } else {
+                            false
+                        }
+                    },
                 singleLine = true,
                 shape = RoundedCornerShape(50),
                 textStyle = MaterialTheme.typography.bodyLarge.copy(fontFamily = FontStore.mixed(400)),
@@ -786,8 +1022,10 @@ private fun TopBar(
                 leadingIcon = { SymbolIcon("search", size = 20.dp) },
                 trailingIcon = {
                     if (query.isNotEmpty()) {
-                        IconButton(onClick = { onQueryChange("") }) {
-                            SymbolIcon("close", size = 18.dp)
+                        AppTooltip("清空搜索") {
+                            IconButton(onClick = { onQueryChange("") }) {
+                                SymbolIcon("close", size = 18.dp, contentDescription = "清空搜索")
+                            }
                         }
                     }
                 },
@@ -808,15 +1046,72 @@ private fun TopBar(
             )
             Spacer(Modifier.weight(0.01f))
             ConnectionChip(connection)
-            FilledTonalIconButton(
-                onClick = onHelp,
-                shapes = IconButtonDefaults.shapes(
-                    shape = IconButtonDefaults.smallRoundShape,
-                    pressedShape = IconButtonDefaults.smallPressedShape,
-                ),
-            ) { SymbolIcon("help", size = 20.dp) }
+            AppTooltip("快捷键帮助（?）") {
+                FilledTonalIconButton(
+                    onClick = onHelp,
+                    shapes = IconButtonDefaults.shapes(
+                        shape = IconButtonDefaults.smallRoundShape,
+                        pressedShape = IconButtonDefaults.smallPressedShape,
+                    ),
+                ) { SymbolIcon("help", size = 20.dp, contentDescription = "快捷键帮助") }
+            }
         }
     }
+}
+
+@Composable
+private fun ShortcutHelpDialog(onDismiss: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        modifier = Modifier.onPreviewKeyEvent { ev ->
+            if (ev.type == KeyEventType.KeyDown && ev.key == Key.Escape) {
+                onDismiss()
+                true
+            } else {
+                false
+            }
+        },
+        title = {
+            Text(
+                "键盘快捷键",
+                style = MaterialTheme.typography.titleLargeEmphasized,
+                fontFamily = FontStore.mixed(700),
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                shortcutHelpRows.forEach { row ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            row.keys,
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                fontFamily = FontStore.roboto(600),
+                                fontFeatureSettings = "tnum",
+                            ),
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.width(92.dp),
+                        )
+                        Text(
+                            row.description,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontFamily = FontStore.mixed(400),
+                        )
+                    }
+                }
+                Text(
+                    "输入框聚焦时不会触发播放、切歌或帮助快捷键。",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontStore.mixed(400),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("关闭", fontFamily = FontStore.mixed(500))
+            }
+        },
+    )
 }
 
 @Composable
@@ -858,7 +1153,7 @@ private fun ConnectionChip(connection: SidecarConnection) {
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun PageFrame(
+fun PageFrame(
     title: String,
     subtitle: String? = null,
     contentPadding: androidx.compose.ui.unit.Dp = 24.dp,
@@ -995,7 +1290,8 @@ private fun TrackRow(
 ) {
     Surface(
         onClick = onClick,
-        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)
+            .accessibleLabel("${track.title}，${track.artist.ifBlank { track.subtitle }}"),
         shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         tonalElevation = 0.dp,
@@ -1055,7 +1351,8 @@ private fun TrackCard(
 ) {
     Card(
         onClick = onClick,
-        modifier = Modifier.width(width),
+        modifier = Modifier.width(width)
+            .accessibleLabel("打开 ${track.title}，${track.subtitle.ifBlank { track.artist }}"),
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
     ) {
@@ -1092,7 +1389,7 @@ private fun TrackCard(
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun LibraryPage(
+fun LibraryPage(
     client: SidecarClient?,
     connection: SidecarConnection,
     authState: String,
@@ -1338,7 +1635,7 @@ private fun ExplorePage(
         contentPadding = contentPadding,
         bottomPadding = bottomPadding,
         leading = if (category != null) {
-            { FilledTonalIconButton(onClick = onBack) { SymbolIcon("arrow_back") } }
+            { AppTooltip("返回") { FilledTonalIconButton(onClick = onBack) { SymbolIcon("arrow_back", contentDescription = "返回") } } }
         } else null,
     ) {
         when {
@@ -1365,7 +1662,7 @@ private fun ExplorePage(
 }
 
 @Composable
-private fun SectionsContent(
+fun SectionsContent(
     page: PageData,
     loader: CoverLoader?,
     contentPadding: androidx.compose.ui.unit.Dp,
@@ -1436,7 +1733,7 @@ private fun handleItemClick(
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun SearchPage(
+fun SearchPage(
     query: String,
     data: SearchData?,
     loading: Boolean,
@@ -1593,7 +1890,7 @@ private fun DetailPage(
         subtitle = detail?.subtitle?.takeIf { it.isNotBlank() },
         contentPadding = contentPadding,
         bottomPadding = bottomPadding,
-        leading = { FilledTonalIconButton(onClick = onBack) { SymbolIcon("arrow_back") } },
+        leading = { AppTooltip("返回") { FilledTonalIconButton(onClick = onBack) { SymbolIcon("arrow_back", contentDescription = "返回") } } },
     ) {
         when {
             connection != SidecarConnection.CONNECTED -> ErrorState("后端未连接", "详情需要连接 Kordwin 后端。下一步：检查连接状态。")
@@ -1613,7 +1910,7 @@ private fun DetailPage(
 
 
 @Composable
-private fun DetailContent(
+fun DetailContent(
     detail: DetailData,
     loader: CoverLoader?,
     contentPadding: androidx.compose.ui.unit.Dp,
@@ -1738,7 +2035,7 @@ private fun DetailContent(
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun SettingsPage(
+fun SettingsPage(
     client: SidecarClient?,
     connection: SidecarConnection,
     hello: HelloInfo?,
@@ -1754,6 +2051,9 @@ private fun SettingsPage(
     contentPadding: androidx.compose.ui.unit.Dp,
     bottomPadding: androidx.compose.ui.unit.Dp,
     previewProxy: ProxyData? = null,
+    onTextInputFocus: (Boolean) -> Unit = {},
+    licenseCloseSignal: Int = 0,
+    onLicenseDialogChange: (Boolean) -> Unit = {},
 ) {
     val dark = resolveDark(themeMode, null, systemDark)
     val scope = rememberCoroutineScope()
@@ -1795,6 +2095,16 @@ private fun SettingsPage(
     var diagMsg by remember { mutableStateOf<String?>(null) }
     var diagDir by remember { mutableStateOf<String?>(null) }
     var licenseView by remember { mutableStateOf<Pair<LicenseEntry, String>?>(null) }
+
+    LaunchedEffect(licenseView != null) {
+        onLicenseDialogChange(licenseView != null)
+    }
+    LaunchedEffect(licenseCloseSignal) {
+        if (licenseCloseSignal > 0 && licenseView != null) licenseView = null
+    }
+    DisposableEffect(Unit) {
+        onDispose { onLicenseDialogChange(false) }
+    }
 
     fun syncProxyForm(p: ProxyData) {
         proxy = p
@@ -1854,7 +2164,7 @@ private fun SettingsPage(
 
     PageFrame(
         title = "设置",
-        subtitle = "${hello?.stage ?: "P8-R2b"} · 外观、账号、网络与代理、诊断与许可证均使用真实后端/本地资源",
+        subtitle = "${hello?.stage ?: "P8-R3"} · 外观、账号、网络与代理、诊断与许可证均使用真实后端/本地资源",
         contentPadding = contentPadding,
         bottomPadding = bottomPadding,
     ) {
@@ -2040,7 +2350,7 @@ private fun SettingsPage(
                                 onValueChange = { proxyHost = it; proxyMsg = null },
                                 label = { Text("代理地址（主机）", fontFamily = FontStore.mixed(400)) },
                                 singleLine = true,
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier.weight(1f).onFocusChanged { onTextInputFocus(it.isFocused) },
                             )
                             OutlinedTextField(
                                 value = proxyPort,
@@ -2048,7 +2358,7 @@ private fun SettingsPage(
                                 label = { Text("端口", fontFamily = FontStore.mixed(400)) },
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                modifier = Modifier.width(112.dp),
+                                modifier = Modifier.width(112.dp).onFocusChanged { onTextInputFocus(it.isFocused) },
                             )
                         }
                         Spacer(Modifier.height(8.dp))
@@ -2072,7 +2382,7 @@ private fun SettingsPage(
                                     onValueChange = { proxyUsername = it; proxyMsg = null },
                                     label = { Text("用户名", fontFamily = FontStore.mixed(400)) },
                                     singleLine = true,
-                                    modifier = Modifier.weight(1f),
+                                    modifier = Modifier.weight(1f).onFocusChanged { onTextInputFocus(it.isFocused) },
                                 )
                                 OutlinedTextField(
                                     value = proxyPassword,
@@ -2081,7 +2391,7 @@ private fun SettingsPage(
                                     singleLine = true,
                                     visualTransformation = PasswordVisualTransformation(),
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                                    modifier = Modifier.weight(1f),
+                                    modifier = Modifier.weight(1f).onFocusChanged { onTextInputFocus(it.isFocused) },
                                 )
                             }
                         }
@@ -2113,7 +2423,7 @@ private fun SettingsPage(
                             onValueChange = { ruleInput = it },
                             label = { Text("规则域名（如 *.example.com）", fontFamily = FontStore.mixed(400)) },
                             singleLine = true,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.weight(1f).onFocusChanged { onTextInputFocus(it.isFocused) },
                         )
                         FilledTonalButton(
                             onClick = {
@@ -2305,7 +2615,7 @@ private fun SettingsPage(
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "版本：Kordwin ${hello?.appVersion ?: "0.1.0"} · ${hello?.stage ?: "P8-R2b"} · ${hello?.buildId ?: "—"}",
+                    "版本：Kordwin ${hello?.appVersion ?: "0.1.0"} · ${hello?.stage ?: "P8-R3"} · ${hello?.buildId ?: "—"}",
                     style = MaterialTheme.typography.bodyMedium.copy(
                         fontFamily = FontStore.roboto(500),
                         fontFeatureSettings = "tnum",
@@ -2550,6 +2860,14 @@ private fun SettingsPage(
         val (entry, text) = currentLicense
         AlertDialog(
             onDismissRequest = { licenseView = null },
+            modifier = Modifier.onPreviewKeyEvent { ev ->
+                if (ev.type == KeyEventType.KeyDown && ev.key == Key.Escape) {
+                    licenseView = null
+                    true
+                } else {
+                    false
+                }
+            },
             title = {
                 Text(
                     entry.title,
@@ -2647,7 +2965,7 @@ private fun SettingsCard(title: String, content: @Composable () -> Unit) {
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun FloatingPlaybar(
+fun FloatingPlaybar(
     client: SidecarClient?,
     loader: CoverLoader?,
     playback: PlaybackState,
@@ -2716,37 +3034,49 @@ private fun FloatingPlaybar(
             )
         }
         Spacer(Modifier.width(6.dp))
-        FilledTonalIconButton(
-            onClick = { cmd("playback.prev") },
-            enabled = enabled,
-            shapes = IconButtonDefaults.shapes(
-                shape = IconButtonDefaults.smallRoundShape,
-                pressedShape = IconButtonDefaults.smallPressedShape,
-            ),
-        ) { SymbolIcon("skip_previous", size = 20.dp) }
-        FilledTonalIconButton(
-            onClick = { cmd("playback.play_pause") },
-            enabled = enabled,
-            shapes = IconButtonDefaults.shapes(
-                shape = IconButtonDefaults.smallRoundShape,
-                pressedShape = IconButtonDefaults.smallPressedShape,
-            ),
-        ) {
+        AppTooltip("上一首（Ctrl+←）") {
+            FilledTonalIconButton(
+                onClick = { cmd("playback.prev") },
+                enabled = enabled,
+                shapes = IconButtonDefaults.shapes(
+                    shape = IconButtonDefaults.smallRoundShape,
+                    pressedShape = IconButtonDefaults.smallPressedShape,
+                ),
+            ) { SymbolIcon("skip_previous", size = 20.dp, contentDescription = "上一首") }
+        }
+        AppTooltip(
             when {
-                playback.isLoading -> LoadingIndicator(modifier = Modifier.size(22.dp))
-                playback.isError -> SymbolIcon("refresh", size = 20.dp)
-                playback.isPlaying -> SymbolIcon("pause", size = 22.dp, selected = true)
-                else -> SymbolIcon("play_arrow", size = 22.dp, selected = true)
+                playback.isError -> "重试播放（Space）"
+                playback.isPlaying -> "暂停（Space）"
+                else -> "播放（Space）"
+            },
+        ) {
+            FilledTonalIconButton(
+                onClick = { cmd("playback.play_pause") },
+                enabled = enabled,
+                shapes = IconButtonDefaults.shapes(
+                    shape = IconButtonDefaults.smallRoundShape,
+                    pressedShape = IconButtonDefaults.smallPressedShape,
+                ),
+            ) {
+                when {
+                    playback.isLoading -> LoadingIndicator(modifier = Modifier.size(22.dp))
+                    playback.isError -> SymbolIcon("refresh", size = 20.dp, contentDescription = "重试播放")
+                    playback.isPlaying -> SymbolIcon("pause", size = 22.dp, selected = true, contentDescription = "暂停")
+                    else -> SymbolIcon("play_arrow", size = 22.dp, selected = true, contentDescription = "播放")
+                }
             }
         }
-        FilledTonalIconButton(
-            onClick = { cmd("playback.next") },
-            enabled = enabled,
-            shapes = IconButtonDefaults.shapes(
-                shape = IconButtonDefaults.smallRoundShape,
-                pressedShape = IconButtonDefaults.smallPressedShape,
-            ),
-        ) { SymbolIcon("skip_next", size = 20.dp) }
+        AppTooltip("下一首（Ctrl+→）") {
+            FilledTonalIconButton(
+                onClick = { cmd("playback.next") },
+                enabled = enabled,
+                shapes = IconButtonDefaults.shapes(
+                    shape = IconButtonDefaults.smallRoundShape,
+                    pressedShape = IconButtonDefaults.smallPressedShape,
+                ),
+            ) { SymbolIcon("skip_next", size = 20.dp, contentDescription = "下一首") }
+        }
         Spacer(Modifier.width(8.dp))
         Column(modifier = Modifier.weight(1f).widthIn(min = 180.dp)) {
             Box(
@@ -2824,17 +3154,25 @@ private fun FloatingPlaybar(
             }
         }
         Spacer(Modifier.width(8.dp))
-        FilledTonalIconButton(
-            onClick = {
-                val next = !playback.muted
-                cmd("playback.set_muted", buildJsonObject { put("muted", next) })
-            },
-            enabled = connected,
-            shapes = IconButtonDefaults.shapes(
-                shape = IconButtonDefaults.smallRoundShape,
-                pressedShape = IconButtonDefaults.smallPressedShape,
-            ),
-        ) { SymbolIcon(if (playback.muted) "volume_off" else "volume_up", size = 20.dp) }
+        AppTooltip(if (playback.muted) "取消静音（Ctrl+M）" else "静音（Ctrl+M）") {
+            FilledTonalIconButton(
+                onClick = {
+                    val next = !playback.muted
+                    cmd("playback.set_muted", buildJsonObject { put("muted", next) })
+                },
+                enabled = connected,
+                shapes = IconButtonDefaults.shapes(
+                    shape = IconButtonDefaults.smallRoundShape,
+                    pressedShape = IconButtonDefaults.smallPressedShape,
+                ),
+            ) {
+                SymbolIcon(
+                    if (playback.muted) "volume_off" else "volume_up",
+                    size = 20.dp,
+                    contentDescription = if (playback.muted) "取消静音" else "静音",
+                )
+            }
+        }
         val sliderState = rememberSliderState(value = volume, steps = 0)
         LaunchedEffect(playback.volume) {
             volume = playback.volume
@@ -2846,467 +3184,9 @@ private fun FloatingPlaybar(
             onValueChangeFinished = {
                 cmd("playback.set_volume", buildJsonObject { put("volume", volume) })
             },
-            modifier = Modifier.width(86.dp),
+            modifier = Modifier.width(86.dp).accessibleLabel("音量"),
             enabled = connected,
         )
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Theme showcase page (offscreen render target "theme"; pure HCT roles/fonts)
-// ---------------------------------------------------------------------------
-
-@Composable
-private fun ThemeShowcasePage(dark: Boolean) {
-    val scheme = MaterialTheme.colorScheme
-    val extras = remember(dark) { KordwinThemes.extras(dark) }
-    val roles: List<Pair<String, androidx.compose.ui.graphics.Color>> = listOf(
-        "primary" to scheme.primary, "onPrimary" to scheme.onPrimary,
-        "primaryContainer" to scheme.primaryContainer, "onPrimaryContainer" to scheme.onPrimaryContainer,
-        "inversePrimary" to scheme.inversePrimary, "secondary" to scheme.secondary,
-        "onSecondary" to scheme.onSecondary, "secondaryContainer" to scheme.secondaryContainer,
-        "onSecondaryContainer" to scheme.onSecondaryContainer, "tertiary" to scheme.tertiary,
-        "onTertiary" to scheme.onTertiary, "tertiaryContainer" to scheme.tertiaryContainer,
-        "onTertiaryContainer" to scheme.onTertiaryContainer, "background" to scheme.background,
-        "onBackground" to scheme.onBackground, "surface" to scheme.surface,
-        "onSurface" to scheme.onSurface, "surfaceVariant" to scheme.surfaceVariant,
-        "onSurfaceVariant" to scheme.onSurfaceVariant, "surfaceTint" to scheme.surfaceTint,
-        "inverseSurface" to scheme.inverseSurface, "inverseOnSurface" to scheme.inverseOnSurface,
-        "error" to scheme.error, "onError" to scheme.onError,
-        "errorContainer" to scheme.errorContainer, "onErrorContainer" to scheme.onErrorContainer,
-        "outline" to scheme.outline, "outlineVariant" to scheme.outlineVariant,
-        "scrim" to scheme.scrim, "surfaceBright" to scheme.surfaceBright,
-        "surfaceDim" to scheme.surfaceDim, "surfaceContainer" to scheme.surfaceContainer,
-        "surfaceContainerHigh" to scheme.surfaceContainerHigh,
-        "surfaceContainerHighest" to scheme.surfaceContainerHighest,
-        "surfaceContainerLow" to scheme.surfaceContainerLow,
-        "surfaceContainerLowest" to scheme.surfaceContainerLowest,
-        "primaryFixed" to scheme.primaryFixed, "primaryFixedDim" to scheme.primaryFixedDim,
-        "onPrimaryFixed" to scheme.onPrimaryFixed, "onPrimaryFixedVariant" to scheme.onPrimaryFixedVariant,
-        "secondaryFixed" to scheme.secondaryFixed, "secondaryFixedDim" to scheme.secondaryFixedDim,
-        "onSecondaryFixed" to scheme.onSecondaryFixed, "onSecondaryFixedVariant" to scheme.onSecondaryFixedVariant,
-        "tertiaryFixed" to scheme.tertiaryFixed, "tertiaryFixedDim" to scheme.tertiaryFixedDim,
-        "onTertiaryFixed" to scheme.onTertiaryFixed, "onTertiaryFixedVariant" to scheme.onTertiaryFixedVariant,
-        "primaryDim" to extras.primaryDim, "secondaryDim" to extras.secondaryDim,
-        "tertiaryDim" to extras.tertiaryDim, "errorDim" to extras.errorDim,
-        "controlActivated" to extras.controlActivated, "controlNormal" to extras.controlNormal,
-        "textPrimaryInverse" to extras.textPrimaryInverse,
-        "textSecondaryAndTertiaryInverse" to extras.textSecondaryAndTertiaryInverse,
-    )
-    Column(
-        modifier = Modifier.fillMaxSize().padding(24.dp).verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Text(
-            "HCT 56 角色 · ${if (dark) "暗色" else "亮色"} · SchemeExpressive",
-            style = MaterialTheme.typography.headlineMediumEmphasized,
-            fontFamily = FontStore.roboto(700),
-        )
-        Text(
-            "Kordwin · Compose Multiplatform 1.13.0 · org.jetbrains.compose.material3:material3:1.13.0 · MaterialExpressiveTheme + MotionScheme.expressive()",
-            style = MaterialTheme.typography.bodyMedium,
-            fontFamily = FontStore.mixed(400),
-            color = scheme.onSurfaceVariant,
-        )
-        val rows = roles.chunked(8)
-        rows.forEach { row ->
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                row.forEach { (name, color) ->
-                    Column(modifier = Modifier.width(118.dp)) {
-                        Surface(
-                            color = color,
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.fillMaxWidth().height(34.dp),
-                        ) {}
-                        Text(
-                            name,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontStore.roboto(400),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
-        }
-        HorizontalDivider(color = scheme.outlineVariant)
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-            LoadingIndicator(modifier = Modifier.size(42.dp))
-            ButtonGroup(
-                overflowIndicator = { state ->
-                    FilledTonalButton(onClick = { state.show() }, shape = RoundedCornerShape(50)) {
-                        Text("更多", fontFamily = FontStore.mixed(500))
-                    }
-                },
-            ) {
-                toggleableItem(checked = true, label = "全部", onCheckedChange = {})
-                toggleableItem(checked = false, label = "专辑", onCheckedChange = {})
-                toggleableItem(checked = false, label = "歌单", onCheckedChange = {})
-            }
-            SplitButtonLayout(
-                leadingButton = {
-                    SplitButtonDefaults.LeadingButton(onClick = {}) {
-                        SymbolIcon("play_arrow", size = 18.dp)
-                        Spacer(Modifier.width(6.dp))
-                        Text("播放全部", fontFamily = FontStore.mixed(500))
-                    }
-                },
-                trailingButton = {
-                    SplitButtonDefaults.TrailingButton(checked = false, onCheckedChange = {}) {
-                        SymbolIcon("shuffle", size = 18.dp)
-                    }
-                },
-            )
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(16.dp), verticalAlignment = Alignment.CenterVertically) {
-            listOf("play_arrow" to false, "pause" to true, "favorite" to false, "favorite" to true, "search" to false, "library_music" to true, "settings" to false).forEach { (n, sel) ->
-                SymbolIcon(n, selected = sel, size = 28.dp, tint = scheme.primary)
-            }
-            Text(
-                "Roboto Flex tnum 0:58 / 0:59 / 1:00",
-                style = MaterialTheme.typography.titleMedium.copy(
-                    fontFamily = FontStore.roboto(600),
-                    fontFeatureSettings = "tnum",
-                ),
-            )
-            Text(
-                "中英混排：音乐库 Library · 正在播放 Now Playing · 12/14/16/20 字号 不裁字",
-                style = MaterialTheme.typography.bodyMedium,
-                fontFamily = FontStore.mixed(500),
-            )
-        }
-        Box(modifier = Modifier.fillMaxWidth().height(36.dp), contentAlignment = Alignment.Center) {
-            LinearWavyProgressIndicator(
-                progress = { 0.42f },
-                modifier = Modifier.fillMaxWidth(),
-                amplitude = { if (dark) 1f else 0.6f },
-            )
-        }
-        Text(
-            "离屏渲染截图（renderComposeScene，密度 100/125/150/200%，非 Windows OS 缩放）；字体：Material Symbols Apache-2.0、Roboto Flex OFL 1.1、material-color-utilities Apache-2.0。",
-            style = MaterialTheme.typography.labelSmall,
-            fontFamily = FontStore.mixed(400),
-            color = scheme.onSurfaceVariant,
-        )
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Offscreen render preview (render-only paths; never used by production shell)
-// ---------------------------------------------------------------------------
-
-@Composable
-private fun RenderPreviewPage(renderPage: String, dark: Boolean) {
-    when (renderPage) {
-        "nowplaying" -> NowPlayingPage(
-            client = null,
-            connected = true,
-            playback = RenderData.playback,
-            queue = RenderData.queue,
-            lyrics = null,
-            lyricsLoading = false,
-            showLyrics = false,
-            onToggleLyrics = {},
-            onOpenQueue = {},
-            onRetryLyrics = {},
-            onClose = {},
-            loader = null,
-        )
-        "lyrics" -> NowPlayingPage(
-            client = null,
-            connected = true,
-            playback = RenderData.playback,
-            queue = RenderData.queue,
-            lyrics = RenderData.lyrics,
-            lyricsLoading = false,
-            showLyrics = true,
-            onToggleLyrics = {},
-            onOpenQueue = {},
-            onRetryLyrics = {},
-            onClose = {},
-            loader = null,
-        )
-        "queue" -> RenderQueuePreview(dark)
-        else -> RenderShellPreview(renderPage, dark)
-    }
-}
-
-@Composable
-private fun RenderQueuePreview(dark: Boolean) {
-    Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.surfaceContainerLowest) {
-        Box(modifier = Modifier.fillMaxSize()) {
-            Column(modifier = Modifier.padding(32.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    "正在播放 · 队列",
-                    style = MaterialTheme.typography.headlineMediumEmphasized,
-                    fontFamily = FontStore.roboto(700),
-                )
-                Text(
-                    "队列使用官方 ModalBottomSheet 承载，点击曲目经 playback.jump 切换；当前项由 sidecar 返回的 index 指示。",
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontFamily = FontStore.mixed(400),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Surface(
-                modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().widthIn(max = 760.dp),
-                shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                tonalElevation = 3.dp,
-            ) {
-                Column {
-                    Box(modifier = Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 6.dp), contentAlignment = Alignment.Center) {
-                        Surface(
-                            modifier = Modifier.width(36.dp).height(4.dp),
-                            shape = RoundedCornerShape(50),
-                            color = MaterialTheme.colorScheme.outlineVariant,
-                        ) {}
-                    }
-                    QueueSheetContent(
-                        queue = RenderData.queue,
-                        currentVideoId = RenderData.playback.videoId,
-                        loading = false,
-                        error = null,
-                        onRetry = {},
-                        onJump = {},
-                        onClose = {},
-                        loader = null,
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun RenderShellPreview(renderPage: String, dark: Boolean) {
-    val connection = if (renderPage == "error") SidecarConnection.FAILED else SidecarConnection.CONNECTED
-    val selectedDest = when (renderPage) {
-        "home" -> NavDest.Home
-        "explore" -> NavDest.Explore
-        "settings" -> NavDest.Settings
-        else -> NavDest.Library
-    }
-    val motionScheme = MaterialTheme.motionScheme
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val wide = maxWidth >= 900.dp
-        Box(modifier = Modifier.fillMaxSize()) {
-            Column(modifier = Modifier.fillMaxSize()) {
-                TopBar(
-                    query = if (renderPage == "search") "林间电台" else "",
-                    onQueryChange = {},
-                    onSearch = {},
-                    connection = connection,
-                    onHelp = {},
-                )
-                if (renderPage == "error") {
-                    Surface(
-                        color = MaterialTheme.colorScheme.errorContainer,
-                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            SymbolIcon("error", size = 18.dp)
-                            Text(
-                                "后端连接失败。下一步：在设置→后端与连接查看退出码/stderr 日志并重连。",
-                                style = MaterialTheme.typography.bodySmall,
-                                fontFamily = FontStore.mixed(500),
-                                modifier = Modifier.weight(1f),
-                            )
-                            TextButton(onClick = {}) {
-                                Text("查看设置", fontFamily = FontStore.mixed(500))
-                            }
-                        }
-                    }
-                }
-                Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                    if (wide) {
-                        val railState = rememberWideNavigationRailState(WideNavigationRailValue.Expanded)
-                        WideNavigationRail(
-                            state = railState,
-                            modifier = Modifier.fillMaxHeight(),
-                            header = { BrandHeader() },
-                        ) {
-                            NavDest.entries.forEach { d ->
-                                val selected = d == selectedDest
-                                WideNavigationRailItem(
-                                    selected = selected,
-                                    onClick = {},
-                                    icon = { SymbolIcon(d.icon, selected = selected) },
-                                    label = { Text(d.label, fontFamily = FontStore.mixed(500)) },
-                                    railExpanded = true,
-                                )
-                            }
-                        }
-                    }
-                    Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
-                        val cp = if (wide) 24.dp else 12.dp
-                        val bp = if (wide) 132.dp else 188.dp
-                        when (renderPage) {
-                            "main", "library" -> LibraryPage(
-                                client = null,
-                                connection = SidecarConnection.CONNECTED,
-                                authState = "authenticated",
-                                library = RenderData.library,
-                                loading = false,
-                                error = null,
-                                loader = null,
-                                onLogin = {},
-                                onRetry = {},
-                                onOpenDetail = { _, _, _ -> },
-                                onPlayTracks = { _, _ -> },
-                                contentPadding = cp,
-                                bottomPadding = bp,
-                            )
-                            "home" -> {
-                                PageFrame(
-                                    title = "首页",
-                                    subtitle = "真实推荐流 · 来自 YTM browse home",
-                                    contentPadding = cp,
-                                    bottomPadding = bp,
-                                ) {
-                                    SectionsContent(
-                                        page = RenderData.home,
-                                        loader = null,
-                                        contentPadding = cp,
-                                        onOpenDetail = { _, _, _ -> },
-                                        onOpenCategory = { _, _, _ -> },
-                                        onPlayTrack = { _, _, _ -> },
-                                    )
-                                }
-                            }
-                            "explore" -> {
-                                PageFrame(
-                                    title = "探索",
-                                    subtitle = "分类、心情与流派 · 真实 YTM 探索",
-                                    contentPadding = cp,
-                                    bottomPadding = bp,
-                                ) {
-                                    SectionsContent(
-                                        page = RenderData.explore,
-                                        loader = null,
-                                        contentPadding = cp,
-                                        onOpenDetail = { _, _, _ -> },
-                                        onOpenCategory = { _, _, _ -> },
-                                        onPlayTrack = { _, _, _ -> },
-                                    )
-                                }
-                            }
-                            "search" -> SearchPage(
-                                query = "林间电台",
-                                data = RenderData.search,
-                                loading = false,
-                                error = null,
-                                loader = null,
-                                onRetry = {},
-                                onOpenDetail = { _, _, _ -> },
-                                onPlayTracks = { _, _ -> },
-                                contentPadding = cp,
-                                bottomPadding = bp,
-                            )
-                            "detail" -> {
-                                PageFrame(
-                                    title = RenderData.detail.title,
-                                    subtitle = RenderData.detail.subtitle,
-                                    contentPadding = cp,
-                                    bottomPadding = bp,
-                                    leading = { FilledTonalIconButton(onClick = {}) { SymbolIcon("arrow_back") } },
-                                ) {
-                                    DetailContent(
-                                        detail = RenderData.detail,
-                                        loader = null,
-                                        contentPadding = cp,
-                                        onOpenDetail = { _, _, _ -> },
-                                        onPlayTracks = { _, _ -> },
-                                    )
-                                }
-                            }
-                            "settings" -> SettingsPage(
-                                client = null,
-                                connection = SidecarConnection.CONNECTED,
-                                hello = RenderData.hello,
-                                authState = "authenticated",
-                                themeMode = if (dark) ThemeMode.Dark else ThemeMode.Light,
-                                systemDark = dark,
-                                onThemeModeChange = {},
-                                notice = null,
-                                loggingIn = false,
-                                loginMessage = null,
-                                onLogin = {},
-                                onReconnect = {},
-                                contentPadding = cp,
-                                bottomPadding = bp,
-                                previewProxy = RenderData.proxy,
-                            )
-                            "error" -> LibraryPage(
-                                client = null,
-                                connection = SidecarConnection.FAILED,
-                                authState = "anonymous",
-                                library = null,
-                                loading = false,
-                                error = null,
-                                loader = null,
-                                onLogin = {},
-                                onRetry = {},
-                                onOpenDetail = { _, _, _ -> },
-                                onPlayTracks = { _, _ -> },
-                                contentPadding = cp,
-                                bottomPadding = bp,
-                            )
-                            else -> LibraryPage(
-                                client = null,
-                                connection = SidecarConnection.CONNECTED,
-                                authState = "authenticated",
-                                library = RenderData.library,
-                                loading = false,
-                                error = null,
-                                loader = null,
-                                onLogin = {},
-                                onRetry = {},
-                                onOpenDetail = { _, _, _ -> },
-                                onPlayTracks = { _, _ -> },
-                                contentPadding = cp,
-                                bottomPadding = bp,
-                            )
-                        }
-                    }
-                }
-                if (!wide) {
-                    ShortNavigationBar {
-                        NavDest.entries.forEach { d ->
-                            val selected = d == selectedDest
-                            ShortNavigationBarItem(
-                                selected = selected,
-                                onClick = {},
-                                icon = { SymbolIcon(d.icon, selected = selected) },
-                                label = { Text(d.label, fontFamily = FontStore.mixed(500)) },
-                            )
-                        }
-                    }
-                }
-            }
-            FloatingPlaybar(
-                client = null,
-                loader = null,
-                playback = if (renderPage == "error") PlaybackState() else RenderData.playback,
-                onExpand = {},
-                forceConnected = renderPage != "error",
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(
-                        start = if (wide) 20.dp else 10.dp,
-                        end = if (wide) 20.dp else 10.dp,
-                        bottom = if (wide) 20.dp else 86.dp,
-                    )
-                    .widthIn(max = 1040.dp)
-                    .fillMaxWidth()
-                    .height(86.dp),
-            )
-        }
     }
 }
 
@@ -3355,10 +3235,10 @@ private fun formatTime(ms: Long): String {
     return "$m:${s.toString().padStart(2, '0')}"
 }
 
-internal fun friendlyError(prefix: String, e: Throwable): String = when (e) {
-    is SidecarException -> {
-        val msg = e.message ?: ""
-        when {
+internal fun friendlyError(prefix: String, e: Throwable): String {
+    if (e is SidecarException) {
+        val msg = sanitizeLogLine(e.message ?: "").trim()
+        return when {
             msg.contains("下一步") -> "$prefix：$msg"
             e.code == -32002 -> "$prefix：登录已过期。下一步：在设置页重新登录后重试。"
             e.code == -32001 -> "$prefix：尚未登录。下一步：在设置页完成登录。"
@@ -3368,5 +3248,23 @@ internal fun friendlyError(prefix: String, e: Throwable): String = when (e) {
             else -> "$prefix：${msg.ifBlank { "未知错误" }}。下一步：稍后重试或导出诊断日志。"
         }
     }
-    else -> "$prefix：${e.message ?: "未知错误"}。下一步：稍后重试。"
+    val raw = sanitizeLogLine(e.message ?: "").trim()
+    val lower = raw.lowercase()
+    val reason = when {
+        raw.isBlank() -> "未知错误"
+        lower.contains("timeout") || raw.contains("超时") -> "请求超时"
+        lower.contains("connection refused") || lower.contains("failed to connect") ||
+            lower.contains("connectexception") || lower.contains("unreachable") ->
+            "无法连接到服务，请检查网络或代理设置"
+        lower.contains("unknownhost") || lower.contains("name or service not known") ||
+            lower.contains("temporary failure in name resolution") ->
+            "无法解析服务器地址，请检查网络或代理设置"
+        lower.contains("sidecar_disconnected") || lower.contains("sidecar 进程") -> "后端已断开"
+        lower.contains("ssl") || lower.contains("handshake") || lower.contains("certificate") ->
+            "安全连接失败，请检查网络或代理设置"
+        lower.contains("invalid json") || lower.contains("unexpected") && lower.contains("json") ->
+            "返回数据无法解析"
+        else -> raw.take(160)
+    }
+    return "$prefix：$reason。下一步：稍后重试或检查网络/代理。"
 }

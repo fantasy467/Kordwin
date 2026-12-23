@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory=$true)][string]$AppDir,
     [Parameter(Mandatory=$true)][string]$SidecarExe,
     [Parameter(Mandatory=$true)][string]$OutDir,
@@ -37,9 +37,25 @@ Write-Host "APP_IMAGE_HAS_SIDECAR=True APP_IMAGE_HAS_README=$($appList -match 'R
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $fontBytes = -1L
 $iconsListed = 0
+$fixtureMarkers = @('晚风穿过霓虹的街', '晨雾里的车站', '晚风与霓虹', 'kordwin/desktop/RenderData', 'kordwin.desktop.RenderData')
+$fixtureHits = @()
+$prodJarsChecked = 0
 foreach ($jar in Get-ChildItem -Path $AppDir -Recurse -Filter '*.jar' -File) {
+    $prodJarsChecked += 1
     $zip = [System.IO.Compression.ZipFile]::OpenRead($jar.FullName)
     try {
+        $badEntries = $zip.Entries | Where-Object { $_.FullName -match 'RenderData|RenderPreview|RenderRegistration' }
+        if ($badEntries) {
+            throw "render-only classes leaked into packaged jar $($jar.Name): $($badEntries.FullName -join ', ')"
+        }
+        foreach ($entry in $zip.Entries) {
+            if ($entry.Length -gt 5000000) { continue }
+            $entryReader = New-Object System.IO.StreamReader($entry.Open(), [System.Text.Encoding]::UTF8, $true)
+            try { $entryText = $entryReader.ReadToEnd() } finally { $entryReader.Dispose() }
+            foreach ($marker in $fixtureMarkers) {
+                if ($entryText.Contains($marker)) { $fixtureHits += "$($jar.Name)!$($entry.FullName):$marker" }
+            }
+        }
         $fontEntry = $zip.Entries | Where-Object { $_.FullName -eq 'fonts/MaterialSymbolsOutlined.ttf' } | Select-Object -First 1
         if ($null -ne $fontEntry) {
             $fontBytes = $fontEntry.Length
@@ -52,6 +68,8 @@ foreach ($jar in Get-ChildItem -Path $AppDir -Recurse -Filter '*.jar' -File) {
         $zip.Dispose()
     }
 }
+if ($fixtureHits.Count -gt 0) { throw "demo fixture lyrics/strings leaked into packaged jars: $($fixtureHits -join '; ')" }
+Write-Host "PROD_JAR_RENDER_PURITY=PASS jars=$prodJarsChecked RenderData_absent=True fixture_hits=0"
 if ($fontBytes -lt 0) { throw "fonts/MaterialSymbolsOutlined.ttf missing from packaged app jars" }
 if ($fontBytes -gt 1500000) { throw "subset font too large: $fontBytes > 1500000" }
 if ($iconsListed -lt 60) { throw "icons-used.txt too small/empty: $iconsListed" }
@@ -66,11 +84,11 @@ Write-Host "FONT_BUNDLED_BYTES=$fontBytes ICONS_LISTED=$iconsListed FONT_VERIFY=
 $msi = Get-ChildItem "desktop/build/compose/binaries" -Recurse -Filter '*.msi' -ErrorAction SilentlyContinue | Select-Object -First 1
 $instBuilt = Get-ChildItem "desktop/build/compose/binaries" -Recurse -Filter 'Kordwin-0.*.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($null -eq $instBuilt) { throw "jpackage installer EXE not found under desktop/build/compose/binaries" }
-$setupOut = Join-Path $OutDir 'kordwin-cmp-r2b-setup.exe'
+$setupOut = Join-Path $OutDir 'kordwin-cmp-r3-setup.exe'
 Copy-Item -Force $instBuilt.FullName $setupOut
 $msiOut = $null
 if ($msi) {
-    $msiOut = Join-Path $OutDir 'kordwin-cmp-r2b.msi'
+    $msiOut = Join-Path $OutDir 'kordwin-cmp-r3.msi'
     Copy-Item -Force $msi.FullName $msiOut
 }
 
@@ -116,7 +134,7 @@ if ($msi) {
     if ($msiProc.ExitCode -ne 0 -and $msiProc.ExitCode -ne 3010) { throw "msiexec /a failed exit=$($msiProc.ExitCode)" }
 }
 
-$zip = Join-Path $OutDir 'kordwin-cmp-r2b-win.zip'
+$zip = Join-Path $OutDir 'kordwin-cmp-r3-win.zip'
 if (Test-Path $zip) { Remove-Item -Force $zip }
 Compress-Archive -Path (Join-Path $AppDir '*') -DestinationPath $zip -CompressionLevel Optimal
 
@@ -134,16 +152,27 @@ if ((Get-Item $setupOut).Length -gt 95000000) { throw "setup exe exceeds 95MB ta
 Write-Host "SIZE_TARGETS=PASS app_image<=220MB zip<=95MB setup<=95MB"
 
 # Offscreen Compose renders (light/dark x 100/125/150/200% density overrides; NOT OS scaling)
-$renderDir = Join-Path $Reports 'render'
-& $exe --render-dir $renderDir | Out-Host
+$renderDir = [System.IO.Path]::GetFullPath((Join-Path $Reports 'render'))
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+Push-Location $repoRoot
+try {
+    & gradle -p desktop renderOffscreen --no-daemon "--args=--render-dir $renderDir" | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "renderOffscreen failed exit=$LASTEXITCODE" }
+} finally {
+    Pop-Location
+}
 $renderFiles = Get-ChildItem $renderDir -Filter *.png -ErrorAction SilentlyContinue
 $renderCount = ($renderFiles | Measure-Object).Count
 Write-Host "RENDER_COUNT=$renderCount"
-if ($renderCount -lt 20) { throw "expected >=20 offscreen renders, got $renderCount" }
+if ($renderCount -lt 36) { throw "expected >=36 offscreen renders, got $renderCount" }
 $requiredRenders = @(
     'kordwin-main-light-100pct.png', 'kordwin-main-dark-100pct.png',
-    'kordwin-main-light-125pct.png', 'kordwin-main-dark-150pct.png',
+    'kordwin-main-light-125pct.png', 'kordwin-main-dark-125pct.png',
+    'kordwin-main-light-150pct.png', 'kordwin-main-dark-150pct.png',
     'kordwin-main-light-200pct.png', 'kordwin-main-dark-200pct.png',
+    'kordwin-theme-light-100pct.png', 'kordwin-theme-dark-100pct.png',
+    'kordwin-theme-light-125pct.png', 'kordwin-theme-dark-125pct.png',
+    'kordwin-theme-light-150pct.png', 'kordwin-theme-dark-150pct.png',
     'kordwin-theme-light-200pct.png', 'kordwin-theme-dark-200pct.png',
     'kordwin-home-light-100pct.png', 'kordwin-home-dark-100pct.png',
     'kordwin-library-light-100pct.png', 'kordwin-library-dark-100pct.png',
@@ -174,8 +203,8 @@ function Assert-SmokeLogs([string]$dd, [string]$label, [bool]$expectLegacy) {
     $errText = if (Test-Path $errLog) { Get-Content $errLog -Raw } else { "" }
     $helloOk = $cmpText -match 'hello ok'
     $started = $kText -match 'kordwin-sidecar starting'
-    $stage = $kText -match 'stage=P8-R2b'
-    $cmpStage = $cmpText -match 'stage=P8-R2b'
+    $stage = $kText -match 'stage=P8-R3'
+    $cmpStage = $cmpText -match 'stage=P8-R3'
     $panic = $errText -match '(?i)panic|thread .* panicked'
     $lockLine = $kText -match 'old_egui_lock_present=true \(ignored for cmp sidecar\)'
     $lockFalse = $kText -match 'old_egui_lock_present=false \(ignored for cmp sidecar\)'
@@ -183,8 +212,8 @@ function Assert-SmokeLogs([string]$dd, [string]$label, [bool]$expectLegacy) {
     Write-Host "SMOKE_${label}_HELLO=$helloOk SIDECAR_STARTED=$started STAGE=$stage CMP_STAGE=$cmpStage PANIC=$panic OLD_LOCK_TRUE=$lockLine OLD_LOCK_FALSE=$lockFalse SENSITIVE_IN_CMP_LOG=$sensitive"
     if (-not $helloOk) { throw "[$label] cmp-ui.log missing 'hello ok'" }
     if (-not $started) { throw "[$label] kordwin.log missing 'kordwin-sidecar starting'" }
-    if (-not $stage) { throw "[$label] kordwin.log stage=P8-R2b missing" }
-    if (-not $cmpStage) { throw "[$label] cmp-ui.log stage=P8-R2b missing" }
+    if (-not $stage) { throw "[$label] kordwin.log stage=P8-R3 missing" }
+    if (-not $cmpStage) { throw "[$label] cmp-ui.log stage=P8-R3 missing" }
     if ($panic) { throw "[$label] sidecar-stderr.log contains panic" }
     if ($expectLegacy -and -not $lockLine) { throw "[$label] expected old_egui_lock_present=true" }
     if ($sensitive) { throw "[$label] cmp-ui.log contains sensitive-looking text" }

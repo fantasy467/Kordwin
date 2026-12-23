@@ -5,6 +5,10 @@
 
 package kordwin.desktop
 
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.LocalContentColor
@@ -118,12 +122,16 @@ fun SymbolIcon(
     selected: Boolean = false,
     size: Dp = 24.dp,
     tint: Color = LocalContentColor.current,
+    contentDescription: String? = null,
 ) {
     val family = remember(selected) { FontStore.symbols(fill = if (selected) 1f else 0f) }
     val glyph = remember(name) {
         ICON_CODEPOINTS[name]?.let { String(Character.toChars(it)) } ?: name
     }
-    Box(modifier = modifier.size(size), contentAlignment = Alignment.Center) {
+    val a11y = Modifier.clearAndSetSemantics {
+        if (!contentDescription.isNullOrBlank()) this.contentDescription = contentDescription
+    }
+    Box(modifier = modifier.then(a11y).size(size), contentAlignment = Alignment.Center) {
         Text(
             text = glyph,
             fontFamily = family,

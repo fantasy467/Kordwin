@@ -33,6 +33,36 @@ tasks.test {
     useJUnitPlatform()
 }
 
+// P8-R3: render-only fixtures and preview composables live in a separate source
+// set. They are not part of the production jar or packaged runtime classpath;
+// only dev `run` and the `renderOffscreen` task opt into this classpath.
+val renderSourceSet = sourceSets.create("render") {
+    kotlin.srcDir("src/render/kotlin")
+}
+configurations.named("renderImplementation") {
+    extendsFrom(configurations.getByName("implementation"))
+}
+dependencies {
+    "renderImplementation"(sourceSets.main.get().output)
+}
+tasks.register<JavaExec>("renderOffscreen") {
+    group = "verification"
+    description = "Render offscreen PNG previews with render-only fixtures"
+    dependsOn(tasks.named("renderClasses"))
+    classpath = renderSourceSet.runtimeClasspath
+    mainClass.set("kordwin.desktop.MainKt")
+    jvmArgs("-Dfile.encoding=UTF-8", "-Xmx512m", "-Dkordwin.render.registration=kordwin.desktop.RenderRegistration")
+    args = listOf("--render-dir", layout.projectDirectory.dir("build/render").asFile.absolutePath)
+}
+gradle.projectsEvaluated {
+    tasks.findByName("run")?.let { t ->
+        if (t is JavaExec) {
+            t.classpath = renderSourceSet.runtimeClasspath
+            t.jvmArgs("-Dkordwin.render.registration=kordwin.desktop.RenderRegistration")
+        }
+    }
+}
+
 compose.desktop {
     application {
         mainClass = "kordwin.desktop.MainKt"

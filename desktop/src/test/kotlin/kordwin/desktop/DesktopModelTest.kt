@@ -4,8 +4,12 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.io.File
+import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.nio.file.Path
 import kotlin.test.Test
+import kotlin.test.assertContains
+import kotlin.test.assertFailsWith
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
@@ -88,12 +92,12 @@ class DesktopModelTest {
         assertEquals(3, ps.queueLen)
 
         val hello = """
-        {"protocol_version":"1.0","app_version":"0.1.0","stage":"P8-R2b","build_id":"abc1234","data_dir":"/tmp/k",
+        {"protocol_version":"1.0","app_version":"0.1.0","stage":"P8-R3","build_id":"abc1234","data_dir":"/tmp/k",
          "logs":{"kordwin":"/tmp/k/logs/kordwin.log","bridge":"/tmp/k/logs/bridge.log"},"capabilities":["auth","library","playback"]}
         """.trimIndent()
         val h = JsonCodec.parseHello(JsonCodec.json.parseToJsonElement(hello) as JsonObject)
         assertEquals("1.0", h.protocolVersion)
-        assertEquals("P8-R2b", h.stage)
+        assertEquals("P8-R3", h.stage)
         assertEquals("abc1234", h.buildId)
         assertTrue(h.capabilities.contains("playback"))
     }
@@ -316,5 +320,155 @@ class DesktopModelTest {
         Files.deleteIfExists(outside)
         Files.deleteIfExists(root)
         assertNotNull(sidecarFileName())
+    }
+
+    @Test
+    fun shortcutRoutingRespectsTextInputAndOverlayPriority() {
+        val none = OverlayLayer.None
+        assertEquals(ShortcutAction.FocusSearch, resolveShortcut(ShortcutKey.K, true, false, FocusKind.OtherText, OverlayLayer.HelpDialog))
+        assertEquals(ShortcutAction.None, resolveShortcut(ShortcutKey.SPACE, false, false, FocusKind.Search, none))
+        assertEquals(ShortcutAction.None, resolveShortcut(ShortcutKey.SPACE, false, false, FocusKind.OtherText, none))
+        assertEquals(ShortcutAction.PlayPause, resolveShortcut(ShortcutKey.SPACE, false, false, FocusKind.None, none))
+        assertEquals(ShortcutAction.PlayPause, resolveShortcut(ShortcutKey.SPACE, false, false, FocusKind.None, OverlayLayer.NowPlaying))
+        assertEquals(ShortcutAction.None, resolveShortcut(ShortcutKey.SPACE, false, false, FocusKind.None, OverlayLayer.HelpDialog))
+        assertEquals(ShortcutAction.ShowHelp, resolveShortcut(ShortcutKey.SLASH, false, true, FocusKind.None, none))
+        assertEquals(ShortcutAction.None, resolveShortcut(ShortcutKey.SLASH, false, true, FocusKind.Search, none))
+        assertEquals(ShortcutAction.None, resolveShortcut(ShortcutKey.SLASH, false, true, FocusKind.None, OverlayLayer.QueueSheet))
+        assertEquals(ShortcutAction.Previous, resolveShortcut(ShortcutKey.LEFT, true, false, FocusKind.None, none))
+        assertEquals(ShortcutAction.Next, resolveShortcut(ShortcutKey.RIGHT, true, false, FocusKind.None, none))
+        assertEquals(ShortcutAction.Mute, resolveShortcut(ShortcutKey.M, true, false, FocusKind.None, none))
+        assertEquals(ShortcutAction.None, resolveShortcut(ShortcutKey.LEFT, true, false, FocusKind.OtherText, none))
+        assertEquals(ShortcutAction.None, resolveShortcut(ShortcutKey.M, true, false, FocusKind.Search, none))
+        assertEquals(ShortcutAction.CloseOverlay(OverlayLayer.HelpDialog), resolveShortcut(ShortcutKey.ESCAPE, false, false, FocusKind.None, OverlayLayer.HelpDialog))
+        assertEquals(ShortcutAction.CloseOverlay(OverlayLayer.SettingsDialog), resolveShortcut(ShortcutKey.ESCAPE, false, false, FocusKind.OtherText, OverlayLayer.SettingsDialog))
+        assertEquals(ShortcutAction.CloseOverlay(OverlayLayer.QueueSheet), resolveShortcut(ShortcutKey.ESCAPE, false, false, FocusKind.None, OverlayLayer.QueueSheet))
+        assertEquals(ShortcutAction.CloseOverlay(OverlayLayer.NowPlaying), resolveShortcut(ShortcutKey.ESCAPE, false, false, FocusKind.None, OverlayLayer.NowPlaying))
+        assertEquals(ShortcutAction.ClearSearchAndBlur, resolveShortcut(ShortcutKey.ESCAPE, false, false, FocusKind.Search, none))
+        assertEquals(ShortcutAction.BlurText, resolveShortcut(ShortcutKey.ESCAPE, false, false, FocusKind.OtherText, none))
+        assertEquals(OverlayLayer.HelpDialog, activeOverlay(true, true, true, true))
+        assertEquals(OverlayLayer.SettingsDialog, activeOverlay(true, true, true, false))
+        assertEquals(OverlayLayer.QueueSheet, activeOverlay(true, true, false, false))
+        assertEquals(OverlayLayer.NowPlaying, activeOverlay(true, false, false, false))
+        assertEquals(OverlayLayer.None, activeOverlay(false, false, false, false))
+
+        val ids = shortcutHelpRows.map { it.id }
+        assertEquals(ShortcutId.entries.toList(), ids, "shortcut help rows must cover every action exactly once")
+        assertEquals(7, shortcutHelpRows.size)
+        assertEquals("Ctrl+K", shortcutKeysFor(ShortcutAction.FocusSearch))
+        assertEquals("Esc", shortcutKeysFor(ShortcutAction.CloseOverlay(OverlayLayer.NowPlaying)))
+        assertEquals("Space", shortcutKeysFor(ShortcutAction.PlayPause))
+        assertEquals("Ctrl+←", shortcutKeysFor(ShortcutAction.Previous))
+        assertEquals("Ctrl+→", shortcutKeysFor(ShortcutAction.Next))
+        assertEquals("Ctrl+M", shortcutKeysFor(ShortcutAction.Mute))
+        assertEquals("?", shortcutKeysFor(ShortcutAction.ShowHelp))
+        println("KOTLIN_SHORTCUTS cases=20 help_rows=${shortcutHelpRows.size} PASS")
+    }
+
+    @Test
+    fun windowGeometryClampsForMultiMonitorAndMinSize() {
+        val screens = listOf(
+            ScreenBounds(0, 0, 1920, 1080),
+            ScreenBounds(1920, 0, 1280, 1024),
+        )
+        val fresh = clampWindowGeometry(null, screens)
+        assertEquals(WindowGeometry(320, 140, 1280, 800), fresh)
+
+        val offscreen = clampWindowGeometry(WindowGeometry(9000, 9000, 1280, 800), screens)
+        assertTrue(offscreen.x in 1920..1920 && offscreen.y in 0..224, "offscreen=$offscreen")
+        assertEquals(1280, offscreen.width)
+        assertEquals(800, offscreen.height)
+
+        val onSecond = clampWindowGeometry(WindowGeometry(2200, 100, 1000, 700), screens)
+        assertEquals(WindowGeometry(2200, 100, 1000, 700), onSecond)
+
+        val tooSmall = clampWindowGeometry(WindowGeometry(100, 100, 300, 200), screens)
+        assertEquals(WindowGeometry(100, 100, MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT), tooSmall)
+
+        val huge = clampWindowGeometry(WindowGeometry(100, 100, 4000, 3000), screens)
+        assertEquals(WindowGeometry(0, 0, 1920, 1080), huge)
+
+        val negative = clampWindowGeometry(WindowGeometry(-800, -500, 1000, 700), screens)
+        assertTrue(negative.x >= 0 && negative.y >= 0, "negative=$negative")
+        assertEquals(1000, negative.width)
+        assertEquals(700, negative.height)
+
+        val unknownScreen = clampWindowGeometry(WindowGeometry(50, 50, 1000, 700), emptyList())
+        assertEquals(WindowGeometry(50, 50, 1000, 700), unknownScreen)
+        println("KOTLIN_WINDOW_CLAMP screens=2 min=${MIN_WINDOW_WIDTH}x${MIN_WINDOW_HEIGHT} PASS")
+    }
+
+    @Test
+    fun logRotationCapsSizeAndRedactsSecrets() {
+        val dir = Files.createTempDirectory("kordwin-log-rotate")
+        try {
+            val log = dir.resolve("logs/cmp-ui.log")
+            for (i in 1..40) {
+                appendLogLine(log, "line $i " + "x".repeat(24), maxBytes = 200, backups = 1)
+            }
+            val backup = backupLogPath(log, 1)
+            assertTrue(Files.exists(log), "current log missing")
+            assertTrue(Files.exists(backup), "rotated backup missing")
+            assertTrue(Files.size(log) <= 200, "current log exceeded cap: ${Files.size(log)}")
+            assertTrue(Files.size(backup) <= 200, "backup exceeded cap: ${Files.size(backup)}")
+            val joined = Files.readString(log) + Files.readString(backup)
+            assertContains(joined, "line 40")
+
+            appendLogLine(log, "Cookie: SID=test_secret_value", maxBytes = 200, backups = 1)
+            val redacted = Files.readString(log)
+            assertFalse(redacted.contains("test_secret_value"))
+            assertTrue(redacted.contains("<redacted: sensitive line>"))
+
+            val missing = dir.resolve("missing/none.log")
+            assertFalse(rotateLogIfNeeded(missing, 10, 1))
+            val dirAsFile = Files.createDirectory(dir.resolve("dir-as-log"))
+            assertFalse(appendLogLine(dirAsFile, "should not throw"))
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+        println("KOTLIN_LOG_ROTATION cap=200 backups=1 redacted=true PASS")
+    }
+
+    @Test
+    fun searchStaleResponseAndCoverCooldown() {
+        assertTrue(shouldApplySearchResult(2, 2, "林间", " 林间 "))
+        assertFalse(shouldApplySearchResult(1, 2, "林间", "林间"), "older request seq must be dropped")
+        assertFalse(shouldApplySearchResult(2, 2, "林间", "海岸"), "typed query changed while request in flight")
+        assertTrue(SEARCH_DEBOUNCE_MS in 250L..350L)
+        assertTrue(coverRetryAllowed(null, 1000L))
+        assertFalse(coverRetryAllowed(1000L, 5000L))
+        assertTrue(coverRetryAllowed(1000L, 1000L + COVER_FAILURE_COOLDOWN_MS))
+        println("KOTLIN_SEARCH_COVER stale_drop=true debounce=${SEARCH_DEBOUNCE_MS}ms cover_cooldown=${COVER_FAILURE_COOLDOWN_MS}ms PASS")
+    }
+
+    @Test
+    fun errorsAreReadableAndCrashLogIsSanitized() {
+        val net = friendlyError("搜索失败", RuntimeException("Failed to connect https://example.test/path?q=secret_value&token=abc"))
+        assertContains(net, "搜索失败")
+        assertContains(net, "下一步")
+        assertFalse(net.contains("https://"), "raw URL leaked: $net")
+        assertFalse(net.contains("secret_value"), "query leaked: $net")
+        val timeout = friendlyError("加载失败", RuntimeException("timeout:search.query"))
+        assertContains(timeout, "请求超时")
+        val refused = friendlyError("加载失败", RuntimeException("Connection refused: connect"))
+        assertContains(refused, "无法连接到服务")
+        val expired = friendlyError("曲库加载失败", SidecarException(-32002, "expired"))
+        assertContains(expired, "登录已过期")
+
+        val crash = formatCrashLogLine("AWT-EventQueue-0", IllegalStateException("boom https://secret.test/?q=abc Cookie: SID=fake_secret"))
+        assertContains(crash, "UNCAUGHT")
+        assertContains(crash, "IllegalStateException")
+        assertFalse(crash.contains("fake_secret"))
+        assertFalse(crash.contains("https://"))
+        assertFalse(crash.contains("\n"))
+        println("KOTLIN_ERROR_SANITIZE url=false query=false crash_redacted=true PASS")
+    }
+
+    @Test
+    fun productionClasspathHasNoRenderData() {
+        val error = assertFailsWith<ClassNotFoundException> {
+            Class.forName("kordwin.desktop.RenderData")
+        }
+        assertTrue(error.message.orEmpty().contains("RenderData"))
+        println("KOTLIN_RENDER_PURITY RenderData_absent=true PASS")
     }
 }

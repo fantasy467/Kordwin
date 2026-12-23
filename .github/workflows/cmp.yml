@@ -93,7 +93,7 @@ jobs:
           HITS=$(strings -a "$EXE" | grep -Eic '本地登录 fixture|fixture_value|bridge-fixture|MockBackend::demo|dev-login-fixture' || true)
           echo "fixture_hits=$HITS"
           test "$HITS" = "0"
-          strings -a "$EXE" | grep -q "P8-R2b"
+          strings -a "$EXE" | grep -q "P8-R3"
           echo "head=$(git rev-parse --short=7 HEAD)"
 
       - name: Upload Windows sidecar
@@ -130,7 +130,30 @@ jobs:
       - name: Kotlin tests and release distributable (AOT ON)
         shell: pwsh
         run: |
-          gradle -p desktop test createReleaseDistributable packageReleaseMsi packageReleaseExe --no-daemon --stacktrace
+          gradle -p desktop test jar createReleaseDistributable packageReleaseMsi packageReleaseExe --no-daemon --stacktrace
+
+      - name: Verify production jar excludes render fixtures
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $jar = Get-ChildItem "desktop/build/libs" -Filter 'kordwin-desktop-*.jar' -File | Select-Object -First 1
+          if ($null -eq $jar) { throw "production jar not found under desktop/build/libs" }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($jar.FullName)
+          try {
+            $bad = @($zip.Entries | Where-Object { $_.FullName -match 'RenderData|RenderPreview|RenderRegistration' })
+            if ($bad.Count -gt 0) { throw "render-only classes in production jar: $($bad.FullName -join ', ')" }
+            $markers = @('晚风穿过霓虹的街', '晨雾里的车站', '晚风与霓虹', 'kordwin/desktop/RenderData', 'kordwin.desktop.RenderData')
+            $hits = @()
+            foreach ($e in $zip.Entries) {
+              if ($e.Length -gt 5000000) { continue }
+              $sr = New-Object System.IO.StreamReader($e.Open(), [System.Text.Encoding]::UTF8, $true)
+              try { $txt = $sr.ReadToEnd() } finally { $sr.Dispose() }
+              foreach ($m in $markers) { if ($txt.Contains($m)) { $hits += "$($e.FullName):$m" } }
+            }
+            if ($hits.Count -gt 0) { throw "demo fixture strings in production jar: $($hits -join '; ')" }
+            Write-Host "PROD_JAR_RENDER_PURITY=PASS jar=$($jar.Name) entries=$($zip.Entries.Count)"
+          } finally { $zip.Dispose() }
 
       - name: Package portable zip, render screenshots, measure cold start and memory
         shell: pwsh
@@ -143,28 +166,28 @@ jobs:
           $sidecar = (Resolve-Path "desktop/sidecar-dist/kordwin-sidecar.exe").Path
           powershell -ExecutionPolicy Bypass -File "desktop/scripts/ci-package.ps1" -AppDir $appDir.FullName -SidecarExe $sidecar -OutDir "out" -Reports $reports
 
-      - name: Upload CMP R2b portable package (~96MB)
+      - name: Upload CMP R3 portable package (~96MB)
         uses: actions/upload-artifact@v4
         with:
-          name: kordwin-cmp-r2b-portable
+          name: kordwin-cmp-r3-portable
           retention-days: 14
-          path: out/kordwin-cmp-r2b-win.zip
+          path: out/kordwin-cmp-r3-win.zip
           if-no-files-found: error
 
-      - name: Upload CMP R2b installer (~95MB)
+      - name: Upload CMP R3 installer (~95MB)
         uses: actions/upload-artifact@v4
         with:
-          name: kordwin-cmp-r2b-installer
+          name: kordwin-cmp-r3-installer
           retention-days: 14
           path: |
-            out/kordwin-cmp-r2b-setup.exe
-            out/kordwin-cmp-r2b.msi
+            out/kordwin-cmp-r3-setup.exe
+            out/kordwin-cmp-r3.msi
           if-no-files-found: error
 
-      - name: Upload CMP R2b measurements and renders
+      - name: Upload CMP R3 measurements and renders
         uses: actions/upload-artifact@v4
         with:
-          name: kordwin-cmp-r2b-reports
+          name: kordwin-cmp-r3-reports
           retention-days: 14
           path: desktop/build/reports-cmp
           if-no-files-found: error

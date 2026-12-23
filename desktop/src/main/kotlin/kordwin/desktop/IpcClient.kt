@@ -178,7 +178,8 @@ fun sanitizeLogLine(line: String): String {
     if (sensitive.any { lower.contains(it) }) return "<redacted: sensitive line>"
     return line
         .replace(Regex("""[a-zA-Z][a-zA-Z0-9+.-]*://\S+"""), "<redacted-url>")
-        .replace(Regex("""(?i)(proxy_addr|proxy_url|proxy_host|proxy_port)\s*[=:]\s*\S+"""), "<redacted-proxy>")
+        .replace(Regex("""(?i)(proxy(?:_addr|_url|_host|_port)?|socks5_host|socks5_port)\s*[=:]\s*\S+"""), "<redacted-proxy>")
+        .replace(Regex("""(?i)(Cookie|SAPISID|SID|HSID|SSID|APISID)\s*[=:]\s*[^;\s,]+"""), "<redacted-credential>")
 }
 
 class SidecarClient(
@@ -243,8 +244,8 @@ class SidecarClient(
             runCatching {
                 Files.createDirectories(logsDir)
                 val ts = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS").format(Date())
-                val safe = message.replace('\n', ' ').replace('\r', ' ')
-                cmpLogPath.toFile().appendText("$ts [$level] $safe\n", StandardCharsets.UTF_8)
+                val safe = sanitizeLogLine(message.replace('\n', ' ').replace('\r', ' '))
+                appendLogLine(cmpLogPath, "$ts [$level] $safe")
             }
         }
     }
@@ -282,17 +283,18 @@ class SidecarClient(
         exePath.value = exe.toAbsolutePath().toString()
         return try {
             Files.createDirectories(logsDir)
+            rotateLogIfNeeded(stderrLogPath)
             stderrLog = stderrLogPath.toFile()
             stderrStartOffset = if (stderrLog!!.isFile) stderrLog!!.length() else 0L
             val pb = ProcessBuilder(exe.toAbsolutePath().toString(), "--data-dir", dataDir.toAbsolutePath().toString())
             pb.environment()["KORDWIN_DATA_DIR"] = dataDir.toAbsolutePath().toString()
-            pb.redirectError(ProcessBuilder.Redirect.appendTo(stderrLog))
             uiLog("INFO", "spawning sidecar exe=${exe.toAbsolutePath()} data_dir=${dataDir.toAbsolutePath()} stderr_log=$stderrLogPath restart=$isRestart")
             val p = pb.start()
             process = p
             job.assign(p)
             uiLog("INFO", "spawned pid=${p.pid()} job_object=${job.active}")
             writer = BufferedWriter(OutputStreamWriter(p.outputStream, StandardCharsets.UTF_8))
+            Thread({ pumpStderr(p) }, "kordwin-sidecar-stderr").apply { isDaemon = true }.start()
             Thread({ readLoop(p) }, "kordwin-sidecar-stdout").apply { isDaemon = true }.start()
             val helloRes = callRaw("app.hello", buildJsonObject { }, 10_000)
             val info = JsonCodec.parseHello(helloRes)
@@ -317,11 +319,16 @@ class SidecarClient(
                 lastExitCode.value = code
                 val tail = readStderrTail()
                 stderrTail.value = tail
+                val rawReason = sanitizeLogLine(e.message ?: "").trim()
+                val lowerReason = rawReason.lowercase()
                 val reason = when {
-                    e.message?.contains("timeout:app.hello") == true -> "app.hello 握手超时（10 秒）"
+                    rawReason.contains("timeout:app.hello") -> "app.hello 握手超时（10 秒）"
                     code != null -> "sidecar 进程提前退出（退出码 $code）"
-                    e.message?.contains("sidecar_disconnected") == true -> "sidecar 进程已退出"
-                    else -> e.message ?: "未知错误"
+                    rawReason.contains("sidecar_disconnected") -> "sidecar 进程已退出"
+                    lowerReason.contains("connection refused") || lowerReason.contains("failed to connect") -> "无法连接到本地服务"
+                    lowerReason.contains("unknownhost") || lowerReason.contains("name or service not known") -> "无法解析服务器地址，请检查网络或代理"
+                    rawReason.isBlank() -> "未知错误"
+                    else -> rawReason.take(160)
                 }
                 val detail = buildString {
                     append("启动失败：$reason · 退出码=${code ?: "—"} · 日志=$cmpLogPath")
@@ -335,6 +342,19 @@ class SidecarClient(
             }
             killCurrent()
             false
+        }
+    }
+
+    private fun pumpStderr(p: Process) {
+        try {
+            BufferedReader(InputStreamReader(p.errorStream, StandardCharsets.UTF_8)).use { reader ->
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    if (line.isBlank()) continue
+                    appendLogLine(stderrLogPath, line) { stderrStartOffset = 0L }
+                }
+            }
+        } catch (_: Exception) {
         }
     }
 

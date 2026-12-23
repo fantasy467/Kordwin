@@ -8,15 +8,22 @@ package kordwin.desktop
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
+import androidx.compose.ui.window.WindowPlacement
+import androidx.compose.ui.window.WindowPosition
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import kotlinx.coroutines.delay
+import java.awt.Dimension
+import java.awt.GraphicsEnvironment
 import java.io.File
 import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicBoolean
@@ -84,7 +91,22 @@ private fun diag(cfg: DesktopConfig, line: String) {
 }
 
 @OptIn(ExperimentalComposeUiApi::class)
-private fun renderOffscreen(outDir: File, cfg: DesktopConfig) {
+private fun installRenderPreview(): Boolean {
+    if (RenderHooks.preview != null) return true
+    val registration = System.getProperty("kordwin.render.registration") ?: return false
+    return runCatching {
+        val cls = Class.forName(registration)
+        cls.getMethod("install").invoke(null)
+        RenderHooks.preview != null
+    }.getOrDefault(false)
+}
+
+@OptIn(ExperimentalComposeUiApi::class)
+private fun renderOffscreen(outDir: File, cfg: DesktopConfig): Boolean {
+    if (!installRenderPreview()) {
+        System.err.println("RENDER_PREVIEW_UNAVAILABLE: production runtime has no render fixtures; use Gradle task renderOffscreen (render source set) or dev run.")
+        return false
+    }
     outDir.mkdirs()
     val allScales = listOf(1.0f, 1.25f, 1.5f, 2.0f)
     val multiScalePages = setOf("main", "theme")
@@ -117,6 +139,7 @@ private fun renderOffscreen(outDir: File, cfg: DesktopConfig) {
             }
         }
     }
+    return true
 }
 
 private fun captureWindow(win: java.awt.Window, out: File) {
@@ -129,12 +152,23 @@ private fun captureWindow(win: java.awt.Window, out: File) {
     println("WINDOW_CAPTURE path=${out.absolutePath} bounds=${bounds.width}x${bounds.height}")
 }
 
+private fun displayScaleFactor(): Float = runCatching {
+    val device = GraphicsEnvironment.getLocalGraphicsEnvironment().defaultScreenDevice
+    device.defaultConfiguration.defaultTransform.scaleX.toFloat().coerceAtLeast(0.5f)
+}.getOrDefault(1f)
+
+private fun screenBounds(): List<ScreenBounds> = runCatching {
+    GraphicsEnvironment.getLocalGraphicsEnvironment().screenDevices
+        .map { it.defaultConfiguration.bounds }
+        .map { ScreenBounds(it.x, it.y, it.width, it.height) }
+}.getOrDefault(emptyList())
+
 fun main(args: Array<String>) {
     val cfg = parseConfig(args)
     if (cfg.windowsCapture != null) System.setProperty("skiko.renderApi", "SOFTWARE")
     diag(cfg, "DIAG_MAIN args=${args.joinToString(" ")} page=${cfg.page} theme=${cfg.theme} smoke=${cfg.smoke}")
     if (cfg.renderDir != null) {
-        renderOffscreen(File(cfg.renderDir), cfg)
+        if (!renderOffscreen(File(cfg.renderDir), cfg)) kotlin.system.exitProcess(2)
         println("RENDER_DONE dir=${cfg.renderDir}")
         return
     }
@@ -142,9 +176,38 @@ fun main(args: Array<String>) {
     val sidecarOverride = cfg.sidecar?.let { Path.of(it) }
     val exe = locateSidecar(sidecarOverride)
     diag(cfg, "DIAG_SIDECAR path=${exe?.toAbsolutePath() ?: "missing"} data_dir=${dataDir.toAbsolutePath()}")
+    UiCrashHandler.install(dataDir.resolve("logs").resolve("cmp-ui.log"))
     var clientRef: SidecarClient? = null
     application {
-        val windowState = rememberWindowState(width = cfg.windowWidth.dp, height = cfg.windowHeight.dp)
+        val savedWindow = remember { UiPrefs.loadWindowState() }
+        val screens = remember { screenBounds() }
+        val scale = remember { displayScaleFactor() }
+        val initialWindow = remember {
+            val clamped = clampWindowGeometry(savedWindow?.geometry, screens)
+            if (savedWindow == null && cfg.windowWidth != DEFAULT_WINDOW_WIDTH || savedWindow == null && cfg.windowHeight != DEFAULT_WINDOW_HEIGHT) {
+                WindowGeometry(clamped.x, clamped.y, cfg.windowWidth.coerceAtLeast(MIN_WINDOW_WIDTH), cfg.windowHeight.coerceAtLeast(MIN_WINDOW_HEIGHT))
+            } else clamped
+        }
+        val initialMaximized = savedWindow?.maximized == true
+        val windowState = rememberWindowState(
+            position = WindowPosition((initialWindow.x / scale).dp, (initialWindow.y / scale).dp),
+            width = (initialWindow.width / scale).dp,
+            height = (initialWindow.height / scale).dp,
+        )
+        var windowRef by remember { mutableStateOf<java.awt.Window?>(null) }
+        var lastNormalGeometry by remember { mutableStateOf(initialWindow) }
+        fun persistWindowState() {
+            val maximized = windowState.placement == WindowPlacement.Maximized ||
+                windowState.placement == WindowPlacement.Fullscreen
+            val win = windowRef
+            val geometry = if (!maximized && !windowState.isMinimized && win != null) {
+                val b = win.bounds
+                if (b.width >= MIN_WINDOW_WIDTH && b.height >= MIN_WINDOW_HEIGHT) {
+                    WindowGeometry(b.x, b.y, b.width, b.height).also { lastNormalGeometry = it }
+                } else lastNormalGeometry
+            } else lastNormalGeometry
+            UiPrefs.saveWindowState(SavedWindowState(geometry, maximized))
+        }
         val client = remember {
             if (exe == null) null else SidecarClient(dataDir, sidecarOverride)
         }
@@ -154,6 +217,7 @@ fun main(args: Array<String>) {
         }
         Window(
             onCloseRequest = {
+                persistWindowState()
                 client?.close()
                 exitApplication()
             },
@@ -161,7 +225,10 @@ fun main(args: Array<String>) {
             state = windowState,
         ) {
             val win = window
+            windowRef = win
             LaunchedEffect(Unit) {
+                runCatching { win.minimumSize = Dimension(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT) }
+                if (initialMaximized) runCatching { windowState.placement = WindowPlacement.Maximized }
                 withFrameNanos { }
                 if (System.getProperty("compose.aot.training-run") == "true") {
                     delay(1200)
@@ -188,6 +255,15 @@ fun main(args: Array<String>) {
                     // P8-R2b: allow sidecar spawn + hello handshake and log flush.
                     delay(3500)
                     exitApplication()
+                }
+            }
+            LaunchedEffect(windowState.placement, windowState.size, windowState.position) {
+                if (windowState.placement == WindowPlacement.Floating && !windowState.isMinimized) {
+                    runCatching { win.bounds }.getOrNull()?.let { b ->
+                        if (b.width >= MIN_WINDOW_WIDTH && b.height >= MIN_WINDOW_HEIGHT) {
+                            lastNormalGeometry = WindowGeometry(b.x, b.y, b.width, b.height)
+                        }
+                    }
                 }
             }
             KordwinRoot(

@@ -407,3 +407,12 @@ fun JsonObject.double(key: String): Double? =
 
 fun JsonObject.bool(key: String): Boolean? =
     (this[key] as? kotlinx.serialization.json.JsonPrimitive)?.booleanOrNull
+
+const val SEARCH_DEBOUNCE_MS = 300L
+
+fun shouldApplySearchResult(
+    requestSeq: Int,
+    latestSeq: Int,
+    requestQuery: String,
+    currentQuery: String,
+): Boolean = requestSeq == latestSeq && requestQuery == currentQuery.trim()

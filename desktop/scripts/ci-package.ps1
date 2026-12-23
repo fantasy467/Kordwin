@@ -56,14 +56,25 @@ else {
 }
 if ($sevenExe) {
     $listFile = Join-Path $Reports 'installer-contents.txt'
-    & $sevenExe l $setupOut > $listFile 2>&1
+    & $sevenExe l $setupOut | Out-File -FilePath $listFile -Encoding utf8
     $listText = Get-Content $listFile -Raw -ErrorAction SilentlyContinue
-    Write-Host "INSTALLER_7Z_LISTED_SIDECAR=$($listText -match 'kordwin-sidecar\.exe')"
+    Write-Host "INSTALLER_PE_TYPE_PRESENT=$($listText -match 'Kordwin Installer')"
     if ($msi) {
-        $msiList = Join-Path $Reports 'msi-contents.txt'
-        & $sevenExe l $msi.FullName > $msiList 2>&1
-        $msiText = Get-Content $msiList -Raw -ErrorAction SilentlyContinue
-        Write-Host "MSI_7Z_LISTED_SIDECAR=$($msiText -match 'kordwin-sidecar\.exe')"
+        $extract = Join-Path $env:TEMP 'kordwin-msi-extract'
+        Remove-Item -Recurse -Force $extract -ErrorAction SilentlyContinue
+        & $sevenExe x $msi.FullName "-o$extract" -y | Out-Null
+        $cab = Get-ChildItem $extract -Recurse -Filter '*.cab' -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($cab) {
+            $cabList = Join-Path $Reports 'msi-cab-contents.txt'
+            & $sevenExe l $cab.FullName | Out-File -FilePath $cabList -Encoding utf8
+            $cabText = Get-Content $cabList -Raw -ErrorAction SilentlyContinue
+            $cabSidecar = $cabText -match 'kordwin-sidecar\.exe'
+            $cabReadme = $cabText -match 'README\.txt'
+            Write-Host "MSI_CAB_HAS_SIDECAR=$cabSidecar MSI_CAB_HAS_README=$cabReadme MSI_CAB=$($cab.Name)"
+            if (-not $cabSidecar) { throw "sidecar missing in MSI Data.cab" }
+        } else {
+            throw "Data.cab not found after extracting MSI"
+        }
     }
 } else {
     Write-Host "INSTALLER_7Z=unavailable; verified via app-image file list + install-layout smoke"

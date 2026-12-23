@@ -248,10 +248,13 @@ jobs:
             Write-Host "AUDIO_CLIENT_DONE client=$client"
           }
           $summary = "out/p8-n1b-windows/audio-summary.log"
-          Get-ChildItem "out/p8-n1b-windows/audio-*.log" | ForEach-Object {
-            "=== $($_.Name) ==="
-            Get-Content $_.FullName -ErrorAction SilentlyContinue | Select-String -Pattern "MEMORY|AUDIO_STATS|TRACK_RESULT|AUDIO_SPIKE_RESULT|AUDIO_REAL_OK|AUDIO_IDLE_OK|player |stream selected|http|error|output=|EXE_BYTES|MSEDGEWEBVIEW2|WEBVIEW2|EXITCODE|BUILD_EXIT|AUDIO_CLIENT" | ForEach-Object { $_.Line }
-          } | Out-File -Encoding utf8 $summary
+          $summaryLines = New-Object 'System.Collections.Generic.List[string]'
+          $files = @(Get-ChildItem "out/p8-n1b-windows/audio-*.log" | Where-Object { $_.Name -ne "audio-summary.log" -and $_.Length -lt 10485760 })
+          foreach ($f in $files) {
+            $summaryLines.Add("=== $($f.Name) ===")
+            Get-Content $f.FullName -ErrorAction SilentlyContinue | Select-String -Pattern "MEMORY|AUDIO_STATS|TRACK_RESULT|AUDIO_SPIKE_RESULT|AUDIO_REAL_OK|AUDIO_IDLE_OK|player |stream selected|http|error|output=|EXE_BYTES|MSEDGEWEBVIEW2|WEBVIEW2|EXITCODE|BUILD_EXIT|AUDIO_CLIENT" | ForEach-Object { $summaryLines.Add($_.Line) }
+          }
+          $summaryLines | Out-File -Encoding utf8 $summary
           Get-Content $summary | ForEach-Object { Write-Host $_ }
           exit 0
 

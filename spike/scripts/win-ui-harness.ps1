@@ -21,6 +21,34 @@ public class WinShot {
 "@
 }
 
+if (-not ('WinRun' -as [type])) {
+    Add-Type @"
+using System;
+using System.Diagnostics;
+using System.IO;
+public class WinRun {
+    public static int Run(string file, string args, string outPath, string errPath, int timeoutMs, out bool timedOut) {
+        var psi = new ProcessStartInfo(file, args) {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true
+        };
+        using (var p = Process.Start(psi)) {
+            var outTask = p.StandardOutput.ReadToEndAsync();
+            var errTask = p.StandardError.ReadToEndAsync();
+            timedOut = !p.WaitForExit(timeoutMs);
+            if (timedOut) { try { p.Kill(); } catch {} }
+            p.WaitForExit();
+            File.WriteAllText(outPath, outTask.Result);
+            File.WriteAllText(errPath, errTask.Result);
+            return timedOut ? -999 : p.ExitCode;
+        }
+    }
+}
+"@
+}
+
 function Run-Captured {
     param(
         [Parameter(Mandatory=$true)][string]$Exe,
@@ -29,15 +57,9 @@ function Run-Captured {
         [Parameter(Mandatory=$true)][string]$ErrPath,
         [int]$TimeoutMs = 90000
     )
-    $p = Start-Process -FilePath $Exe -ArgumentList $ArgumentLine -PassThru -RedirectStandardOutput $OutPath -RedirectStandardError $ErrPath
     $timedOut = $false
-    if (-not $p.WaitForExit($TimeoutMs)) {
-        $timedOut = $true
-        try { $p.Kill() } catch {}
-        $exitCode = "timeout"
-    } else {
-        $exitCode = $p.ExitCode
-    }
+    $code = [WinRun]::Run($Exe, $ArgumentLine, $OutPath, $ErrPath, $TimeoutMs, [ref]$timedOut)
+    if ($timedOut) { $exitCode = "timeout" } else { $exitCode = $code }
     "EXITCODE=$exitCode TIMEOUT=$timedOut" | Out-File -Append -Encoding utf8 $OutPath
     Write-Host "----- $OutPath -----"
     if (Test-Path $OutPath) { Get-Content $OutPath -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ } }
@@ -56,24 +78,23 @@ function Run-CargoBuild {
     $cargo = (Get-Command cargo).Source
     $outLog = Join-Path $OutDir "$Tag-build.out.log"
     $errLog = Join-Path $OutDir "$Tag-build.err.log"
-    $p = Start-Process -FilePath $cargo -ArgumentList @('build', '--release', '--manifest-path', $ManifestPath) -PassThru -NoNewWindow -RedirectStandardOutput $outLog -RedirectStandardError $errLog
     $timedOut = $false
-    if (-not $p.WaitForExit($TimeoutMs)) {
-        $timedOut = $true
-        try { $p.Kill() } catch {}
+    $argLine = "build --release --manifest-path `"$ManifestPath`""
+    $code = [WinRun]::Run($cargo, $argLine, $outLog, $errLog, $TimeoutMs, [ref]$timedOut)
+    if ($timedOut) {
         "BUILD_EXIT=timeout" | Out-File -Append -Encoding utf8 $outLog
         Write-Host "BUILD_TIMEOUT $Tag"
         return "timeout"
     }
-    "BUILD_EXIT=$($p.ExitCode) TIMEOUT=$timedOut" | Out-File -Append -Encoding utf8 $outLog
-    Write-Host "BUILD_EXIT=$($p.ExitCode) $Tag"
-    if ($p.ExitCode -ne 0) {
+    "BUILD_EXIT=$code TIMEOUT=$timedOut" | Out-File -Append -Encoding utf8 $outLog
+    Write-Host "BUILD_EXIT=$code $Tag"
+    if ($code -ne 0) {
         Write-Host "----- build stderr (tail) -----"
         if (Test-Path $errLog) { Get-Content $errLog -Tail 120 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ } }
         Write-Host "----- build stdout (tail) -----"
         if (Test-Path $outLog) { Get-Content $outLog -Tail 80 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ } }
     }
-    return $p.ExitCode
+    return $code
 }
 
 function Get-ImageMetrics {

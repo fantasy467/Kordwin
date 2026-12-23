@@ -177,6 +177,10 @@ async fn run(args: Args) -> Result<()> {
     if args.idle_ms > 0 {
         tokio::time::sleep(Duration::from_millis(args.idle_ms)).await;
     }
+    if args.idle_only {
+        eprintln!("AUDIO_IDLE_OK idle_ms={} relay_mode={} zero_webview2=true", args.idle_ms, relay.mode());
+        return Ok(());
+    }
 
     let ids = resolve_ids(&args)?;
     log::info!("playlist count={} first_video_id={}", ids.len(), ids[0]);
@@ -461,6 +465,12 @@ async fn run(args: Args) -> Result<()> {
             "TRACK_RESULT video_id={video_id} ok={track_ok} client={last_client} itag={last_itag} decoded_frames={decoded_frames} decoded_secs={decoded_secs:.2} bytes_downloaded={bytes} buffer_peak_bytes={peak} underruns={underruns} seeks={seeks} seek_errors={seek_errors} error={}",
             track_err.as_deref().map(sanitize_reason).unwrap_or_else(|| "none".into())
         );
+        if track_ok && decoded_frames > 0 {
+            eprintln!(
+                "AUDIO_REAL_OK client={last_client} itag={last_itag} decode_secs={decoded_secs:.2} decoded_frames={decoded_frames} bytes_downloaded={bytes} underruns={underruns} output={}",
+                totals.output
+            );
+        }
         if next_track {
             idx += 1;
             continue;

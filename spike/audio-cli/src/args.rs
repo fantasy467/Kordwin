@@ -16,6 +16,7 @@ pub struct Args {
     pub decode_only: bool,
     pub max_buffer_mb: u64,
     pub idle_ms: u64,
+    pub idle_only: bool,
     pub verbose: bool,
     pub help: bool,
 }
@@ -35,6 +36,7 @@ impl Default for Args {
             decode_only: false,
             max_buffer_mb: 12,
             idle_ms: 150,
+            idle_only: false,
             verbose: false,
             help: false,
         }
@@ -60,6 +62,7 @@ OPTIONS:
   --decode-only           Never open audio hardware (decode/buffer only)
   --max-buffer-mb <n>     Cap streamed bytes (default 12)
   --idle-ms <n>           Idle wait before closing (default 150)
+  --idle-only             Print startup/idle memory after --idle-ms then exit 0 (no network)
   --memory                Print own WorkingSet/Private (Windows GetProcessMemoryInfo; /proc on Linux)
   --smoke                 Short anonymous-friendly smoke preset (duration 5, memory)
   --verbose               Debug logs
@@ -117,6 +120,7 @@ where
                     .parse()
                     .map_err(|_| anyhow!("invalid --idle-ms"))?
             }
+            "--idle-only" => a.idle_only = true,
             "--memory" => a.memory = true,
             "--smoke" => a.smoke = true,
             "--verbose" => a.verbose = true,

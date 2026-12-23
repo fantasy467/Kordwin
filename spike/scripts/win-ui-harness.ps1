@@ -1,0 +1,241 @@
+# Shared Windows PowerShell helpers for P8-N1b spike measurements.
+# Dot-source from workflow steps: . .\spike\scripts\win-ui-harness.ps1
+
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Windows.Forms
+
+if (-not ('WinShot' -as [type])) {
+    Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class WinShot {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT r);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+}
+"@
+}
+
+function Run-Captured {
+    param(
+        [Parameter(Mandatory=$true)][string]$Exe,
+        [Parameter(Mandatory=$true)][string]$ArgumentLine,
+        [Parameter(Mandatory=$true)][string]$OutPath,
+        [Parameter(Mandatory=$true)][string]$ErrPath,
+        [int]$TimeoutMs = 90000
+    )
+    $p = Start-Process -FilePath $Exe -ArgumentList $ArgumentLine -PassThru -RedirectStandardOutput $OutPath -RedirectStandardError $ErrPath
+    $timedOut = $false
+    if (-not $p.WaitForExit($TimeoutMs)) {
+        $timedOut = $true
+        try { $p.Kill() } catch {}
+        $exitCode = "timeout"
+    } else {
+        $exitCode = $p.ExitCode
+    }
+    "EXITCODE=$exitCode TIMEOUT=$timedOut" | Out-File -Append -Encoding utf8 $OutPath
+    Write-Host "----- $OutPath -----"
+    if (Test-Path $OutPath) { Get-Content $OutPath -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ } }
+    Write-Host "----- $ErrPath -----"
+    if (Test-Path $ErrPath) { Get-Content $ErrPath -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ } }
+    return $exitCode
+}
+
+function Run-CargoBuild {
+    param(
+        [Parameter(Mandatory=$true)][string]$ManifestPath,
+        [Parameter(Mandatory=$true)][string]$OutDir,
+        [Parameter(Mandatory=$true)][string]$Tag,
+        [int]$TimeoutMs = 5400000
+    )
+    $cargo = (Get-Command cargo).Source
+    $outLog = Join-Path $OutDir "$Tag-build.out.log"
+    $errLog = Join-Path $OutDir "$Tag-build.err.log"
+    $p = Start-Process -FilePath $cargo -ArgumentList @('build', '--release', '--manifest-path', $ManifestPath) -PassThru -NoNewWindow -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+    $timedOut = $false
+    if (-not $p.WaitForExit($TimeoutMs)) {
+        $timedOut = $true
+        try { $p.Kill() } catch {}
+        "BUILD_EXIT=timeout" | Out-File -Append -Encoding utf8 $outLog
+        Write-Host "BUILD_TIMEOUT $Tag"
+        return "timeout"
+    }
+    "BUILD_EXIT=$($p.ExitCode) TIMEOUT=$timedOut" | Out-File -Append -Encoding utf8 $outLog
+    Write-Host "BUILD_EXIT=$($p.ExitCode) $Tag"
+    if ($p.ExitCode -ne 0) {
+        Write-Host "----- build stderr (tail) -----"
+        if (Test-Path $errLog) { Get-Content $errLog -Tail 120 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ } }
+        Write-Host "----- build stdout (tail) -----"
+        if (Test-Path $outLog) { Get-Content $outLog -Tail 80 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ } }
+    }
+    return $p.ExitCode
+}
+
+function Get-ImageMetrics {
+    param([Parameter(Mandatory=$true)][string]$Path)
+    $bmp = [System.Drawing.Bitmap]::FromFile($Path)
+    try {
+        $w = $bmp.Width; $h = $bmp.Height
+        $stepX = [Math]::Max(1, [int]($w / 32))
+        $stepY = [Math]::Max(1, [int]($h / 20))
+        $sum = 0.0; $n = 0; $nonblack = 0
+        $colors = New-Object 'System.Collections.Generic.HashSet[int]'
+        for ($y = 0; $y -lt $h; $y += $stepY) {
+            for ($x = 0; $x -lt $w; $x += $stepX) {
+                $c = $bmp.GetPixel($x, $y)
+                $l = 0.2126 * $c.R + 0.7152 * $c.G + 0.0722 * $c.B
+                $sum += $l; $n++
+                if ($l -gt 8) { $nonblack++ }
+                [void]$colors.Add(($c.R -shl 16) -bor ($c.G -shl 8) -bor $c.B)
+            }
+        }
+        $mean = if ($n -gt 0) { $sum / $n } else { 0.0 }
+        $pct = if ($n -gt 0) { 100.0 * $nonblack / $n } else { 0.0 }
+        return [PSCustomObject]@{ Width = $w; Height = $h; Mean = [Math]::Round($mean, 1); NonBlackPct = [Math]::Round($pct, 1); Distinct = $colors.Count }
+    } finally {
+        $bmp.Dispose()
+    }
+}
+
+function Measure-ColdStart {
+    param(
+        [Parameter(Mandatory=$true)][string]$Exe,
+        [string]$ArgumentLine = "--dark --page 2",
+        [Parameter(Mandatory=$true)][string]$LogPath,
+        [int]$Runs = 3,
+        [int]$PerRunTimeoutMs = 15000
+    )
+    $lines = @()
+    $times = @()
+    for ($i = 1; $i -le $Runs; $i++) {
+        $p = Start-Process -FilePath $Exe -ArgumentList $ArgumentLine -PassThru
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $handle = [IntPtr]::Zero
+        while (-not $p.HasExited -and $sw.ElapsedMilliseconds -lt $PerRunTimeoutMs) {
+            $p.Refresh()
+            if ($p.MainWindowHandle -ne [IntPtr]::Zero) { $handle = $p.MainWindowHandle; break }
+            Start-Sleep -Milliseconds 10
+        }
+        $ms = $sw.ElapsedMilliseconds
+        $exited = $p.HasExited
+        $exitCode = if ($exited) { $p.ExitCode } else { "running" }
+        if (-not $exited) { try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {} }
+        if ($handle -ne [IntPtr]::Zero -and -not $exited) {
+            $times += $ms
+            $lines += "cold_start run=$i window_visible=true elapsed_ms=$ms"
+        } else {
+            $lines += "cold_start run=$i window_visible=false exited=$exited exit=$exitCode elapsed_ms=$ms"
+        }
+        Start-Sleep -Milliseconds 600
+    }
+    if ($times.Count -gt 0) {
+        $sorted = $times | Sort-Object
+        $median = $sorted[[int][Math]::Floor($sorted.Count / 2)]
+        $lines += "cold_start_summary method=process_create_to_MainWindowHandle visible_runs=$($times.Count) median_ms=$median all_ms=$($times -join ',')"
+    } else {
+        $lines += "cold_start_summary method=process_create_to_MainWindowHandle visible_runs=0 median_ms=BLOCKED"
+    }
+    $lines | Tee-Object -FilePath $LogPath
+}
+
+function Capture-AppScreenshot {
+    param(
+        [Parameter(Mandatory=$true)][string]$Exe,
+        [Parameter(Mandatory=$true)][string]$ArgumentLine,
+        [Parameter(Mandatory=$true)][string]$OutPath,
+        [int]$WaitWindowMs = 15000,
+        [int]$SettleMs = 2500
+    )
+    $base = [System.IO.Path]::ChangeExtension($OutPath, $null)
+    $screenPath = "${base}-screen.png"
+    $pwPath = "${base}-printwindow.png"
+    $logPath = "${base}-capture.log"
+    $lines = @()
+    $p = Start-Process -FilePath $Exe -ArgumentList $ArgumentLine -PassThru
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $h = [IntPtr]::Zero
+    while (-not $p.HasExited -and $sw.ElapsedMilliseconds -lt $WaitWindowMs) {
+        $p.Refresh()
+        if ($p.MainWindowHandle -ne [IntPtr]::Zero) { $h = $p.MainWindowHandle; break }
+        Start-Sleep -Milliseconds 25
+    }
+    if ($p.HasExited) {
+        $lines += "CAPTURE_FAIL app_exited_early exit=$($p.ExitCode)"
+        $lines | Tee-Object -FilePath $logPath
+        return
+    }
+    if ($h -eq [IntPtr]::Zero) {
+        $lines += "CAPTURE_FAIL no_main_window_after_ms=$WaitWindowMs"
+        try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
+        $lines | Tee-Object -FilePath $logPath
+        return
+    }
+    $lines += "CAPTURE_WINDOW found_ms=$($sw.ElapsedMilliseconds) handle=$h visible=$([WinShot]::IsWindowVisible($h))"
+    [WinShot]::ShowWindow($h, 5) | Out-Null
+    [WinShot]::SetWindowPos($h, [IntPtr]::Zero, 0, 0, 1280, 800, 0x0004 -bor 0x0010) | Out-Null
+    [WinShot]::SetForegroundWindow($h) | Out-Null
+    Start-Sleep -Milliseconds $SettleMs
+    $rect = New-Object -TypeName "WinShot+RECT"
+    [WinShot]::GetWindowRect($h, [ref]$rect) | Out-Null
+    $w = $rect.Right - $rect.Left
+    $ht = $rect.Bottom - $rect.Top
+    $lines += "WINDOW_RECT left=$($rect.Left) top=$($rect.Top) width=$w height=$ht"
+
+    $pwMetrics = $null
+    try {
+        $bmp = New-Object System.Drawing.Bitmap $w, $ht
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        $hdc = $g.GetHdc()
+        $ok = [WinShot]::PrintWindow($h, $hdc, 2)
+        $g.ReleaseHdc($hdc)
+        $g.Dispose()
+        $bmp.Save($pwPath, [System.Drawing.Imaging.ImageFormat]::Png)
+        $bmp.Dispose()
+        if (Test-Path $pwPath) {
+            $pwMetrics = Get-ImageMetrics $pwPath
+            $lines += "PRINTWINDOW ok=$ok size=$($pwMetrics.Width)x$($pwMetrics.Height) mean_luma=$($pwMetrics.Mean) nonblack_pct=$($pwMetrics.NonBlackPct) distinct=$($pwMetrics.Distinct)"
+        }
+    } catch {
+        $lines += "PRINTWINDOW_ERROR $($_.Exception.Message)"
+    }
+
+    $screenMetrics = $null
+    try {
+        $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+        $bmp2 = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+        $g2 = [System.Drawing.Graphics]::FromImage($bmp2)
+        $g2.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+        $bmp2.Save($screenPath, [System.Drawing.Imaging.ImageFormat]::Png)
+        $g2.Dispose()
+        $bmp2.Dispose()
+        if (Test-Path $screenPath) {
+            $screenMetrics = Get-ImageMetrics $screenPath
+            $lines += "SCREENCOPY bounds=$($b.Width)x$($b.Height) mean_luma=$($screenMetrics.Mean) nonblack_pct=$($screenMetrics.NonBlackPct) distinct=$($screenMetrics.Distinct)"
+        }
+    } catch {
+        $lines += "SCREENCOPY_ERROR $($_.Exception.Message)"
+    }
+
+    $chosen = "none"
+    if ($pwMetrics -and $pwMetrics.NonBlackPct -ge 1.0 -and $pwMetrics.Width -ge 1000) {
+        Copy-Item $pwPath $OutPath -Force; $chosen = "printwindow"
+    } elseif ($screenMetrics -and $screenMetrics.Width -ge 1280 -and $screenMetrics.NonBlackPct -ge 1.0) {
+        Copy-Item $screenPath $OutPath -Force; $chosen = "screen_1280"
+    } elseif ($pwMetrics -and $pwMetrics.NonBlackPct -ge 1.0) {
+        Copy-Item $pwPath $OutPath -Force; $chosen = "printwindow_partial"
+    } elseif ($screenMetrics -and $screenMetrics.NonBlackPct -ge 1.0) {
+        Copy-Item $screenPath $OutPath -Force; $chosen = "screen_partial"
+    } elseif (Test-Path $screenPath) {
+        Copy-Item $screenPath $OutPath -Force; $chosen = "screen_black"
+    } elseif (Test-Path $pwPath) {
+        Copy-Item $pwPath $OutPath -Force; $chosen = "printwindow_black"
+    }
+    $lines += "CHOSEN=$chosen out=$OutPath"
+    try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
+    $lines | Tee-Object -FilePath $logPath
+}

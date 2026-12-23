@@ -1,6 +1,8 @@
 //! Kordwin UI spike — Slint software renderer shell (official widgets only).
 //! No JVM / Skia / WebView2. Fixture data lives only in this spike directory.
 
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 slint::include_modules!();
 
 use slint::{Image, ModelRc, SharedString, Timer, TimerMode, VecModel};

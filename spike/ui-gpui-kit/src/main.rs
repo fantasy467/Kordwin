@@ -1,6 +1,7 @@
 //! Kordwin UI spike — GPUI Kit (official GPUI + gpui-component widgets only).
 //! No JVM / Skia / WebView2; fixture data and generated covers stay in this spike dir.
 
+#![cfg_attr(windows, windows_subsystem = "windows")]
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,

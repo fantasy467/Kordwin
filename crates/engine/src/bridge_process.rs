@@ -12,7 +12,7 @@
 
 #[cfg(any(test, feature = "dev-fixtures"))]
 use crate::bridge_protocol::fixture_bridge_html;
-use crate::bridge_protocol::{BridgeCmd, BridgeState};
+use crate::bridge_protocol::{classify_blocked_page, BridgeCmd, BridgeState};
 use crate::queue::QueueState;
 use anyhow::{anyhow, Context, Result};
 use serde_json::json;
@@ -204,6 +204,12 @@ fn ipc_summary(payload: &str) -> Option<(String, bool)> {
                 .unwrap_or("");
             let code = v.get("code").and_then(|x| x.as_str()).unwrap_or("");
             let vid = v.get("vid").and_then(|x| x.as_str()).unwrap_or("");
+            if let Some(kind) = classify_blocked_page(host, path) {
+                return Some((
+                    format!("page_event event={kind}_blocked host={host} path={path}"),
+                    true,
+                ));
+            }
             Some((
                 format!("page_event event={event} host={host} path={path} code={code} vid={vid}"),
                 true,
@@ -332,16 +338,36 @@ pub fn spawn_bridge_process(cfg: &BridgeConfig) -> Result<BridgeHandles> {
                                         st.video_found
                                     );
                                 }
-                                *shared_r.lock().unwrap() = st;
+                                let mut guard = shared_r.lock().unwrap();
+                                if st.is_google_sorry() && !guard.is_google_sorry() {
+                                    log::warn!(
+                                        "page_event event=google_sorry_blocked host={} path={}",
+                                        st.host.as_deref().unwrap_or(""),
+                                        st.path.as_deref().unwrap_or("")
+                                    );
+                                }
+                                *guard = st;
                             }
                         }
                         Some("log") => {
                             let event = v.get("event").and_then(|x| x.as_str()).unwrap_or("");
                             let host = v.get("host").and_then(|x| x.as_str()).unwrap_or("");
-                            let path = v.get("path").and_then(|x| x.as_str()).unwrap_or("");
+                            let path = v
+                                .get("path")
+                                .and_then(|x| x.as_str().map(|p| p.split('?').next().unwrap_or("")))
+                                .unwrap_or("");
                             let code = v.get("code").and_then(|x| x.as_str()).unwrap_or("");
                             let vid = v.get("vid").and_then(|x| x.as_str()).unwrap_or("");
-                            log::info!("bridge page event event={event} host={host} path={path} code={code} vid={vid}");
+                            if let Some(kind) = classify_blocked_page(host, path) {
+                                log::warn!(
+                                    "page_event event={kind}_blocked host={host} path={path}"
+                                );
+                                let mut guard = shared_r.lock().unwrap();
+                                guard.host = Some(host.to_string());
+                                guard.path = Some(path.to_string());
+                            } else {
+                                log::info!("bridge page event event={event} host={host} path={path} code={code} vid={vid}");
+                            }
                         }
                         Some("fixture") => {
                             if let Some(p) = v.get("port").and_then(|x| x.as_u64()) {
@@ -1063,6 +1089,15 @@ mod tests {
         assert!(ls.contains("page_loaded"));
         assert!(ls.contains("music.youtube.com"));
         assert!(!ls.contains("?"));
+        let google = r#"{"type":"log","event":"script_init","host":"www.google.com","path":"/sorry/index?continue=x","visibility":"visible"}"#;
+        let (gs, force3) = ipc_summary(google).unwrap();
+        assert!(force3);
+        assert_eq!(
+            gs,
+            "page_event event=google_sorry_blocked host=www.google.com path=/sorry/index"
+        );
+        assert!(!gs.contains('?'));
+        println!("IPC_SUMMARY secrets_redacted=true google_sorry=true PASS");
     }
 
     #[cfg(feature = "dev-fixtures")]

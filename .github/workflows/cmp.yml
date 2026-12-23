@@ -173,28 +173,28 @@ jobs:
           $sidecar = (Resolve-Path "desktop/sidecar-dist/kordwin-sidecar.exe").Path
           powershell -ExecutionPolicy Bypass -File "desktop/scripts/ci-package.ps1" -AppDir $appDir.FullName -SidecarExe $sidecar -OutDir "out" -Reports $reports
 
-      - name: Upload CMP R4h portable package (~96MB)
+      - name: Upload CMP R4i portable package (~96MB)
         uses: actions/upload-artifact@v4
         with:
-          name: kordwin-cmp-r4h-portable
+          name: kordwin-cmp-r4i-portable
           retention-days: 14
-          path: out/kordwin-cmp-r4h-win.zip
+          path: out/kordwin-cmp-r4i-win.zip
           if-no-files-found: error
 
-      - name: Upload CMP R4h installer (~95MB)
+      - name: Upload CMP R4i installer (~95MB)
         uses: actions/upload-artifact@v4
         with:
-          name: kordwin-cmp-r4h-installer
+          name: kordwin-cmp-r4i-installer
           retention-days: 14
           path: |
-            out/kordwin-cmp-r4h-setup.exe
-            out/kordwin-cmp-r4h.msi
+            out/kordwin-cmp-r4i-setup.exe
+            out/kordwin-cmp-r4i.msi
           if-no-files-found: error
 
-      - name: Upload CMP R4h measurements and renders
+      - name: Upload CMP R4i measurements and renders
         uses: actions/upload-artifact@v4
         with:
-          name: kordwin-cmp-r4h-reports
+          name: kordwin-cmp-r4i-reports
           retention-days: 14
           path: desktop/build/reports-cmp
           if-no-files-found: error

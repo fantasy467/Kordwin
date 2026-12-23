@@ -204,6 +204,46 @@ fun proxySaveValidationError(mode: String, host: String, port: Int?): String? {
     return null
 }
 
+const val GOOGLE_SORRY_PLAYBACK_ERROR =
+    "播放失败：YouTube 触发了人机验证，请到设置 → 账号与登录 → 登录完成验证后重试，或更换代理网络后重试。"
+
+data class ResolvedPlayStart(
+    val payload: List<TrackItem>,
+    val startIndex: Int,
+    val selectedVideoId: String?,
+    val fallback: Boolean,
+)
+
+/**
+ * Resolve the playable payload + start index without losing the clicked item:
+ * mixed shelves contain non-song cards (no videoId); filtering them out must
+ * never shift the start index onto a different song. Prefer object identity,
+ * then a unique/first matching videoId; selected without videoId falls back to 0.
+ */
+fun resolvePlayStart(
+    tracks: List<TrackItem>,
+    startIndex: Int,
+    selected: TrackItem? = null,
+): ResolvedPlayStart {
+    val payload = tracks.filter { !it.videoId.isNullOrBlank() }
+    if (payload.isEmpty()) return ResolvedPlayStart(emptyList(), 0, null, true)
+    val target = selected ?: tracks.getOrNull(startIndex)
+    val selectedVideoId = target?.videoId?.takeIf { it.isNotBlank() }
+    val byIdentity = target?.let { t -> payload.indexOfFirst { it === t } } ?: -1
+    val byVideoId = selectedVideoId?.let { id -> payload.indexOfFirst { it.videoId == id } } ?: -1
+    val resolved = when {
+        byIdentity >= 0 -> byIdentity
+        byVideoId >= 0 -> byVideoId
+        else -> 0
+    }
+    return ResolvedPlayStart(
+        payload = payload,
+        startIndex = resolved,
+        selectedVideoId = selectedVideoId,
+        fallback = byIdentity < 0 && byVideoId < 0,
+    )
+}
+
 fun appVersionLine(): String =
     "Kordwin v${BuildInfo.APP_VERSION} · ${BuildInfo.STAGE} · ${BuildInfo.BUILD_ID}"
 
@@ -218,6 +258,8 @@ fun displayPlaybackError(raw: String?): String {
             "播放尚未就绪，请在设置中检查代理设置后重试。"
         text.contains("隐藏播放桥") || lower.contains("webview2") ->
             "播放组件未能启动，请检查系统组件或重新安装完整包后重试。"
+        lower.contains("google_sorry") || text.contains("人机验证") || text.contains("Google 验证页") ->
+            GOOGLE_SORRY_PLAYBACK_ERROR
         text.contains("登录") || lower.contains("login") || lower.contains("not logged") ->
             "需要登录后才能播放，请先在设置中登录。"
         text.startsWith("播放失败") || (text.startsWith("播放") && !text.contains("playback_error:")) -> text

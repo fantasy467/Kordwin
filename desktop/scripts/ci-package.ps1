@@ -88,11 +88,11 @@ Write-Host "FONT_BUNDLED_BYTES=$fontBytes ICONS_LISTED=$iconsListed FONT_VERIFY=
 $msi = Get-ChildItem "desktop/build/compose/binaries" -Recurse -Filter '*.msi' -ErrorAction SilentlyContinue | Select-Object -First 1
 $instBuilt = Get-ChildItem "desktop/build/compose/binaries" -Recurse -Filter 'Kordwin-0.*.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($null -eq $instBuilt) { throw "jpackage installer EXE not found under desktop/build/compose/binaries" }
-$setupOut = Join-Path $OutDir 'kordwin-cmp-r4h-setup.exe'
+$setupOut = Join-Path $OutDir 'kordwin-cmp-r4i-setup.exe'
 Copy-Item -Force $instBuilt.FullName $setupOut
 $msiOut = $null
 if ($msi) {
-    $msiOut = Join-Path $OutDir 'kordwin-cmp-r4h.msi'
+    $msiOut = Join-Path $OutDir 'kordwin-cmp-r4i.msi'
     Copy-Item -Force $msi.FullName $msiOut
 }
 
@@ -138,7 +138,7 @@ if ($msi) {
     if ($msiProc.ExitCode -ne 0 -and $msiProc.ExitCode -ne 3010) { throw "msiexec /a failed exit=$($msiProc.ExitCode)" }
 }
 
-$zip = Join-Path $OutDir 'kordwin-cmp-r4h-win.zip'
+$zip = Join-Path $OutDir 'kordwin-cmp-r4i-win.zip'
 if (Test-Path $zip) { Remove-Item -Force $zip }
 Compress-Archive -Path (Join-Path $AppDir '*') -DestinationPath $zip -CompressionLevel Optimal
 

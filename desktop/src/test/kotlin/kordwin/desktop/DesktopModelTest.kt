@@ -194,7 +194,74 @@ class DesktopModelTest {
         assertTrue(displayPlaybackError("需要登录").contains("登录"))
         assertEquals("播放失败，请检查网络或代理后重试。", displayPlaybackError(null))
         assertEquals("播放失败，请检查网络或代理后重试。", displayPlaybackError("playback_error:unknown_code"))
-        println("KOTLIN_PLAYBACK_COPY queue_empty=true relay=true bridge=true fallback=true PASS")
+        val sorry = displayPlaybackError("播放失败：YouTube 触发了人机验证（Google 验证页）。")
+        assertTrue(sorry.contains("人机验证"))
+        assertTrue(sorry.contains("设置 → 账号与登录 → 登录"))
+        assertFalse(sorry.contains("http"))
+        assertFalse(sorry.contains("google.com"))
+        assertFalse(sorry.contains("/sorry"))
+        val rawSorry = displayPlaybackError("[google_sorry] www.google.com/sorry/index")
+        assertEquals(GOOGLE_SORRY_PLAYBACK_ERROR, rawSorry)
+        assertFalse(rawSorry.contains("google.com"))
+        println("KOTLIN_PLAYBACK_COPY queue_empty=true relay=true bridge=true sorry=true fallback=true PASS")
+    }
+
+    @Test
+    fun resolvePlayStartKeepsClickedTrackAcrossMixedShelves() {
+        fun t(vid: String?, title: String, kind: String = "song") =
+            TrackItem(id = vid ?: title, kind = kind, videoId = vid, title = title)
+
+        val a = t("vidA", "A")
+        val b = t("vidB", "B")
+        val album = t(null, "Album", kind = "album")
+
+        // ① mixed siblings: [no-videoId, selectedA, selectedB], click index 2.
+        val mixed = listOf(album, a, b)
+        val r1 = resolvePlayStart(mixed, 2)
+        assertEquals(2, r1.payload.size)
+        assertEquals(1, r1.startIndex)
+        assertEquals("vidB", r1.payload[r1.startIndex].videoId)
+        assertFalse(r1.fallback)
+
+        // ② multiple non-video cards before selected track.
+        val mixed2 = listOf(album, t(null, "Playlist", kind = "playlist"), a, b)
+        val r2 = resolvePlayStart(mixed2, 2)
+        assertEquals(2, r2.payload.size)
+        assertEquals(0, r2.startIndex)
+        assertEquals("vidA", r2.payload[r2.startIndex].videoId)
+        assertFalse(r2.fallback)
+
+        // ③ selected without videoId falls back to 0 without crashing.
+        val blank = t(null, "Card", kind = "artist")
+        val r3 = resolvePlayStart(listOf(blank, a), 0)
+        assertEquals(1, r3.payload.size)
+        assertEquals(0, r3.startIndex)
+        assertTrue(r3.fallback)
+        assertEquals(null, r3.selectedVideoId)
+        val none = resolvePlayStart(listOf(blank), 0)
+        assertTrue(none.payload.isEmpty())
+        assertEquals(0, none.startIndex)
+
+        // ④ unfiltered list: index unchanged.
+        val r4 = resolvePlayStart(listOf(a, b), 1)
+        assertEquals(2, r4.payload.size)
+        assertEquals(1, r4.startIndex)
+        assertEquals("vidB", r4.payload[r4.startIndex].videoId)
+
+        // ⑤ Library/Search normal lists + selected copy matched by videoId.
+        val s1 = t("s1", "S1")
+        val s2 = t("s2", "S2")
+        val s3 = t("s3", "S3")
+        val r5 = resolvePlayStart(listOf(s1, s2, s3), 2)
+        assertEquals(3, r5.payload.size)
+        assertEquals(2, r5.startIndex)
+        assertEquals("s3", r5.payload[r5.startIndex].videoId)
+        val copySelected = t("s2", "S2 copy")
+        val r6 = resolvePlayStart(listOf(s1, s2, s3), 2, selected = copySelected)
+        assertEquals(1, r6.startIndex)
+        assertEquals("s2", r6.payload[r6.startIndex].videoId)
+        assertFalse(r6.fallback)
+        println("KOTLIN_PLAY_START mixed_shift=true multi_blank=true blank_fallback=true normal_same=true selected_by_id=true PASS")
     }
 
     @Test

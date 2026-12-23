@@ -1,12 +1,12 @@
-Kordwin Compose Desktop (P8-R4h)
+Kordwin Compose Desktop (P8-R4i)
 
 安装（推荐）：
-1. 运行 kordwin-cmp-r4h-setup.exe（jpackage Windows 安装器，默认安装到
+1. 运行 kordwin-cmp-r4i-setup.exe（jpackage Windows 安装器，默认安装到
    %LOCALAPPDATA%\Programs\Kordwin，支持覆盖升级；卸载不会删除用户数据）。
 2. 安装/升级前请先退出旧版 egui Kordwin（含系统托盘）和旧 CMP 实例。
    旧 egui 使用 instance.lock，CMP sidecar 使用独立的 kordwin-cmp.lock，
    两者共享同一数据目录但建议迁移期间不要同时运行，避免争用缓存/登录态。
-3. 便携包与安装器二选一：解压 kordwin-cmp-r4h-win.zip 后运行 Kordwin.exe
+3. 便携包与安装器二选一：解压 kordwin-cmp-r4i-win.zip 后运行 Kordwin.exe
    （kordwin-sidecar.exe 必须与 Kordwin.exe 同目录）。
 
 数据与隐私：
@@ -37,6 +37,10 @@ Kordwin Compose Desktop (P8-R4h)
   可回显，密码不回显且留空不修改。登录窗使用真实 WebView2 Google 登录与持久 profile。
 - 设置主题/代理单选项使用官方 SingleChoiceSegmentedButtonRow + SegmentedButton（直接 onClick 回调）；
   点击后立即重算主题并写入偏好。
+- 点歌队列：首页/探索混合卡片、详情、曲库、搜索统一按“所点曲目”过滤后的可播位置计算 start_index，
+  不会因前面有无 videoId 的卡片而播错；日志 `play request` / `sidecar play_tracks` 仅记数量与 video_id。
+- Google 风控页：播放桥发现 www.google.com/sorry... 时记录 `google_sorry_blocked`，不确认 load、
+  取消 watchdog 重试并阻止 play/seek 等命令，UI 提示到「设置 → 账号与登录 → 登录」完成验证后重试。
 - 设置信息架构：外观 → 账号与登录 → 网络与代理 → 诊断与连接 → 关于 Kordwin；
   连接详情中保留日志路径、复制路径、打开日志文件夹与重连，诊断包支持默认导出、
   选择目录导出、复制路径与打开所在文件夹。版本/阶段/构建号只在“关于”展示，

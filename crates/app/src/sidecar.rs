@@ -1191,6 +1191,15 @@ impl SidecarService {
             .and_then(Value::as_u64)
             .unwrap_or(0) as usize;
         let start = start.min(tracks.len() - 1);
+        let start_video = tracks.get(start).map(|t| t.video_id.as_str()).unwrap_or("");
+        let first_video = tracks.first().map(|t| t.video_id.as_str()).unwrap_or("");
+        log::info!(
+            "sidecar play_tracks count={} start_index={} video_id={} queue_first_video_id={}",
+            tracks.len(),
+            start,
+            start_video,
+            first_video
+        );
         let vol = *self.volume.lock().unwrap();
         {
             let mut p = self.player.lock().unwrap();

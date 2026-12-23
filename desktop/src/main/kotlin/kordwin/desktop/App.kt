@@ -728,7 +728,7 @@ private fun KordwinShell(
                                     loader = loader,
                                     onOpenDetail = { kind, id, title -> openPage(Page.Detail(kind, id, title)) },
                                     onOpenCategory = { id, title, params -> openPage(Page.ExploreCategory(id, title, params)) },
-                                    onPlayTrack = { track, queue, index -> playTracks(client, scope, queue, index) },
+                                    onPlayTrack = { track, queue, index -> playTracks(client, scope, queue, index, source = "home", selected = track) },
                                     contentPadding = if (wide) 24.dp else 12.dp,
                                     bottomPadding = if (wide) 132.dp else 188.dp,
                                 )
@@ -739,7 +739,7 @@ private fun KordwinShell(
                                     onBack = ::goBack,
                                     onOpenDetail = { kind, id, title -> openPage(Page.Detail(kind, id, title)) },
                                     onOpenCategory = { id, title, params -> openPage(Page.ExploreCategory(id, title, params)) },
-                                    onPlayTrack = { track, queue, index -> playTracks(client, scope, queue, index) },
+                                    onPlayTrack = { track, queue, index -> playTracks(client, scope, queue, index, source = "explore", selected = track) },
                                     contentPadding = if (wide) 24.dp else 12.dp,
                                     bottomPadding = if (wide) 132.dp else 188.dp,
                                 )
@@ -751,7 +751,7 @@ private fun KordwinShell(
                                     onBack = ::goBack,
                                     onOpenDetail = { kind, id, title -> openPage(Page.Detail(kind, id, title)) },
                                     onOpenCategory = { id, title, params -> openPage(Page.ExploreCategory(id, title, params)) },
-                                    onPlayTrack = { track, queue, index -> playTracks(client, scope, queue, index) },
+                                    onPlayTrack = { track, queue, index -> playTracks(client, scope, queue, index, source = "explore_category", selected = track) },
                                     contentPadding = if (wide) 24.dp else 12.dp,
                                     bottomPadding = if (wide) 132.dp else 188.dp,
                                 )
@@ -766,7 +766,7 @@ private fun KordwinShell(
                                     onLogin = { startLogin() },
                                     onRetry = { loadLibrary() },
                                     onOpenDetail = { kind, id, title -> openPage(Page.Detail(kind, id, title)) },
-                                    onPlayTracks = { tracks, index -> playTracks(client, scope, tracks, index) },
+                                    onPlayTracks = { tracks, index -> playTracks(client, scope, tracks, index, source = "library") },
                                     contentPadding = if (wide) 24.dp else 12.dp,
                                     bottomPadding = if (wide) 132.dp else 188.dp,
                                 )
@@ -778,7 +778,7 @@ private fun KordwinShell(
                                     loader = loader,
                                     onRetry = { runSearch(searchQuery) },
                                     onOpenDetail = { kind, id, title -> openPage(Page.Detail(kind, id, title)) },
-                                    onPlayTracks = { tracks, index -> playTracks(client, scope, tracks, index) },
+                                    onPlayTracks = { tracks, index -> playTracks(client, scope, tracks, index, source = "search") },
                                     contentPadding = if (wide) 24.dp else 12.dp,
                                     bottomPadding = if (wide) 132.dp else 188.dp,
                                 )
@@ -789,7 +789,7 @@ private fun KordwinShell(
                                     loader = loader,
                                     onBack = ::goBack,
                                     onOpenDetail = { kind, id, title -> openPage(Page.Detail(kind, id, title)) },
-                                    onPlayTracks = { tracks, index -> playTracks(client, scope, tracks, index) },
+                                    onPlayTracks = { tracks, index -> playTracks(client, scope, tracks, index, source = "detail") },
                                     contentPadding = if (wide) 24.dp else 12.dp,
                                     bottomPadding = if (wide) 132.dp else 188.dp,
                                 )
@@ -3255,11 +3255,21 @@ private fun playTracks(
     scope: kotlinx.coroutines.CoroutineScope,
     tracks: List<TrackItem>,
     startIndex: Int,
+    source: String,
+    selected: TrackItem? = null,
 ) {
     if (client == null) return
-    val payload = tracks.filter { !it.videoId.isNullOrBlank() }
+    val resolved = resolvePlayStart(tracks, startIndex, selected)
+    val payload = resolved.payload
     if (payload.isEmpty()) return
-    val start = startIndex.coerceIn(0, payload.size - 1)
+    val start = resolved.startIndex.coerceIn(0, payload.size - 1)
+    val startVideoId = payload[start].videoId ?: ""
+    if (resolved.fallback) {
+        UiPrefs.logEvent(
+            "play request fallback reason=selected_without_video_id start=0 video_id=$startVideoId source=$source",
+        )
+    }
+    UiPrefs.logEvent("play request count=${payload.size} start=$start video_id=$startVideoId source=$source")
     scope.launch {
         runCatching {
             client.callAsync(

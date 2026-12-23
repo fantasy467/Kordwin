@@ -275,8 +275,8 @@ class SidecarClient(
         val exe = locateSidecar(sidecarOverride)
         if (exe == null) {
             connection.value = SidecarConnection.NO_SIDECAR
-            failureDetail.value = "未找到 kordwin-sidecar 可执行文件 · 应用目录与当前工作目录均未发现 ${sidecarFileName()}"
-            lastNotice.value = "未找到 kordwin-sidecar 可执行文件。下一步：重新安装完整包或检查应用目录。"
+            failureDetail.value = "未找到服务程序 · 已检查应用目录与当前目录"
+            lastNotice.value = "未找到服务程序。请重新安装完整包或检查应用目录。"
             uiLog("ERROR", "sidecar executable missing data_dir=${dataDir.toAbsolutePath()}")
             return false
         }
@@ -322,22 +322,21 @@ class SidecarClient(
                 val rawReason = sanitizeLogLine(e.message ?: "").trim()
                 val lowerReason = rawReason.lowercase()
                 val reason = when {
-                    rawReason.contains("timeout:app.hello") -> "app.hello 握手超时（10 秒）"
-                    code != null -> "sidecar 进程提前退出（退出码 $code）"
-                    rawReason.contains("sidecar_disconnected") -> "sidecar 进程已退出"
+                    rawReason.contains("timeout:app.hello") -> "服务启动超时（10 秒）"
+                    code != null -> "服务提前退出（退出码 $code）"
+                    rawReason.contains("sidecar_disconnected") -> "服务已退出"
                     lowerReason.contains("connection refused") || lowerReason.contains("failed to connect") -> "无法连接到本地服务"
                     lowerReason.contains("unknownhost") || lowerReason.contains("name or service not known") -> "无法解析服务器地址，请检查网络或代理"
                     rawReason.isBlank() -> "未知错误"
-                    else -> rawReason.take(160)
+                    else -> "启动服务时出错"
                 }
                 val detail = buildString {
-                    append("启动失败：$reason · 退出码=${code ?: "—"} · 日志=$cmpLogPath")
-                    if (!exePath.value.isNullOrBlank()) append(" · 程序=${exePath.value}")
-                    if (tail.isNotBlank()) append(" · stderr 尾部：$tail")
+                    append("启动失败（退出码：${code ?: "—"}） · 日志：$cmpLogPath")
+                    if (tail.isNotBlank()) append(" · 最近错误：${tail.take(160)}")
                 }
                 failureDetail.value = detail
                 connection.value = SidecarConnection.FAILED
-                lastNotice.value = "无法连接 Kordwin 后端：$reason。下一步：查看设置→后端与连接中的详情/日志，或点击重连。"
+                lastNotice.value = "无法连接服务：$reason。请在设置中查看连接详情或重连。"
                 uiLog("ERROR", "spawn/hello failed reason=$reason exit_code=${code ?: -1} log=$cmpLogPath")
             }
             killCurrent()
@@ -390,8 +389,8 @@ class SidecarClient(
                 val tail = readStderrTail()
                 stderrTail.value = tail
                 if (failureDetail.value == null) {
-                    failureDetail.value = "后端已退出（退出码 $code） · 日志=$cmpLogPath" +
-                        if (tail.isNotBlank()) " · stderr 尾部：$tail" else ""
+                    failureDetail.value = "服务已退出（退出码 $code） · 日志：$cmpLogPath" +
+                        if (tail.isNotBlank()) " · 最近错误：${tail.take(160)}" else ""
                 }
                 uiLog("ERROR", "sidecar exited exit_code=$code stderr_tail_len=${tail.length} log=$cmpLogPath")
             }
@@ -417,9 +416,9 @@ class SidecarClient(
         val attempt = restarts.incrementAndGet()
         if (attempt > MAX_RESTARTS) {
             connection.value = SidecarConnection.FAILED
-            lastNotice.value = "后端已连续断开（自动重试 $MAX_RESTARTS 次失败）。下一步：在设置中点击重连。"
+            lastNotice.value = "服务多次断开，自动重连未成功。请在设置中点击重连。"
             if (failureDetail.value == null) {
-                failureDetail.value = "后端自动重连 $MAX_RESTARTS 次失败 · 日志=$cmpLogPath"
+                failureDetail.value = "服务自动重连 $MAX_RESTARTS 次失败 · 日志：$cmpLogPath"
             }
             uiLog("ERROR", "restart budget exhausted attempts=$MAX_RESTARTS log=$cmpLogPath")
             restarting.set(false)
@@ -438,7 +437,7 @@ class SidecarClient(
                         retryAgain = attempt < MAX_RESTARTS
                         if (!retryAgain) {
                             connection.value = SidecarConnection.FAILED
-                            lastNotice.value = "后端启动失败（已自动重试 $MAX_RESTARTS 次）。下一步：查看设置中的退出码/stderr 摘要，或点击重连。"
+                            lastNotice.value = "服务启动失败（已重试 $MAX_RESTARTS 次）。请在设置中查看连接详情或重连。"
                         }
                     }
                 }

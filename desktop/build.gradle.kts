@@ -7,8 +7,25 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose") version "2.4.21"
 }
 
+val appVersion = "0.1.0"
+val repoRoot = project.projectDir.parentFile
+val appStageFile = repoRoot.resolve("APP_STAGE")
+val appStage = appStageFile.readText().trim()
+val kordwinUpgradeUuid = "1f7a5e6d-9c30-4b1d-8b6c-1d2f3a4b5c6d"
+val buildId = System.getenv("KORDWIN_BUILD_ID")?.trim()?.takeIf { it.isNotEmpty() } ?: run {
+    runCatching {
+        val proc = ProcessBuilder("git", "rev-parse", "--short=7", "HEAD")
+            .directory(repoRoot)
+            .redirectErrorStream(true)
+            .start()
+        val out = proc.inputStream.bufferedReader().use { it.readText() }.trim()
+        proc.waitFor()
+        if (proc.exitValue() == 0 && out.isNotEmpty()) out else "nogit"
+    }.getOrDefault("nogit")
+}
+
 group = "kordwin.desktop"
-version = "0.1.0"
+version = appVersion
 
 dependencies {
     implementation(compose.desktop.currentOs)
@@ -27,6 +44,59 @@ dependencies {
 
 kotlin {
     jvmToolchain(25)
+}
+
+// Single generated source of build identity shared by production UI and CLI
+// (`--version`), backed by root APP_STAGE plus the fixed installer upgrade UUID.
+val generatedBuildInfoDir = layout.buildDirectory.dir("generated/buildInfo/kotlin").get().asFile
+val generateBuildInfo = tasks.register("generateBuildInfo") {
+    group = "build"
+    description = "Generate BuildInfo.kt from root APP_STAGE and build metadata"
+    inputs.file(appStageFile)
+    inputs.property("appVersion", appVersion)
+    inputs.property("buildId", buildId)
+    inputs.property("upgradeUuid", kordwinUpgradeUuid)
+    outputs.dir(generatedBuildInfoDir)
+    doLast {
+        val dir = File(generatedBuildInfoDir, "kordwin/desktop")
+        dir.mkdirs()
+        File(dir, "BuildInfo.kt").writeText(
+            """
+            package kordwin.desktop
+
+            object BuildInfo {
+                const val APP_VERSION = "${appVersion}"
+                const val STAGE = "${appStage}"
+                const val BUILD_ID = "${buildId}"
+                const val UPGRADE_UUID = "${kordwinUpgradeUuid}"
+            }
+            """.trimIndent() + "\n",
+        )
+    }
+}
+sourceSets.named("main") {
+    kotlin.srcDir(generatedBuildInfoDir)
+}
+tasks.matching { it.name == "compileKotlin" }.configureEach {
+    dependsOn(generateBuildInfo)
+}
+tasks.register("verifyPackagingIdentity") {
+    group = "verification"
+    description = "Verify shared app stage, version and fixed upgrade UUID before packaging"
+    dependsOn(generateBuildInfo)
+    doLast {
+        val stageFromFile = appStageFile.readText().trim()
+        check(appStage == stageFromFile && appStage.matches(Regex("P[0-9]+-R[0-9]+[a-z]?"))) {
+            "unexpected APP_STAGE: $appStage"
+        }
+        check(kordwinUpgradeUuid == "1f7a5e6d-9c30-4b1d-8b6c-1d2f3a4b5c6d") {
+            "upgradeUuid drifted from the fixed R2a value: $kordwinUpgradeUuid"
+        }
+        println(
+            "PACKAGING_IDENTITY app_version=$appVersion app_stage=$appStage " +
+                "build_id=$buildId upgrade_uuid=$kordwinUpgradeUuid"
+        )
+    }
 }
 
 tasks.test {
@@ -70,13 +140,13 @@ compose.desktop {
         nativeDistributions {
             targetFormats(TargetFormat.Msi, TargetFormat.Exe)
             packageName = "Kordwin"
-            packageVersion = "0.1.0"
+            packageVersion = appVersion
             description = "Kordwin — Compose Multiplatform Material 3 Expressive desktop client"
             vendor = "Kordwin"
             modules("java.prefs", "jdk.unsupported")
             windows {
                 menuGroup = "Kordwin"
-                upgradeUuid = "1f7a5e6d-9c30-4b1d-8b6c-1d2f3a4b5c6d"
+                upgradeUuid = kordwinUpgradeUuid
                 shortcut = true
                 dirChooser = true
                 perUserInstall = true

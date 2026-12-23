@@ -6,6 +6,10 @@
 )
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Force -Path $OutDir, $Reports | Out-Null
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+$appStage = (Get-Content (Join-Path $repoRoot 'APP_STAGE') -Raw).Trim()
+if (-not $appStage) { throw "APP_STAGE file missing or empty at $repoRoot" }
+Write-Host "PACKAGING_APP_STAGE=$appStage"
 
 Copy-Item -Force $SidecarExe (Join-Path $AppDir 'kordwin-sidecar.exe')
 $lic = Join-Path $PSScriptRoot '..\licenses'
@@ -84,11 +88,11 @@ Write-Host "FONT_BUNDLED_BYTES=$fontBytes ICONS_LISTED=$iconsListed FONT_VERIFY=
 $msi = Get-ChildItem "desktop/build/compose/binaries" -Recurse -Filter '*.msi' -ErrorAction SilentlyContinue | Select-Object -First 1
 $instBuilt = Get-ChildItem "desktop/build/compose/binaries" -Recurse -Filter 'Kordwin-0.*.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($null -eq $instBuilt) { throw "jpackage installer EXE not found under desktop/build/compose/binaries" }
-$setupOut = Join-Path $OutDir 'kordwin-cmp-r3-setup.exe'
+$setupOut = Join-Path $OutDir 'kordwin-cmp-r4-setup.exe'
 Copy-Item -Force $instBuilt.FullName $setupOut
 $msiOut = $null
 if ($msi) {
-    $msiOut = Join-Path $OutDir 'kordwin-cmp-r3.msi'
+    $msiOut = Join-Path $OutDir 'kordwin-cmp-r4.msi'
     Copy-Item -Force $msi.FullName $msiOut
 }
 
@@ -134,7 +138,7 @@ if ($msi) {
     if ($msiProc.ExitCode -ne 0 -and $msiProc.ExitCode -ne 3010) { throw "msiexec /a failed exit=$($msiProc.ExitCode)" }
 }
 
-$zip = Join-Path $OutDir 'kordwin-cmp-r3-win.zip'
+$zip = Join-Path $OutDir 'kordwin-cmp-r4-win.zip'
 if (Test-Path $zip) { Remove-Item -Force $zip }
 Compress-Archive -Path (Join-Path $AppDir '*') -DestinationPath $zip -CompressionLevel Optimal
 
@@ -153,7 +157,6 @@ Write-Host "SIZE_TARGETS=PASS app_image<=220MB zip<=95MB setup<=95MB"
 
 # Offscreen Compose renders (light/dark x 100/125/150/200% density overrides; NOT OS scaling)
 $renderDir = [System.IO.Path]::GetFullPath((Join-Path $Reports 'render'))
-$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 Push-Location $repoRoot
 try {
     & gradle -p desktop renderOffscreen --no-daemon "--args=--render-dir $renderDir" | Out-Host
@@ -203,17 +206,18 @@ function Assert-SmokeLogs([string]$dd, [string]$label, [bool]$expectLegacy) {
     $errText = if (Test-Path $errLog) { Get-Content $errLog -Raw } else { "" }
     $helloOk = $cmpText -match 'hello ok'
     $started = $kText -match 'kordwin-sidecar starting'
-    $stage = $kText -match 'stage=P8-R3'
-    $cmpStage = $cmpText -match 'stage=P8-R3'
+    $stagePattern = [regex]::Escape($appStage)
+    $stage = $kText -match "stage=$stagePattern"
+    $cmpStage = $cmpText -match "stage=$stagePattern"
     $panic = $errText -match '(?i)panic|thread .* panicked'
     $lockLine = $kText -match 'old_egui_lock_present=true \(ignored for cmp sidecar\)'
     $lockFalse = $kText -match 'old_egui_lock_present=false \(ignored for cmp sidecar\)'
     $sensitive = $cmpText -match '(?i)cookie:|sapisid|password=|socks5://|https?://'
-    Write-Host "SMOKE_${label}_HELLO=$helloOk SIDECAR_STARTED=$started STAGE=$stage CMP_STAGE=$cmpStage PANIC=$panic OLD_LOCK_TRUE=$lockLine OLD_LOCK_FALSE=$lockFalse SENSITIVE_IN_CMP_LOG=$sensitive"
+    Write-Host "SMOKE_${label}_HELLO=$helloOk SIDECAR_STARTED=$started STAGE=$stage CMP_STAGE=$cmpStage EXPECTED_STAGE=$appStage PANIC=$panic OLD_LOCK_TRUE=$lockLine OLD_LOCK_FALSE=$lockFalse SENSITIVE_IN_CMP_LOG=$sensitive"
     if (-not $helloOk) { throw "[$label] cmp-ui.log missing 'hello ok'" }
     if (-not $started) { throw "[$label] kordwin.log missing 'kordwin-sidecar starting'" }
-    if (-not $stage) { throw "[$label] kordwin.log stage=P8-R3 missing" }
-    if (-not $cmpStage) { throw "[$label] cmp-ui.log stage=P8-R3 missing" }
+    if (-not $stage) { throw "[$label] kordwin.log stage=$appStage missing" }
+    if (-not $cmpStage) { throw "[$label] cmp-ui.log stage=$appStage missing" }
     if ($panic) { throw "[$label] sidecar-stderr.log contains panic" }
     if ($expectLegacy -and -not $lockLine) { throw "[$label] expected old_egui_lock_present=true" }
     if ($sensitive) { throw "[$label] cmp-ui.log contains sensitive-looking text" }

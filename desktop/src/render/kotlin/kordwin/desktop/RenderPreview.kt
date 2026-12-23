@@ -137,71 +137,53 @@ import java.io.File
 @Composable
 internal fun ThemeShowcasePage(dark: Boolean) {
     val scheme = MaterialTheme.colorScheme
-    val extras = remember(dark) { KordwinThemes.extras(dark) }
-    val roles: List<Pair<String, androidx.compose.ui.graphics.Color>> = listOf(
-        "primary" to scheme.primary, "onPrimary" to scheme.onPrimary,
-        "primaryContainer" to scheme.primaryContainer, "onPrimaryContainer" to scheme.onPrimaryContainer,
-        "inversePrimary" to scheme.inversePrimary, "secondary" to scheme.secondary,
-        "onSecondary" to scheme.onSecondary, "secondaryContainer" to scheme.secondaryContainer,
-        "onSecondaryContainer" to scheme.onSecondaryContainer, "tertiary" to scheme.tertiary,
-        "onTertiary" to scheme.onTertiary, "tertiaryContainer" to scheme.tertiaryContainer,
-        "onTertiaryContainer" to scheme.onTertiaryContainer, "background" to scheme.background,
-        "onBackground" to scheme.onBackground, "surface" to scheme.surface,
-        "onSurface" to scheme.onSurface, "surfaceVariant" to scheme.surfaceVariant,
-        "onSurfaceVariant" to scheme.onSurfaceVariant, "surfaceTint" to scheme.surfaceTint,
-        "inverseSurface" to scheme.inverseSurface, "inverseOnSurface" to scheme.inverseOnSurface,
-        "error" to scheme.error, "onError" to scheme.onError,
-        "errorContainer" to scheme.errorContainer, "onErrorContainer" to scheme.onErrorContainer,
-        "outline" to scheme.outline, "outlineVariant" to scheme.outlineVariant,
-        "scrim" to scheme.scrim, "surfaceBright" to scheme.surfaceBright,
-        "surfaceDim" to scheme.surfaceDim, "surfaceContainer" to scheme.surfaceContainer,
-        "surfaceContainerHigh" to scheme.surfaceContainerHigh,
-        "surfaceContainerHighest" to scheme.surfaceContainerHighest,
-        "surfaceContainerLow" to scheme.surfaceContainerLow,
-        "surfaceContainerLowest" to scheme.surfaceContainerLowest,
-        "primaryFixed" to scheme.primaryFixed, "primaryFixedDim" to scheme.primaryFixedDim,
-        "onPrimaryFixed" to scheme.onPrimaryFixed, "onPrimaryFixedVariant" to scheme.onPrimaryFixedVariant,
-        "secondaryFixed" to scheme.secondaryFixed, "secondaryFixedDim" to scheme.secondaryFixedDim,
-        "onSecondaryFixed" to scheme.onSecondaryFixed, "onSecondaryFixedVariant" to scheme.onSecondaryFixedVariant,
-        "tertiaryFixed" to scheme.tertiaryFixed, "tertiaryFixedDim" to scheme.tertiaryFixedDim,
-        "onTertiaryFixed" to scheme.onTertiaryFixed, "onTertiaryFixedVariant" to scheme.onTertiaryFixedVariant,
-        "primaryDim" to extras.primaryDim, "secondaryDim" to extras.secondaryDim,
-        "tertiaryDim" to extras.tertiaryDim, "errorDim" to extras.errorDim,
-        "controlActivated" to extras.controlActivated, "controlNormal" to extras.controlNormal,
-        "textPrimaryInverse" to extras.textPrimaryInverse,
-        "textSecondaryAndTertiaryInverse" to extras.textSecondaryAndTertiaryInverse,
+    val swatches: List<Pair<String, Color>> = listOf(
+        "主色" to scheme.primary,
+        "主色容器" to scheme.primaryContainer,
+        "辅色" to scheme.secondary,
+        "辅色容器" to scheme.secondaryContainer,
+        "强调色" to scheme.tertiary,
+        "强调色容器" to scheme.tertiaryContainer,
+        "背景" to scheme.background,
+        "卡片" to scheme.surfaceContainerLow,
+        "浮层卡片" to scheme.surfaceContainerHigh,
+        "正文" to scheme.onSurface,
+        "次要文字" to scheme.onSurfaceVariant,
+        "描边" to scheme.outlineVariant,
+        "错误色" to scheme.error,
+        "错误容器" to scheme.errorContainer,
+        "反色表面" to scheme.inverseSurface,
+        "反色文字" to scheme.inverseOnSurface,
     )
     Column(
         modifier = Modifier.fillMaxSize().padding(24.dp).verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(
-            "HCT 56 角色 · ${if (dark) "暗色" else "亮色"} · SchemeExpressive",
+            "外观预览",
             style = MaterialTheme.typography.headlineMediumEmphasized,
             fontFamily = FontStore.roboto(700),
         )
         Text(
-            "Kordwin · Compose Multiplatform 1.13.0 · org.jetbrains.compose.material3:material3:1.13.0 · MaterialExpressiveTheme + MotionScheme.expressive()",
+            "${if (dark) "暗色" else "亮色"}主题 · 配色、文字与控件",
             style = MaterialTheme.typography.bodyMedium,
             fontFamily = FontStore.mixed(400),
             color = scheme.onSurfaceVariant,
         )
-        val rows = roles.chunked(8)
-        rows.forEach { row ->
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        swatches.chunked(4).forEach { row ->
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                 row.forEach { (name, color) ->
-                    Column(modifier = Modifier.width(118.dp)) {
+                    Column(modifier = Modifier.weight(1f)) {
                         Surface(
                             color = color,
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.fillMaxWidth().height(34.dp),
                         ) {}
+                        Spacer(Modifier.height(4.dp))
                         Text(
                             name,
                             style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontStore.roboto(400),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                            fontFamily = FontStore.mixed(400),
                         )
                     }
                 }
@@ -241,14 +223,14 @@ internal fun ThemeShowcasePage(dark: Boolean) {
                 SymbolIcon(n, selected = sel, size = 28.dp, tint = scheme.primary)
             }
             Text(
-                "Roboto Flex tnum 0:58 / 0:59 / 1:00",
+                "时间显示：0:58 / 0:59 / 1:00",
                 style = MaterialTheme.typography.titleMedium.copy(
                     fontFamily = FontStore.roboto(600),
                     fontFeatureSettings = "tnum",
                 ),
             )
             Text(
-                "中英混排：音乐库 Library · 正在播放 Now Playing · 12/14/16/20 字号 不裁字",
+                "中英混排：音乐库 Library · 正在播放 Now Playing",
                 style = MaterialTheme.typography.bodyMedium,
                 fontFamily = FontStore.mixed(500),
             )
@@ -261,7 +243,7 @@ internal fun ThemeShowcasePage(dark: Boolean) {
             )
         }
         Text(
-            "离屏渲染截图（renderComposeScene，密度 100/125/150/200%，非 Windows OS 缩放）；字体：Material Symbols Apache-2.0、Roboto Flex OFL 1.1、material-color-utilities Apache-2.0。",
+            "以上为界面在不同主题下的显示效果。",
             style = MaterialTheme.typography.labelSmall,
             fontFamily = FontStore.mixed(400),
             color = scheme.onSurfaceVariant,
@@ -320,7 +302,7 @@ internal fun RenderQueuePreview(dark: Boolean) {
                     fontFamily = FontStore.roboto(700),
                 )
                 Text(
-                    "队列使用官方 ModalBottomSheet 承载，点击曲目经 playback.jump 切换；当前项由 sidecar 返回的 index 指示。",
+                    "按播放顺序排列，点击任意曲目即可切换。",
                     style = MaterialTheme.typography.bodyMedium,
                     fontFamily = FontStore.mixed(400),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -390,7 +372,7 @@ internal fun RenderShellPreview(renderPage: String, dark: Boolean) {
                         ) {
                             SymbolIcon("error", size = 18.dp)
                             Text(
-                                "后端连接失败。下一步：在设置→后端与连接查看退出码/stderr 日志并重连。",
+                                "服务连接失败。请在设置中查看连接详情并重连。",
                                 style = MaterialTheme.typography.bodySmall,
                                 fontFamily = FontStore.mixed(500),
                                 modifier = Modifier.weight(1f),
@@ -443,7 +425,7 @@ internal fun RenderShellPreview(renderPage: String, dark: Boolean) {
                             "home" -> {
                                 PageFrame(
                                     title = "首页",
-                                    subtitle = "真实推荐流 · 来自 YTM browse home",
+                                    subtitle = "根据你的口味挑选",
                                     contentPadding = cp,
                                     bottomPadding = bp,
                                 ) {
@@ -460,7 +442,7 @@ internal fun RenderShellPreview(renderPage: String, dark: Boolean) {
                             "explore" -> {
                                 PageFrame(
                                     title = "探索",
-                                    subtitle = "分类、心情与流派 · 真实 YTM 探索",
+                                    subtitle = "按分类、心情与流派发现音乐",
                                     contentPadding = cp,
                                     bottomPadding = bp,
                                 ) {

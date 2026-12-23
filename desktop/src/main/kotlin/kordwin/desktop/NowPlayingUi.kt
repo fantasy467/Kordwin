@@ -123,7 +123,7 @@ fun NowPlayingPage(
                             when {
                                 playback.isError -> "播放错误"
                                 playback.isLoading -> "正在加载音频…"
-                                playback.hasTrack -> "${playback.artist.ifBlank { "未知艺人" }} · 来自真实播放会话"
+                                playback.hasTrack -> playback.artist.ifBlank { "未知艺人" }
                                 else -> "队列为空"
                             },
                             style = MaterialTheme.typography.bodySmall,
@@ -279,7 +279,7 @@ private fun PlayerCore(
             Spacer(Modifier.height(4.dp))
             Text(
                 when {
-                    playback.isError -> playback.error ?: "播放失败：播放通道返回错误。下一步：检查代理/网络后重试。"
+                    playback.isError -> displayPlaybackError(playback.error)
                     !hasTrack -> "从曲库、首页或搜索选择歌曲开始播放"
                     else -> playback.artist.ifBlank { "未知艺人" }
                 },

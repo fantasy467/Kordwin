@@ -55,18 +55,18 @@ object UiCrashHandler {
             val summary = sanitizeLogLine(error.message ?: "").take(200)
             val pathText = path?.toAbsolutePath()?.toString() ?: "不可用"
             val base = buildString {
-                append("Kordwin 遇到未预期错误，应用没有静默退出。\n\n")
-                append("错误：$type")
-                if (summary.isNotBlank()) append("：$summary")
-                append("\n日志（已脱敏）：$pathText\n\n")
-                append("可以复制日志路径反馈问题，或重试继续使用；退出将关闭应用。")
+                append("Kordwin 遇到意外错误。\n\n")
+                if (summary.isNotBlank()) append("错误信息：$summary\n")
+                append("错误类型：$type\n")
+                append("日志路径（已脱敏）：$pathText\n\n")
+                append("可以复制日志路径反馈问题，或点击重试继续使用；退出将关闭应用。")
             }
             val options = arrayOf("复制日志路径", "重试", "退出")
             while (true) {
                 val choice = JOptionPane.showOptionDialog(
                     null,
                     base,
-                    "Kordwin 发生错误",
+                    "Kordwin 提示",
                     JOptionPane.YES_NO_CANCEL_OPTION,
                     JOptionPane.ERROR_MESSAGE,
                     null,

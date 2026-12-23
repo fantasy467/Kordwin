@@ -164,6 +164,10 @@ private fun screenBounds(): List<ScreenBounds> = runCatching {
 }.getOrDefault(emptyList())
 
 fun main(args: Array<String>) {
+    if (args.any { it == "--version" }) {
+        println(appVersionLine())
+        return
+    }
     val cfg = parseConfig(args)
     if (cfg.windowsCapture != null) System.setProperty("skiko.renderApi", "SOFTWARE")
     diag(cfg, "DIAG_MAIN args=${args.joinToString(" ")} page=${cfg.page} theme=${cfg.theme} smoke=${cfg.smoke}")

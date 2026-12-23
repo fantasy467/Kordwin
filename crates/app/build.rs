@@ -145,4 +145,20 @@ fn main() {
         .filter(|s| !s.is_empty())
         .unwrap_or(hash);
     println!("cargo:rustc-env=KORDWIN_BUILD_ID={hash}");
+
+    // Shared stage source of truth: root APP_STAGE is read by both this build
+    // script and desktop/build.gradle.kts so sidecar and UI report the same stage.
+    let root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| manifest_dir.clone());
+    let stage_file = root.join("APP_STAGE");
+    println!("cargo:rerun-if-changed={}", stage_file.display());
+    let stage = std::fs::read_to_string(&stage_file)
+        .map(|s| s.trim().to_string())
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "dev".to_string());
+    println!("cargo:rustc-env=KORDWIN_APP_STAGE={stage}");
 }

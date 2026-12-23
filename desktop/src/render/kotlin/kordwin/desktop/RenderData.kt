@@ -198,8 +198,8 @@ object RenderData {
 
     val hello = HelloInfo(
         protocolVersion = "1.0",
-        appVersion = "0.1.0",
-        stage = "P8-R3",
+        appVersion = BuildInfo.APP_VERSION,
+        stage = BuildInfo.STAGE,
         buildId = "render000",
         dataDir = "C:\\Users\\preview\\AppData\\Roaming\\Kordwin",
         cmpUiLog = "C:\\Users\\preview\\AppData\\Roaming\\Kordwin\\logs\\cmp-ui.log",

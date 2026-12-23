@@ -12,21 +12,21 @@ object Licenses {
     val entries: List<LicenseEntry> = listOf(
         LicenseEntry(
             id = "material-symbols",
-            title = "Material Symbols Outlined（子集化可变字体）",
+            title = "Material Symbols Outlined",
             component = "Google Material Symbols",
             license = "Apache License 2.0",
             resource = "licenses/MaterialSymbols-LICENSE.txt",
         ),
         LicenseEntry(
             id = "roboto-flex",
-            title = "Roboto Flex 可变字体",
+            title = "Roboto Flex",
             component = "Google Fonts · Roboto Flex",
             license = "SIL Open Font License 1.1",
             resource = "licenses/RobotoFlex-OFL.txt",
         ),
         LicenseEntry(
             id = "material-color-utilities",
-            title = "Material Color Utilities（HCT/CAM16 动态配色）",
+            title = "Material Color Utilities",
             component = "Google material-color-utilities",
             license = "Apache License 2.0",
             resource = "licenses/MaterialColorUtilities-LICENSE.txt",

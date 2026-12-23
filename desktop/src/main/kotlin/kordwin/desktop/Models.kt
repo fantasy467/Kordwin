@@ -179,6 +179,52 @@ data class ProxyTestData(
 fun canStartLogin(connection: SidecarConnection, busy: Boolean): Boolean =
     connection == SidecarConnection.CONNECTED && !busy
 
+data class ProxyModeOption(val value: String, val label: String)
+
+fun proxyModeOptions(): List<ProxyModeOption> = listOf(
+    ProxyModeOption("direct", "直连"),
+    ProxyModeOption("system", "系统"),
+    ProxyModeOption("manual", "手动"),
+)
+
+/** Select exactly one of the three user-facing modes; legacy display_mode "rule" never adds a fourth. */
+fun normalizeProxyMode(mode: String?, displayMode: String? = null): String {
+    if (mode == "direct" || mode == "system" || mode == "manual") return mode
+    return if (displayMode == "system" || displayMode == "manual") displayMode else "direct"
+}
+
+fun savedProxyRules(enabled: Boolean, rules: List<ProxyRule>): List<ProxyRule> =
+    if (enabled) rules else emptyList()
+
+fun proxySaveValidationError(mode: String, host: String, port: Int?): String? {
+    if (mode != "manual") return null
+    if (host.isBlank() || port == null || port !in 1..65535) {
+        return "保存失败：请填写代理地址和端口（端口范围 1–65535）。"
+    }
+    return null
+}
+
+fun appVersionLine(): String =
+    "Kordwin v${BuildInfo.APP_VERSION} · ${BuildInfo.STAGE} · ${BuildInfo.BUILD_ID}"
+
+fun displayPlaybackError(raw: String?): String {
+    val text = raw?.trim().orEmpty()
+    if (text.isEmpty()) return "播放失败，请检查网络或代理后重试。"
+    val lower = text.lowercase()
+    return when {
+        lower.contains("queue is empty") || text.contains("队列为空") ->
+            "播放队列为空，请从曲库或搜索选择歌曲。"
+        text.contains("本地中继未就绪") ->
+            "播放尚未就绪，请在设置中检查代理设置后重试。"
+        text.contains("隐藏播放桥") || lower.contains("webview2") ->
+            "播放组件未能启动，请检查系统组件或重新安装完整包后重试。"
+        text.contains("登录") || lower.contains("login") || lower.contains("not logged") ->
+            "需要登录后才能播放，请先在设置中登录。"
+        text.startsWith("播放失败") || (text.startsWith("播放") && !text.contains("playback_error:")) -> text
+        else -> "播放失败，请检查网络或代理后重试。"
+    }
+}
+
 data class Envelope(
     val id: JsonElement? = null,
     val method: String? = null,

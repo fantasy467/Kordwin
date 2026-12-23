@@ -9,6 +9,7 @@ on:
       - 'desktop/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'APP_STAGE'
       - '.github/workflows/cmp.yml'
   workflow_dispatch:
 
@@ -93,7 +94,10 @@ jobs:
           HITS=$(strings -a "$EXE" | grep -Eic '本地登录 fixture|fixture_value|bridge-fixture|MockBackend::demo|dev-login-fixture' || true)
           echo "fixture_hits=$HITS"
           test "$HITS" = "0"
-          strings -a "$EXE" | grep -q "P8-R3"
+          STAGE=$(tr -d '\r\n' < APP_STAGE)
+          test -n "$STAGE"
+          strings -a "$EXE" | grep -q "$STAGE"
+          echo "SIDECAR_STAGE=$STAGE"
           echo "head=$(git rev-parse --short=7 HEAD)"
 
       - name: Upload Windows sidecar
@@ -127,10 +131,13 @@ jobs:
         with:
           gradle-version: '9.5.0'
 
-      - name: Kotlin tests and release distributable (AOT ON)
+      - name: Kotlin tests, packaging identity and release distributable (AOT ON)
         shell: pwsh
         run: |
-          gradle -p desktop test jar createReleaseDistributable packageReleaseMsi packageReleaseExe --no-daemon --stacktrace
+          $stage = (Get-Content APP_STAGE -Raw).Trim()
+          if ($stage -notmatch '^P[0-9]+-R[0-9]+[a-z]?$') { throw "unexpected APP_STAGE: $stage" }
+          Write-Host "SHARED_APP_STAGE=$stage"
+          gradle -p desktop verifyPackagingIdentity test jar createReleaseDistributable packageReleaseMsi packageReleaseExe --no-daemon --stacktrace
 
       - name: Verify production jar excludes render fixtures
         shell: pwsh
@@ -166,28 +173,28 @@ jobs:
           $sidecar = (Resolve-Path "desktop/sidecar-dist/kordwin-sidecar.exe").Path
           powershell -ExecutionPolicy Bypass -File "desktop/scripts/ci-package.ps1" -AppDir $appDir.FullName -SidecarExe $sidecar -OutDir "out" -Reports $reports
 
-      - name: Upload CMP R3 portable package (~96MB)
+      - name: Upload CMP R4 portable package (~96MB)
         uses: actions/upload-artifact@v4
         with:
-          name: kordwin-cmp-r3-portable
+          name: kordwin-cmp-r4-portable
           retention-days: 14
-          path: out/kordwin-cmp-r3-win.zip
+          path: out/kordwin-cmp-r4-win.zip
           if-no-files-found: error
 
-      - name: Upload CMP R3 installer (~95MB)
+      - name: Upload CMP R4 installer (~95MB)
         uses: actions/upload-artifact@v4
         with:
-          name: kordwin-cmp-r3-installer
+          name: kordwin-cmp-r4-installer
           retention-days: 14
           path: |
-            out/kordwin-cmp-r3-setup.exe
-            out/kordwin-cmp-r3.msi
+            out/kordwin-cmp-r4-setup.exe
+            out/kordwin-cmp-r4.msi
           if-no-files-found: error
 
-      - name: Upload CMP R3 measurements and renders
+      - name: Upload CMP R4 measurements and renders
         uses: actions/upload-artifact@v4
         with:
-          name: kordwin-cmp-r3-reports
+          name: kordwin-cmp-r4-reports
           retention-days: 14
           path: desktop/build/reports-cmp
           if-no-files-found: error

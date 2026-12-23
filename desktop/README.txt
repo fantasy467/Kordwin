@@ -1,17 +1,21 @@
-Kordwin Compose Desktop (P8-R3)
+Kordwin Compose Desktop (P8-R4)
 
 安装（推荐）：
-1. 运行 kordwin-cmp-r3-setup.exe（jpackage Windows 安装器，默认安装到
+1. 运行 kordwin-cmp-r4-setup.exe（jpackage Windows 安装器，默认安装到
    %LOCALAPPDATA%\Programs\Kordwin，支持覆盖升级；卸载不会删除用户数据）。
 2. 安装/升级前请先退出旧版 egui Kordwin（含系统托盘）和旧 CMP 实例。
    旧 egui 使用 instance.lock，CMP sidecar 使用独立的 kordwin-cmp.lock，
    两者共享同一数据目录但建议迁移期间不要同时运行，避免争用缓存/登录态。
-3. 便携包与安装器二选一：解压 kordwin-cmp-r3-win.zip 后运行 Kordwin.exe
+3. 便携包与安装器二选一：解压 kordwin-cmp-r4-win.zip 后运行 Kordwin.exe
    （kordwin-sidecar.exe 必须与 Kordwin.exe 同目录）。
 
 数据与隐私：
 - 数据目录：%LOCALAPPDATA%\Kordwin（兼容旧版登录态、proxy.config、曲库缓存、
-  图片缓存与日志）；安装/卸载不会删除该目录。
+  图片缓存与日志）；安装/卸载/覆盖升级均不会删除该目录。
+- 升级一致性：Windows 安装器自 R2a 起固定同一 upgradeUuid
+  （1f7a5e6d-9c30-4b1d-8b6c-1d2f3a4b5c6d），后续版本覆盖安装沿用同一身份，
+  不会出现两份安装；构建时由 verifyPackagingIdentity 打印/校验版本、APP_STAGE
+  与 upgradeUuid。
 - 所有网络、WebView2 登录/播放桥、代理(Egress)、Cookie 均由 kordwin-sidecar.exe 处理；
   所有出站强制经本地中继/Egress，零遥测。
 - 日志：logs\cmp-ui.log、logs\kordwin.log、logs\bridge.log、logs\sidecar-stderr.log；
@@ -20,8 +24,14 @@ Kordwin Compose Desktop (P8-R3)
   诊断导出包含当前日志与备份并继续脱敏。设置页可导出脱敏诊断 zip 并打开所在文件夹。
 - 全局未捕获异常：写入脱敏后的 cmp-ui.log，并弹出中文错误对话框（复制日志路径/重试/退出），
   不静默闪退；sidecar 既有 panic hook 保留。
-- 设置 → 网络与代理 可回显旧版保存的手动代理配置并修改保存；登录窗使用真实
-  WebView2 Google 登录与持久 profile。
+- 设置 → 网络与代理 先选连接方式（直连/系统/手动，三选一互斥），分流规则
+  作为独立小节提供开关与列表增删；保存/测试连接保留，旧版保存的 proxy.config
+  可回显，密码不回显且留空不修改。登录窗使用真实 WebView2 Google 登录与持久 profile。
+- 设置信息架构：外观 → 账号与登录 → 网络与代理 → 诊断与连接 → 关于 Kordwin；
+  连接详情中保留日志路径、复制路径、打开日志文件夹与重连，诊断包支持默认导出、
+  选择目录导出、复制路径与打开所在文件夹。版本/阶段/构建号只在“关于”展示，
+  sidecar 的 app.hello 与桌面构建共享根目录 APP_STAGE 与短提交号；`--version`
+  输出同一版本号、阶段与构建号。
 
 界面与功能：
 - 键盘快捷键：Ctrl+K 聚焦顶栏搜索框并全选；Esc 关闭最上层覆盖层（快捷键帮助 > 设置子对话框 >
@@ -43,10 +53,14 @@ Kordwin Compose Desktop (P8-R3)
 - 歌词：正在播放页展开/收起，经 sidecar lyrics.get 拉取真实歌词；显示加载、
   成功（可滚动）、暂无歌词、暂不可用与重试态，切歌自动更新并丢弃过期结果。
 - 设置：外观（亮色/暗色/跟随系统，官方 ButtonGroup，保存本机偏好）、账号登录、
-  网络与代理、后端与连接详情、诊断包（默认导出、另存为目录、复制路径/打开
-  所在文件夹）、关于与开源许可证查看。
+  网络与代理（三选一模式 + 独立分流规则）、诊断与连接（连接详情、日志路径/
+  复制/打开文件夹/重连、诊断包默认导出、选择目录导出、复制路径/打开文件夹）、
+  关于与开源许可证查看。
 
 构建与渲染边界：
+- 根目录 APP_STAGE 是唯一阶段源：crates/app/build.rs 注入 Rust KORDWIN_APP_STAGE，
+  desktop/build.gradle.kts 生成 BuildInfo.kt（版本、STAGE、BUILD_ID、固定 UPGRADE_UUID）；
+  CI 校验 sidecar 内嵌 stage、Kotlin 测试与安装器打包身份一致。
 - 演示数据/离屏预览仅存在于独立 render sourceSet（desktop/src/render/kotlin），
   生产 jar/app-image 不包含 RenderData/RenderPreview/RenderRegistration 类与演示歌词；
   离屏渲染使用 `gradle -p desktop renderOffscreen --args="--render-dir <dir>"`，继续产出 36 张 PNG。

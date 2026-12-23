@@ -275,7 +275,7 @@ private fun KordwinShell(
 
     fun playbackCommand(method: String, params: JsonObject = buildJsonObject { }, action: ShortcutAction? = null) {
         if (client == null || connection != SidecarConnection.CONNECTED) {
-            playbackFeedback = "播放控制失败：Kordwin 后端未连接。下一步：在设置→后端与连接中点击重连后重试。"
+            playbackFeedback = "播放控制失败：服务未连接。请在设置中重连后再试。"
             lastPlaybackAction = action
             return
         }
@@ -428,7 +428,7 @@ private fun KordwinShell(
                     // anonymous: show login empty state, no error toast
                     libraryError = null
                 } else if (e.code == -32002) {
-                    libraryError = "登录已过期。下一步：在设置页重新登录后重试。"
+                    libraryError = "登录已过期，请重新登录后重试。"
                 } else {
                     libraryError = friendlyError("曲库加载失败", e)
                 }
@@ -442,11 +442,11 @@ private fun KordwinShell(
 
     fun startLogin() {
         if (client == null) {
-            loginMessage = "登录失败：未找到后端可执行文件。下一步：重新安装完整包。"
+            loginMessage = "登录失败：未找到服务程序。请重新安装完整包。"
             return
         }
         if (connection != SidecarConnection.CONNECTED) {
-            loginMessage = "登录失败：Kordwin 后端未连接。下一步：先在设置→后端与连接中点击重连。"
+            loginMessage = "登录失败：服务未连接。请先在设置中点击重连。"
             return
         }
         if (loggingIn) return
@@ -458,8 +458,8 @@ private fun KordwinShell(
                 client.authState.value = st
                 loginMessage = when (st) {
                     "authenticated" -> "登录成功，正在刷新曲库。"
-                    "expired" -> "登录窗已关闭，但会话仍已过期。下一步：重新打开登录窗完成 Google 登录。"
-                    else -> "登录窗已关闭，当前仍未登录。下一步：可再次点击登录。"
+                    "expired" -> "登录窗口已关闭，登录已过期。请重新登录。"
+                    else -> "登录窗口已关闭，尚未登录。可以再次点击登录。"
                 }
                 if (st == "authenticated") loadLibrary(showSpinner = false)
             } catch (e: Exception) {
@@ -603,7 +603,7 @@ private fun KordwinShell(
                         ) {
                             SymbolIcon(if (connIssue) "error" else "info", size = 18.dp)
                             val bannerText = if (connIssue) {
-                                (notice ?: "后端连接失败。下一步：在设置→后端与连接查看退出码/stderr 日志并重连。") +
+                                (notice ?: "服务连接失败。请在设置中查看连接详情并重连。") +
                                     if (client?.failureDetail?.value != null) " · ${client.failureDetail.value}" else ""
                             } else loginMessage ?: ""
                             Text(
@@ -633,7 +633,7 @@ private fun KordwinShell(
                         ) {
                             SymbolIcon("error", size = 18.dp)
                             Text(
-                                "登录已过期。下一步：重新登录后曲库会自动刷新。",
+                                "登录已过期，重新登录后曲库会自动刷新。",
                                 style = MaterialTheme.typography.bodySmall,
                                 fontFamily = FontStore.mixed(500),
                                 modifier = Modifier.weight(1f),
@@ -944,7 +944,7 @@ fun BrandHeader() {
                 fontFamily = FontStore.roboto(700),
             )
             Text(
-                "M3 Expressive",
+                "音乐播放器",
                 style = MaterialTheme.typography.labelSmall,
                 fontFamily = FontStore.roboto(400),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1117,12 +1117,12 @@ private fun ShortcutHelpDialog(onDismiss: () -> Unit) {
 @Composable
 private fun ConnectionChip(connection: SidecarConnection) {
     val (label, icon) = when (connection) {
-        SidecarConnection.CONNECTED -> "在线" to "cloud_done"
+        SidecarConnection.CONNECTED -> "已连接" to "cloud_done"
         SidecarConnection.CONNECTING -> "连接中" to "sync"
         SidecarConnection.RESTARTING -> "重连中" to "sync_problem"
-        SidecarConnection.DISCONNECTED -> "后端断开" to "cloud_off"
-        SidecarConnection.FAILED -> "后端未连接" to "error"
-        SidecarConnection.NO_SIDECAR -> "缺少后端" to "error"
+        SidecarConnection.DISCONNECTED -> "已断开" to "cloud_off"
+        SidecarConnection.FAILED -> "未连接" to "error"
+        SidecarConnection.NO_SIDECAR -> "未找到服务" to "error"
     }
     Surface(
         shape = RoundedCornerShape(50),
@@ -1407,34 +1407,34 @@ fun LibraryPage(
     PageFrame(
         title = "曲库",
         subtitle = when (authState) {
-            "authenticated" -> "你的歌单与点赞的歌曲 · 全部来自真实 YouTube Music 会话"
+            "authenticated" -> "你的歌单与喜欢的歌曲"
             "expired" -> "登录已过期"
-            else -> "登录后查看个人歌单与点赞歌曲"
+            else -> "登录后查看歌单与喜欢的歌曲"
         },
         contentPadding = contentPadding,
         bottomPadding = bottomPadding,
     ) {
         when {
             connection != SidecarConnection.CONNECTED -> ErrorState(
-                title = "后端未连接",
-                message = "Kordwin 后端正在连接或已断开。下一步：检查连接状态，或在设置中点击重连。",
+                title = "服务未连接",
+                message = "请检查连接状态，或在设置中点击重连。",
             )
             authState != "authenticated" -> EmptyState(
                 icon = "account_circle",
                 title = if (authState == "expired") "登录已过期" else "登录 YouTube Music",
                 message = if (authState == "expired") {
-                    "当前会话已失效。下一步：重新登录后曲库会自动刷新。"
+                    "登录已过期，请重新登录后刷新曲库。"
                 } else {
-                    "在 Kordwin 的 WebView2 登录窗完成 Google 登录，曲库与播放将使用同一持久会话。"
+                    "在登录窗口中完成 Google 登录，之后即可查看曲库并播放歌曲。"
                 },
                 actionLabel = if (authState == "expired") "重新登录" else "登录",
                 onAction = onLogin,
             )
             error != null -> ErrorState(title = "曲库加载失败", message = error, onRetry = onRetry)
-            loading && library == null -> LoadingState("正在加载曲库与封面索引…")
+            loading && library == null -> LoadingState("正在加载曲库…")
             library == null -> ErrorState(
                 title = "暂无曲库数据",
-                message = "尚未从服务端取得曲库。下一步：点击重试。",
+                message = "暂未获取到曲库内容。请点击重试。",
                 onRetry = onRetry,
             )
             else -> LibraryContent(
@@ -1471,7 +1471,7 @@ private fun LibraryContent(
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        "${library.playlists.size} 个 · 封面经 Rust ImageCache / Egress 缓存",
+                        "${library.playlists.size} 个",
                         style = MaterialTheme.typography.labelMedium,
                         fontFamily = FontStore.mixed(400),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1521,7 +1521,7 @@ private fun LibraryContent(
                 EmptyState(
                     icon = "library_music",
                     title = "曲库为空",
-                    message = "当前账号没有返回歌单或点赞歌曲。下一步：确认账号内容或在网页端添加歌单后刷新。",
+                    message = "当前账号没有歌单或喜欢的歌曲。你可以在网页端添加歌单后刷新。",
                 )
             }
         }
@@ -1563,15 +1563,15 @@ private fun HomePage(
         }
     }
     LaunchedEffect(connection) { if (connection == SidecarConnection.CONNECTED && page == null && !loading) refresh() }
-    PageFrame(title = "首页", subtitle = "真实推荐流 · 来自 YTM browse home", contentPadding = contentPadding, bottomPadding = bottomPadding) {
+    PageFrame(title = "首页", subtitle = "根据你的口味挑选", contentPadding = contentPadding, bottomPadding = bottomPadding) {
         when {
-            connection != SidecarConnection.CONNECTED -> ErrorState("后端未连接", "首页需要连接 Kordwin 后端。下一步：在设置中检查后端连接。")
-            loading && page == null -> LoadingState("正在加载首页推荐…")
+            connection != SidecarConnection.CONNECTED -> ErrorState("服务未连接", "请检查连接状态，或在设置中点击重连。")
+            loading && page == null -> LoadingState("正在加载推荐…")
             error != null -> ErrorState("首页加载失败", error!!, onRetry = ::refresh)
             page == null || page!!.totalItems == 0 -> EmptyState(
                 icon = "home",
                 title = "首页暂无推荐",
-                message = "服务端未返回首页内容。下一步：点击刷新，或确认登录与代理状态。",
+                message = "暂未获取到推荐内容。请刷新，或确认登录与代理状态。",
                 actionLabel = "刷新",
                 onAction = ::refresh,
             )
@@ -1631,7 +1631,7 @@ private fun ExplorePage(
     }
     PageFrame(
         title = category?.title ?: "探索",
-        subtitle = if (category == null) "分类、心情与流派 · 真实 YTM 探索" else "探索分类",
+        subtitle = if (category == null) "按分类、心情与流派发现音乐" else "探索分类",
         contentPadding = contentPadding,
         bottomPadding = bottomPadding,
         leading = if (category != null) {
@@ -1639,13 +1639,13 @@ private fun ExplorePage(
         } else null,
     ) {
         when {
-            connection != SidecarConnection.CONNECTED -> ErrorState("后端未连接", "探索需要连接 Kordwin 后端。下一步：检查连接状态。")
+            connection != SidecarConnection.CONNECTED -> ErrorState("服务未连接", "请检查连接状态，或在设置中点击重连。")
             loading && page == null -> LoadingState("正在加载探索内容…")
             error != null -> ErrorState("探索加载失败", error!!, onRetry = ::refresh)
             page == null || page!!.totalItems == 0 -> EmptyState(
                 icon = "explore",
                 title = "探索暂无内容",
-                message = "服务端未返回探索区块。下一步：点击刷新。",
+                message = "暂未获取到探索内容。请点击刷新。",
                 actionLabel = "刷新",
                 onAction = ::refresh,
             )
@@ -1762,7 +1762,7 @@ fun SearchPage(
             data == null || data.isEmpty -> EmptyState(
                 icon = "search_off",
                 title = "没有找到结果",
-                message = "没有与“$query”匹配的内容。下一步：换一个关键词再试。",
+                message = "没有找到与“$query”匹配的内容。换个关键词试试。",
             )
             else -> SearchContent(data, loader, contentPadding, onOpenDetail, onPlayTracks)
         }
@@ -1893,10 +1893,10 @@ private fun DetailPage(
         leading = { AppTooltip("返回") { FilledTonalIconButton(onClick = onBack) { SymbolIcon("arrow_back", contentDescription = "返回") } } },
     ) {
         when {
-            connection != SidecarConnection.CONNECTED -> ErrorState("后端未连接", "详情需要连接 Kordwin 后端。下一步：检查连接状态。")
+            connection != SidecarConnection.CONNECTED -> ErrorState("服务未连接", "请检查连接状态，或在设置中点击重连。")
             loading && detail == null -> LoadingState("正在加载详情…")
             error != null -> ErrorState("详情加载失败", error!!, onRetry = ::refresh)
-            detail == null -> ErrorState("暂无详情内容", "服务端未返回该条目。下一步：点击重试。", onRetry = ::refresh)
+            detail == null -> ErrorState("暂无详情内容", "暂未获取到该条目。请点击重试。", onRetry = ::refresh)
             else -> DetailContent(
                 detail = detail!!,
                 loader = loader,
@@ -1935,7 +1935,6 @@ fun DetailContent(
                 Column(modifier = Modifier.weight(1f)) {
                     val meta = buildList {
                         if (d.trackCount > 0) add("${d.trackCount} 首")
-                        if (!d.id.isNullOrBlank()) add(d.id.take(32))
                     }.joinToString(" · ")
                     if (meta.isNotBlank()) {
                         Text(
@@ -2001,7 +2000,7 @@ fun DetailContent(
                 EmptyState(
                     icon = "music_off",
                     title = "暂无可播放曲目",
-                    message = "该条目没有返回曲目列表。下一步：返回后尝试其他条目。",
+                    message = "该条目暂无可播放的歌曲。返回后可以试试其他条目。",
                 )
             }
         }
@@ -2077,7 +2076,7 @@ fun SettingsPage(
     var proxy by remember { mutableStateOf<ProxyData?>(previewProxy) }
     var proxyLoading by remember { mutableStateOf(false) }
     var proxyLoadError by remember { mutableStateOf<String?>(null) }
-    var proxyMode by remember { mutableStateOf(previewProxy?.mode ?: "direct") }
+    var proxyMode by remember { mutableStateOf(normalizeProxyMode(previewProxy?.mode, previewProxy?.displayMode)) }
     var proxyScheme by remember { mutableStateOf(previewProxy?.scheme ?: "socks5") }
     var proxyHost by remember { mutableStateOf(previewProxy?.host ?: "") }
     var proxyPort by remember { mutableStateOf(previewProxy?.port?.toString() ?: "1080") }
@@ -2085,6 +2084,7 @@ fun SettingsPage(
     var proxyPassword by remember { mutableStateOf("") }
     var proxyAuthOn by remember { mutableStateOf(previewProxy?.authOn ?: false) }
     var proxyRules by remember { mutableStateOf<List<ProxyRule>>(previewProxy?.rules ?: emptyList()) }
+    var rulesEnabled by remember { mutableStateOf(!previewProxy?.rules.isNullOrEmpty()) }
     var ruleInput by remember { mutableStateOf("") }
     var ruleAction by remember { mutableStateOf("proxy") }
     var proxyBusy by remember { mutableStateOf(false) }
@@ -2108,7 +2108,7 @@ fun SettingsPage(
 
     fun syncProxyForm(p: ProxyData) {
         proxy = p
-        proxyMode = p.mode
+        proxyMode = normalizeProxyMode(p.mode, p.displayMode)
         proxyScheme = p.scheme
         proxyHost = p.host
         proxyPort = p.port?.toString() ?: ""
@@ -2116,6 +2116,7 @@ fun SettingsPage(
         proxyPassword = ""
         proxyAuthOn = p.authOn
         proxyRules = p.rules
+        rulesEnabled = p.rules.isNotEmpty()
     }
 
     fun loadProxy() {
@@ -2127,7 +2128,7 @@ fun SettingsPage(
                 val res = client.callAsync("proxy.get", buildJsonObject { }, 8_000)
                 syncProxyForm(JsonCodec.parseProxy(res))
             } catch (e: Exception) {
-                proxyLoadError = friendlyError("读取网络与代理配置失败", e)
+                proxyLoadError = friendlyError("读取网络与代理设置失败", e)
             } finally {
                 proxyLoading = false
             }
@@ -2136,7 +2137,7 @@ fun SettingsPage(
 
     fun exportDiag(dir: String?) {
         if (client == null || connection != SidecarConnection.CONNECTED) {
-            diagMsg = "导出失败：Kordwin 后端未连接。下一步：先重连后端。"
+            diagMsg = "服务未连接，暂时无法导出诊断包。请先重连。"
             return
         }
         diagBusy = true
@@ -2164,7 +2165,7 @@ fun SettingsPage(
 
     PageFrame(
         title = "设置",
-        subtitle = "${hello?.stage ?: "P8-R3"} · 外观、账号、网络与代理、诊断与许可证均使用真实后端/本地资源",
+        subtitle = "调整外观、账号与连接方式",
         contentPadding = contentPadding,
         bottomPadding = bottomPadding,
     ) {
@@ -2190,14 +2191,14 @@ fun SettingsPage(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("主题模式", style = MaterialTheme.typography.titleMediumEmphasized, fontFamily = FontStore.mixed(600))
                         Text(
-                            "当前：${themeMode.label} · 生效${if (dark) "暗色" else "亮色"} · 系统当前${if (systemDark) "暗色" else "亮色"}",
+                            "切换后立即生效，并保存到本机偏好。",
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = FontStore.mixed(400),
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(8.dp))
                 ButtonGroup(
                     overflowIndicator = { state ->
                         FilledTonalButton(onClick = { state.show() }, shape = RoundedCornerShape(50)) {
@@ -2213,13 +2214,6 @@ fun SettingsPage(
                         )
                     }
                 }
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    "“跟随系统”通过 Compose isSystemInDarkTheme() 读取系统主题；切换立即生效并保存到本机偏好。配色由官方 material-color-utilities 的 HCT/CAM16 从种子色计算：Compose 48 个 ColorScheme 角色 + 8 个 Expressive 扩展角色（共 56 角色），切换不改变种子色。",
-                    style = MaterialTheme.typography.bodySmall,
-                    fontFamily = FontStore.mixed(400),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
 
             SettingsCard("账号与登录") {
@@ -2232,14 +2226,18 @@ fun SettingsPage(
                         Text(
                             when (authState) {
                                 "authenticated" -> "已登录"
-                                "expired" -> "会话已过期"
+                                "expired" -> "登录已过期"
                                 else -> "未登录"
                             },
                             style = MaterialTheme.typography.titleMediumEmphasized,
                             fontFamily = FontStore.mixed(600),
                         )
                         Text(
-                            "登录窗为真实 WebView2 Google 登录，与隐藏播放桥共用持久会话与本地中继；Cookie 不会进入日志或 IPC。",
+                            when (authState) {
+                                "authenticated" -> "已连接到你的 YouTube Music 账号。"
+                                "expired" -> "登录已过期，请重新登录。"
+                                else -> "登录后可查看歌单、喜欢的歌曲和推荐内容。"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = FontStore.mixed(400),
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -2260,7 +2258,7 @@ fun SettingsPage(
                             Text(
                                 when {
                                     loggingIn -> "登录中…"
-                                    connection != SidecarConnection.CONNECTED -> "等待后端连接"
+                                    connection != SidecarConnection.CONNECTED -> "连接后可登录"
                                     authState == "expired" -> "重新登录"
                                     else -> "登录"
                                 },
@@ -2272,7 +2270,7 @@ fun SettingsPage(
                 if (connection != SidecarConnection.CONNECTED) {
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        "后端未连接，登录按钮暂不可用。下一步：先在上方「后端与连接」点击重连。",
+                        "服务未连接，暂时无法登录。请在下方“诊断与连接”中重连。",
                         style = MaterialTheme.typography.bodySmall,
                         fontFamily = FontStore.mixed(400),
                         color = MaterialTheme.colorScheme.error,
@@ -2284,29 +2282,37 @@ fun SettingsPage(
                         loginMessage,
                         style = MaterialTheme.typography.bodySmall,
                         fontFamily = FontStore.mixed(500),
-                        color = if (loginMessage.contains("失败") || loginMessage.contains("未完成") || loginMessage.contains("未连接"))
-                            MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                        color = if (loginMessage.contains("失败") || loginMessage.contains("未完成") ||
+                            loginMessage.contains("未连接") || loginMessage.contains("过期") ||
+                            loginMessage.contains("尚未登录")
+                        ) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        },
                     )
                 }
             }
 
             SettingsCard("网络与代理") {
+                val pxy = proxy
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     SymbolIcon("lan", tint = MaterialTheme.colorScheme.primary)
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("网络与代理", style = MaterialTheme.typography.titleMediumEmphasized, fontFamily = FontStore.mixed(600))
-                        Text(
-                            if (proxy?.relayReady == true) "本地中继已就绪 · 所有出站经 Egress/中继" else
-                                if (proxy != null) "本地中继未就绪（直连或系统模式可能无中继）" else "读取已保存的代理配置…",
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontStore.mixed(400),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                    val statusText = when {
+                        pxy == null -> "正在读取网络设置…"
+                        pxy.relayReady -> "网络设置已生效"
+                        pxy.mode == "manual" -> "代理尚未就绪，请保存后重试"
+                        else -> "未使用本地代理"
                     }
+                    Text(
+                        statusText,
+                        style = MaterialTheme.typography.titleSmallEmphasized,
+                        fontFamily = FontStore.mixed(600),
+                        modifier = Modifier.weight(1f),
+                    )
                     if (proxyLoading) LoadingIndicator(modifier = Modifier.size(22.dp))
                 }
                 val loadErrText = proxyLoadError
-                val pxy = proxy
                 if (loadErrText != null) {
                     Spacer(Modifier.height(8.dp))
                     Text(loadErrText, style = MaterialTheme.typography.bodySmall, fontFamily = FontStore.mixed(400), color = MaterialTheme.colorScheme.error)
@@ -2315,8 +2321,8 @@ fun SettingsPage(
                         Text("重试读取", fontFamily = FontStore.mixed(500))
                     }
                 } else if (pxy != null) {
-                    Spacer(Modifier.height(10.dp))
-                    Text("模式（直连 / 系统 / 手动；分流规则可叠加）", style = MaterialTheme.typography.bodySmall, fontFamily = FontStore.mixed(500))
+                    Spacer(Modifier.height(8.dp))
+                    Text("连接方式", style = MaterialTheme.typography.bodySmall, fontFamily = FontStore.mixed(500))
                     Spacer(Modifier.height(6.dp))
                     ButtonGroup(
                         overflowIndicator = { state ->
@@ -2325,12 +2331,15 @@ fun SettingsPage(
                             }
                         },
                     ) {
-                        toggleableItem(checked = proxyMode == "direct", label = "直连", onCheckedChange = { proxyMode = "direct"; proxyMsg = null })
-                        toggleableItem(checked = proxyMode == "system", label = "系统", onCheckedChange = { proxyMode = "system"; proxyMsg = null })
-                        toggleableItem(checked = proxyMode == "manual", label = "手动", onCheckedChange = { proxyMode = "manual"; proxyMsg = null })
-                        toggleableItem(checked = pxy.displayMode == "rule", label = "规则", onCheckedChange = { if (proxyMode == "direct") proxyMode = "manual" })
+                        proxyModeOptions().forEach { option ->
+                            toggleableItem(
+                                checked = proxyMode == option.value,
+                                label = option.label,
+                                onCheckedChange = { proxyMode = option.value; proxyMsg = null },
+                            )
+                        }
                     }
-                    if (pxy.mode == "manual" || proxyMode == "manual") {
+                    if (proxyMode == "manual") {
                         Spacer(Modifier.height(10.dp))
                         ButtonGroup(
                             overflowIndicator = { state ->
@@ -2348,7 +2357,7 @@ fun SettingsPage(
                             OutlinedTextField(
                                 value = proxyHost,
                                 onValueChange = { proxyHost = it; proxyMsg = null },
-                                label = { Text("代理地址（主机）", fontFamily = FontStore.mixed(400)) },
+                                label = { Text("代理地址", fontFamily = FontStore.mixed(400)) },
                                 singleLine = true,
                                 modifier = Modifier.weight(1f).onFocusChanged { onTextInputFocus(it.isFocused) },
                             )
@@ -2363,11 +2372,15 @@ fun SettingsPage(
                         }
                         Spacer(Modifier.height(8.dp))
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Switch(checked = proxyAuthOn, onCheckedChange = { proxyAuthOn = it; proxyMsg = null })
-                            Text("代理认证", style = MaterialTheme.typography.bodyMedium, fontFamily = FontStore.mixed(500))
+                            Switch(
+                                checked = proxyAuthOn,
+                                onCheckedChange = { proxyAuthOn = it; proxyMsg = null },
+                                modifier = Modifier.accessibleLabel("使用代理认证"),
+                            )
+                            Text("使用代理认证", style = MaterialTheme.typography.bodyMedium, fontFamily = FontStore.mixed(500))
                             if (pxy.hasPassword) {
                                 Text(
-                                    "已保存密码（不回显）",
+                                    "已保存密码",
                                     style = MaterialTheme.typography.bodySmall,
                                     fontFamily = FontStore.mixed(400),
                                     color = MaterialTheme.colorScheme.primary,
@@ -2399,29 +2412,69 @@ fun SettingsPage(
                     Spacer(Modifier.height(10.dp))
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     Spacer(Modifier.height(10.dp))
-                    Text(
-                        "分流规则（当前 ${proxyRules.size} 条；默认按当前模式出站，命中规则时按 direct/proxy 行动）",
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontStore.mixed(500),
-                    )
-                    proxyRules.forEachIndexed { idx, rule ->
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                "${rule.pattern} → ${if (rule.action == "direct") "直连" else "代理"}",
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontFamily = FontStore.mixed(400),
-                                modifier = Modifier.weight(1f),
+                                "分流规则",
+                                style = MaterialTheme.typography.titleMediumEmphasized,
+                                fontFamily = FontStore.mixed(600),
                             )
-                            TextButton(onClick = { proxyRules = proxyRules.filterIndexed { i, _ -> i != idx }; proxyMsg = null }) {
-                                Text("删除", fontFamily = FontStore.mixed(500))
+                            Text(
+                                "启用后，在所选连接方式的基础上按规则分流。",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontStore.mixed(400),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = rulesEnabled,
+                            onCheckedChange = { rulesEnabled = it; proxyMsg = null },
+                            modifier = Modifier.accessibleLabel("启用分流规则"),
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    if (proxyRules.isEmpty()) {
+                        Text(
+                            if (rulesEnabled) "暂无规则，请在下方添加。" else "暂无规则。",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontStore.mixed(400),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        if (!rulesEnabled) {
+                            Text(
+                                "分流规则已关闭，保存后将清空规则。",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontStore.mixed(400),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        proxyRules.forEachIndexed { idx, rule ->
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(
+                                    rule.pattern,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontFamily = FontStore.mixed(400),
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    if (rule.action == "direct") "直连" else "走代理",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontStore.mixed(500),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                TextButton(onClick = { proxyRules = proxyRules.filterIndexed { i, _ -> i != idx }; proxyMsg = null }) {
+                                    Text("删除", fontFamily = FontStore.mixed(500))
+                                }
                             }
                         }
                     }
+                    Spacer(Modifier.height(4.dp))
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
                             value = ruleInput,
                             onValueChange = { ruleInput = it },
-                            label = { Text("规则域名（如 *.example.com）", fontFamily = FontStore.mixed(400)) },
+                            label = { Text("域名规则（如 *.example.com）", fontFamily = FontStore.mixed(400)) },
                             singleLine = true,
                             modifier = Modifier.weight(1f).onFocusChanged { onTextInputFocus(it.isFocused) },
                         )
@@ -2431,39 +2484,50 @@ fun SettingsPage(
                                 if (pat.isNotEmpty()) {
                                     proxyRules = proxyRules + ProxyRule(pat, ruleAction)
                                     ruleInput = ""
+                                    rulesEnabled = true
                                     proxyMsg = null
                                 }
                             },
+                            enabled = ruleInput.isNotBlank(),
                             shape = RoundedCornerShape(50),
                         ) { Text("添加", fontFamily = FontStore.mixed(500)) }
                     }
-                    Spacer(Modifier.height(4.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("proxy" to "代理", "direct" to "直连").forEach { (k, label) ->
-                            TextButton(onClick = { ruleAction = k }) {
-                                Text(
-                                    (if (ruleAction == k) "● " else "○ ") + label,
-                                    fontFamily = FontStore.mixed(if (ruleAction == k) 700 else 400),
-                                    color = if (ruleAction == k) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
+                    Spacer(Modifier.height(6.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            "命中后",
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontStore.mixed(400),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        ButtonGroup(
+                            overflowIndicator = { state ->
+                                FilledTonalButton(onClick = { state.show() }, shape = RoundedCornerShape(50)) {
+                                    Text("更多", fontFamily = FontStore.mixed(500))
+                                }
+                            },
+                        ) {
+                            toggleableItem(
+                                checked = ruleAction == "proxy",
+                                label = "走代理",
+                                onCheckedChange = { ruleAction = "proxy" },
+                            )
+                            toggleableItem(
+                                checked = ruleAction == "direct",
+                                label = "直连",
+                                onCheckedChange = { ruleAction = "direct" },
+                            )
                         }
                     }
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        "当前摘要：${pxy.summary}",
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontStore.mixed(400),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
                     Spacer(Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                         Button(
                             onClick = {
                                 if (client == null || connection != SidecarConnection.CONNECTED) return@Button
                                 val portNum = proxyPort.trim().toIntOrNull()
-                                if (proxyMode == "manual" && (proxyHost.isBlank() || portNum == null || portNum !in 1..65535)) {
-                                    proxyMsg = "保存失败：手动模式需要填写主机与非空端口（1..65535）。下一步：补全后重试。"
+                                val validation = proxySaveValidationError(proxyMode, proxyHost.trim(), portNum)
+                                if (validation != null) {
+                                    proxyMsg = validation
                                     return@Button
                                 }
                                 proxyBusy = true
@@ -2482,7 +2546,7 @@ fun SettingsPage(
                                                 put("auth_on", proxyAuthOn)
                                             }
                                             putJsonArray("rules") {
-                                                proxyRules.forEach { r ->
+                                                savedProxyRules(rulesEnabled, proxyRules).forEach { r ->
                                                     addJsonObject {
                                                         put("pattern", r.pattern)
                                                         put("action", r.action)
@@ -2493,9 +2557,9 @@ fun SettingsPage(
                                         val res = client.callAsync("proxy.set", params, 20_000)
                                         val p = JsonCodec.parseProxy(res)
                                         syncProxyForm(p)
-                                        proxyMsg = "保存成功并已应用 · 本地中继${if (p.relayReady) "已就绪" else "未就绪（直连/系统模式可能无需中继）"}"
+                                        proxyMsg = if (p.relayReady) "已保存并生效" else "已保存"
                                     } catch (e: Exception) {
-                                        proxyMsg = friendlyError("保存代理配置失败", e)
+                                        proxyMsg = friendlyError("保存网络与代理设置失败", e)
                                     } finally {
                                         proxyBusy = false
                                     }
@@ -2518,14 +2582,14 @@ fun SettingsPage(
                                         val res = client.callAsync("proxy.test", buildJsonObject { }, 30_000)
                                         val t = JsonCodec.parseProxyTest(res)
                                         val okCount = t.targets.count { it.ok }
-                                        proxyTestMsg = "网络探测：${if (t.ok) "全部通过" else "存在失败"}（$okCount/${t.targets.size}，${t.elapsedMs} ms）" +
-                                            t.targets.joinToString("；") { x ->
-                                                "\n· ${x.name}：${if (x.ok) "通过" else "失败"} ${x.totalMs}ms" +
-                                                    (x.httpStatus?.let { " HTTP $it" } ?: "") +
-                                                    if (!x.ok) " · ${x.reason} ${x.suggestion}" else ""
+                                        proxyTestMsg = "连接测试：${if (t.ok) "全部通过" else "部分失败"}（$okCount/${t.targets.size}，${t.elapsedMs}ms）" +
+                                            t.targets.joinToString("") { x ->
+                                                val status = x.httpStatus?.let { "，状态$it" } ?: ""
+                                                "\n· ${x.name}：${if (x.ok) "通过" else "失败"}（${x.totalMs}ms$status）" +
+                                                    if (!x.ok) " ${x.reason} ${x.suggestion}".trimEnd() else ""
                                             }
                                     } catch (e: Exception) {
-                                        proxyTestMsg = friendlyError("网络探测失败", e)
+                                        proxyTestMsg = friendlyError("连接测试失败", e)
                                     } finally {
                                         proxyBusy = false
                                     }
@@ -2546,7 +2610,7 @@ fun SettingsPage(
                             pMsg,
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = FontStore.mixed(500),
-                            color = if (pMsg.contains("成功")) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                            color = if (pMsg.contains("失败")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
                         )
                     }
                     val pTestMsg = proxyTestMsg
@@ -2562,17 +2626,17 @@ fun SettingsPage(
                 }
             }
 
-            SettingsCard("后端与连接") {
+            SettingsCard("诊断与连接") {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     ConnectionChip(connection)
                     Text(
                         when (connection) {
-                            SidecarConnection.CONNECTED -> "kordwin-sidecar.exe 已连接（JSON-RPC 2.0 / NDJSON）"
-                            SidecarConnection.CONNECTING -> "正在启动并连接 kordwin-sidecar.exe…"
-                            SidecarConnection.RESTARTING -> "后端断开，正在自动重启…"
-                            SidecarConnection.DISCONNECTED -> "后端已断开"
-                            SidecarConnection.FAILED -> "后端启动/重试失败"
-                            SidecarConnection.NO_SIDECAR -> "未找到 kordwin-sidecar.exe"
+                            SidecarConnection.CONNECTED -> "服务已连接"
+                            SidecarConnection.CONNECTING -> "正在连接服务…"
+                            SidecarConnection.RESTARTING -> "连接已断开，正在重连…"
+                            SidecarConnection.DISCONNECTED -> "服务已断开"
+                            SidecarConnection.FAILED -> "服务连接失败"
+                            SidecarConnection.NO_SIDECAR -> "未找到服务程序"
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         fontFamily = FontStore.mixed(400),
@@ -2596,7 +2660,7 @@ fun SettingsPage(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text("失败详情", style = MaterialTheme.typography.labelLarge, fontFamily = FontStore.mixed(600), color = MaterialTheme.colorScheme.error)
+                            Text("连接详情", style = MaterialTheme.typography.labelLarge, fontFamily = FontStore.mixed(600), color = MaterialTheme.colorScheme.error)
                             Text(
                                 failDetailText,
                                 style = MaterialTheme.typography.bodySmall,
@@ -2615,32 +2679,25 @@ fun SettingsPage(
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "版本：Kordwin ${hello?.appVersion ?: "0.1.0"} · ${hello?.stage ?: "P8-R3"} · ${hello?.buildId ?: "—"}",
-                    style = MaterialTheme.typography.bodyMedium.copy(
-                        fontFamily = FontStore.roboto(500),
-                        fontFeatureSettings = "tnum",
-                    ),
-                )
-                Text(
-                    "协议：JSON-RPC ${hello?.protocolVersion ?: "1.0"} · 数据目录：$dataDir",
+                    "服务程序：${exePath ?: "—"}",
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontStore.mixed(400),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Text(
-                    "后端程序：${exePath ?: "—"}",
+                    "应用日志：$cmpLogPath",
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontStore.mixed(400),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Text(
-                    "CMP 日志：$cmpLogPath",
+                    "服务日志：$stderrLogPath",
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontStore.mixed(400),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Text(
-                    "Sidecar stderr：$stderrLogPath · 日志目录：$logsDir",
+                    "日志目录：$logsDir",
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontStore.mixed(400),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -2648,18 +2705,12 @@ fun SettingsPage(
                 if (!stderrTailText.isNullOrBlank()) {
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "stderr 尾部：$stderrTailText",
+                        "最近错误：$stderrTailText",
                         style = MaterialTheme.typography.bodySmall,
                         fontFamily = FontStore.mixed(400),
                         color = MaterialTheme.colorScheme.error,
                     )
                 }
-                Text(
-                    "能力：${hello?.capabilities?.joinToString("、") ?: "—"}",
-                    style = MaterialTheme.typography.bodySmall,
-                    fontFamily = FontStore.mixed(400),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     OutlinedButton(
@@ -2693,14 +2744,20 @@ fun SettingsPage(
                         bMsg,
                         style = MaterialTheme.typography.bodySmall,
                         fontFamily = FontStore.mixed(400),
-                        color = MaterialTheme.colorScheme.primary,
+                        color = if (bMsg.contains("失败")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
                     )
                 }
-            }
-
-            SettingsCard("诊断包") {
+                Spacer(Modifier.height(10.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Spacer(Modifier.height(10.dp))
                 Text(
-                    "导出本地诊断 zip（包含脱敏的 kordwin.log、bridge.log、cmp-ui.log、sidecar-stderr.log 与系统信息；不含 Cookie/密码/代理地址）。零遥测，仅写入本地。",
+                    "诊断包",
+                    style = MaterialTheme.typography.titleMediumEmphasized,
+                    fontFamily = FontStore.mixed(600),
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "导出包含已脱敏日志与系统信息的压缩包，不包含账号凭据、密码或代理地址。",
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontStore.mixed(400),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -2738,9 +2795,12 @@ fun SettingsPage(
                     ) {
                         SymbolIcon("folder", size = 18.dp)
                         Spacer(Modifier.width(6.dp))
-                        Text("另存为目录…", fontFamily = FontStore.mixed(500))
+                        Text("选择目录并导出…", fontFamily = FontStore.mixed(500))
                     }
-                    if (!diagPath.isNullOrBlank()) {
+                }
+                if (!diagPath.isNullOrBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         OutlinedButton(
                             onClick = { copyTextToClipboard(diagPath ?: ""); diagMsg = "已复制路径：$diagPath" },
                             shape = RoundedCornerShape(50),
@@ -2758,7 +2818,7 @@ fun SettingsPage(
                 if (!diagDir.isNullOrBlank()) {
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "上次选择目录：$diagDir",
+                        "上次保存位置：$diagDir",
                         style = MaterialTheme.typography.bodySmall,
                         fontFamily = FontStore.mixed(400),
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -2777,9 +2837,9 @@ fun SettingsPage(
             }
 
             SettingsCard("关于 Kordwin") {
-                val version = hello?.appVersion ?: "0.1.0"
-                val stage = hello?.stage ?: "P8-R2b"
-                val buildId = hello?.buildId ?: "—"
+                val version = hello?.appVersion?.takeIf { it.isNotBlank() } ?: BuildInfo.APP_VERSION
+                val stage = hello?.stage?.takeIf { it.isNotBlank() } ?: BuildInfo.STAGE
+                val buildId = hello?.buildId?.takeIf { it.isNotBlank() } ?: BuildInfo.BUILD_ID
                 Text(
                     "Kordwin v$version",
                     style = MaterialTheme.typography.titleLargeEmphasized,
@@ -2787,19 +2847,13 @@ fun SettingsPage(
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "阶段：$stage · build_id：$buildId · 提交：$buildId",
+                    "构建：$stage · $buildId",
                     style = MaterialTheme.typography.bodyMedium.copy(
                         fontFamily = FontStore.roboto(500),
                         fontFeatureSettings = "tnum",
                     ),
                 )
                 Spacer(Modifier.height(4.dp))
-                Text(
-                    "协议：JSON-RPC ${hello?.protocolVersion ?: "1.0"}",
-                    style = MaterialTheme.typography.bodySmall,
-                    fontFamily = FontStore.roboto(400),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
                 Text(
                     "数据目录：$dataDir",
                     style = MaterialTheme.typography.bodySmall,
@@ -2846,7 +2900,7 @@ fun SettingsPage(
                 }
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "字体与配色均来自官方开源组件：Material Symbols Outlined（Apache-2.0，子集化保留可变轴与许可证）、Roboto Flex（OFL 1.1）、material-color-utilities（Apache-2.0）。旧版 egui 界面保留在仓库中，不作为 CMP 生产路径。零遥测。",
+                    "界面字体与配色来自开源组件，许可证可在上方查看。",
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontStore.mixed(400),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -2886,7 +2940,7 @@ fun SettingsPage(
                     Spacer(Modifier.height(8.dp))
                     if (text.isBlank()) {
                         Text(
-                            "未找到许可证文本资源，请查看安装目录 licenses/${entry.resource.substringAfterLast('/')}。",
+                            "未找到许可证文本，请查看安装目录中的 licenses 文件夹。",
                             style = MaterialTheme.typography.bodySmall,
                             fontFamily = FontStore.mixed(400),
                         )
@@ -2921,21 +2975,21 @@ private fun copyTextToClipboard(text: String) {
 }
 
 private suspend fun openFolderForPath(client: SidecarClient?, path: String): String {
-    if (path.isBlank()) return "打开失败：路径为空。"
+    if (path.isBlank()) return "打开失败：没有可打开的路径。"
     if (client != null && client.connection.value == SidecarConnection.CONNECTED) {
         val res = runCatching {
             client.callAsync("diag.open_folder", buildJsonObject { put("path", path) }, 6_000)
         }
         if (res.isSuccess) return "已在文件管理器中打开：$path"
         val err = res.exceptionOrNull()?.message ?: "unknown"
-        return "打开失败：$err。下一步：手动打开所在目录。"
+        return "打开失败，请手动打开所在文件夹。"
     }
     val fallback = runCatching {
         val target = File(path)
         val dir = if (target.isDirectory) target else target.parentFile ?: target
         if (Desktop.isDesktopSupported()) Desktop.getDesktop().open(dir)
-        else return "打开失败：当前系统不支持桌面打开。"
-        "已打开目录：${dir.absolutePath}"
+        else return "打开失败：当前系统不支持打开文件夹。"
+        "已打开文件夹：${dir.absolutePath}"
     }
     return fallback.getOrElse { "打开失败：${it.message ?: "未知错误"}" }
 }
@@ -3022,7 +3076,7 @@ fun FloatingPlaybar(
             )
             Text(
                 when {
-                    playback.isError -> playback.error ?: "播放失败：播放通道返回错误。下一步：检查代理/网络后重试。"
+                    playback.isError -> displayPlaybackError(playback.error)
                     playback.state == "idle" && !playback.hasTrack -> "队列为空 · 从曲库或搜索选择歌曲"
                     else -> playback.artist.ifBlank { "—" }
                 },
@@ -3240,31 +3294,33 @@ internal fun friendlyError(prefix: String, e: Throwable): String {
         val msg = sanitizeLogLine(e.message ?: "").trim()
         return when {
             msg.contains("下一步") -> "$prefix：$msg"
-            e.code == -32002 -> "$prefix：登录已过期。下一步：在设置页重新登录后重试。"
-            e.code == -32001 -> "$prefix：尚未登录。下一步：在设置页完成登录。"
-            e.code == -32003 -> "$prefix：本地中继未就绪。下一步：在设置→网络与代理中保存手动代理后重试。"
-            e.code == -32000 -> "$prefix：请求超时。下一步：检查代理与网络后重试。"
-            e.code == -32099 -> "$prefix：后端已断开。下一步：等待自动重连或在设置中点击重连。"
-            else -> "$prefix：${msg.ifBlank { "未知错误" }}。下一步：稍后重试或导出诊断日志。"
+            e.code == -32002 -> "$prefix：登录已过期，请重新登录后再试。"
+            e.code == -32001 -> "$prefix：尚未登录，请先登录。"
+            e.code == -32003 -> "$prefix：代理尚未就绪，请在设置中检查网络与代理。"
+            e.code == -32000 -> "$prefix：请求超时，请检查网络或代理后重试。"
+            e.code == -32099 -> "$prefix：服务已断开，请等待自动重连或在设置中重连。"
+            else -> "$prefix：${msg.ifBlank { "未知错误" }}。"
         }
     }
-    val raw = sanitizeLogLine(e.message ?: "").trim()
-    val lower = raw.lowercase()
+    val original = e.message ?: ""
+    val raw = sanitizeLogLine(original).trim()
+    val lower = original.lowercase()
     val reason = when {
-        raw.isBlank() -> "未知错误"
-        lower.contains("timeout") || raw.contains("超时") -> "请求超时"
+        original.isBlank() -> "未知错误，请稍后重试"
+        lower.contains("timeout") || original.contains("超时") -> "请求超时，请检查网络或代理后重试"
         lower.contains("connection refused") || lower.contains("failed to connect") ||
             lower.contains("connectexception") || lower.contains("unreachable") ->
             "无法连接到服务，请检查网络或代理设置"
         lower.contains("unknownhost") || lower.contains("name or service not known") ||
             lower.contains("temporary failure in name resolution") ->
             "无法解析服务器地址，请检查网络或代理设置"
-        lower.contains("sidecar_disconnected") || lower.contains("sidecar 进程") -> "后端已断开"
+        lower.contains("sidecar_disconnected") || lower.contains("sidecar 进程") || lower.contains("sidecar进程") ->
+            "服务已断开，请等待自动重连或在设置中重连"
         lower.contains("ssl") || lower.contains("handshake") || lower.contains("certificate") ->
             "安全连接失败，请检查网络或代理设置"
         lower.contains("invalid json") || lower.contains("unexpected") && lower.contains("json") ->
-            "返回数据无法解析"
-        else -> raw.take(160)
+            "返回数据无法解析，请稍后重试"
+        else -> "操作未完成，请稍后重试"
     }
-    return "$prefix：$reason。下一步：稍后重试或检查网络/代理。"
+    return "$prefix：$reason。"
 }

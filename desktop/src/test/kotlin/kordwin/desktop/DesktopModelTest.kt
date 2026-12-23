@@ -92,12 +92,12 @@ class DesktopModelTest {
         assertEquals(3, ps.queueLen)
 
         val hello = """
-        {"protocol_version":"1.0","app_version":"0.1.0","stage":"P8-R3","build_id":"abc1234","data_dir":"/tmp/k",
+        {"protocol_version":"1.0","app_version":"${BuildInfo.APP_VERSION}","stage":"${BuildInfo.STAGE}","build_id":"abc1234","data_dir":"/tmp/k",
          "logs":{"kordwin":"/tmp/k/logs/kordwin.log","bridge":"/tmp/k/logs/bridge.log"},"capabilities":["auth","library","playback"]}
         """.trimIndent()
         val h = JsonCodec.parseHello(JsonCodec.json.parseToJsonElement(hello) as JsonObject)
         assertEquals("1.0", h.protocolVersion)
-        assertEquals("P8-R3", h.stage)
+        assertEquals(BuildInfo.STAGE, h.stage)
         assertEquals("abc1234", h.buildId)
         assertTrue(h.capabilities.contains("playback"))
     }
@@ -148,6 +148,56 @@ class DesktopModelTest {
     }
 
     @Test
+    fun proxyModeUiIsExclusiveThreeModesAndRulesAreIndependent() {
+        val options = proxyModeOptions()
+        assertEquals(listOf("direct", "system", "manual"), options.map { it.value })
+        assertEquals(listOf("直连", "系统", "手动"), options.map { it.label })
+        assertEquals("manual", normalizeProxyMode("manual", "rule"))
+        assertEquals("direct", normalizeProxyMode("direct", "rule"))
+        assertEquals("system", normalizeProxyMode("system", "rule"))
+        assertEquals(1, options.count { it.value == normalizeProxyMode("manual", "rule") })
+        assertEquals(1, options.count { it.value == normalizeProxyMode("system", "rule") })
+
+        val rule = ProxyRule("*.local.test", "direct")
+        assertEquals(emptyList(), savedProxyRules(false, listOf(rule)))
+        assertEquals(listOf(rule), savedProxyRules(true, listOf(rule)))
+        assertTrue(proxySaveValidationError("direct", "", null) == null)
+        assertTrue(proxySaveValidationError("system", "", null) == null)
+        assertEquals(
+            "保存失败：请填写代理地址和端口（端口范围 1–65535）。",
+            proxySaveValidationError("manual", "", 1080),
+        )
+        assertTrue(proxySaveValidationError("manual", "127.0.0.1", null) != null)
+        assertTrue(proxySaveValidationError("manual", "127.0.0.1", 1080) == null)
+        println("KOTLIN_PROXY_UI modes=3 exclusive=true rules_independent=true validation=true PASS")
+    }
+
+    @Test
+    fun buildInfoStageVersionAndUpgradeUuidAreShared() {
+        assertTrue(BuildInfo.STAGE.matches(Regex("P[0-9]+-R[0-9]+[a-z]?")))
+        assertEquals("0.1.0", BuildInfo.APP_VERSION)
+        assertEquals("1f7a5e6d-9c30-4b1d-8b6c-1d2f3a4b5c6d", BuildInfo.UPGRADE_UUID)
+        val line = appVersionLine()
+        assertEquals("Kordwin v${BuildInfo.APP_VERSION} · ${BuildInfo.STAGE} · ${BuildInfo.BUILD_ID}", line)
+        assertTrue(line.contains(BuildInfo.STAGE))
+        println("KOTLIN_BUILD_INFO stage=${BuildInfo.STAGE} version=${BuildInfo.APP_VERSION} build=${BuildInfo.BUILD_ID} upgrade_uuid_fixed=true PASS")
+    }
+
+    @Test
+    fun playbackErrorCopyIsUserFacing() {
+        assertEquals("播放队列为空，请从曲库或搜索选择歌曲。", displayPlaybackError("playback_error:queue is empty"))
+        assertEquals(
+            "播放尚未就绪，请在设置中检查代理设置后重试。",
+            displayPlaybackError("播放通道未就绪：本地中继未就绪（未启动）。"),
+        )
+        assertTrue(displayPlaybackError("无法启动隐藏播放桥：WebView2 error").contains("播放组件未能启动"))
+        assertTrue(displayPlaybackError("需要登录").contains("登录"))
+        assertEquals("播放失败，请检查网络或代理后重试。", displayPlaybackError(null))
+        assertEquals("播放失败，请检查网络或代理后重试。", displayPlaybackError("playback_error:unknown_code"))
+        println("KOTLIN_PLAYBACK_COPY queue_empty=true relay=true bridge=true fallback=true PASS")
+    }
+
+    @Test
     fun loginButtonStateMachineAndLogSanitizer() {
         assertFalse(canStartLogin(SidecarConnection.NO_SIDECAR, false))
         assertFalse(canStartLogin(SidecarConnection.CONNECTING, false))
@@ -156,7 +206,7 @@ class DesktopModelTest {
         assertTrue(canStartLogin(SidecarConnection.CONNECTED, false))
         val sanitized = sanitizeLogLine("Cookie: SID=abc; SAPISID=xyz password=hunter2 http://a:b@127.0.0.1:7890")
         assertEquals("<redacted: sensitive line>", sanitized)
-        val normal = sanitizeLogLine("hello ok stage=P8-R2a exe=C:\\Program Files\\Kordwin\\kordwin-sidecar.exe")
+        val normal = sanitizeLogLine("hello ok stage=${BuildInfo.STAGE} exe=C:\\Program Files\\Kordwin\\kordwin-sidecar.exe")
         assertTrue(normal.contains("hello ok"))
         assertTrue(normal.contains("Program Files"))
         println("KOTLIN_LOGIN_STATE connecting=false connected=true busy=false sanitizer=PASS")
@@ -444,7 +494,7 @@ class DesktopModelTest {
     fun errorsAreReadableAndCrashLogIsSanitized() {
         val net = friendlyError("搜索失败", RuntimeException("Failed to connect https://example.test/path?q=secret_value&token=abc"))
         assertContains(net, "搜索失败")
-        assertContains(net, "下一步")
+        assertContains(net, "请检查网络或代理设置")
         assertFalse(net.contains("https://"), "raw URL leaked: $net")
         assertFalse(net.contains("secret_value"), "query leaked: $net")
         val timeout = friendlyError("加载失败", RuntimeException("timeout:search.query"))

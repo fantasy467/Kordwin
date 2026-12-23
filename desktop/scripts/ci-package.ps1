@@ -58,6 +58,8 @@ if ($iconsListed -lt 60) { throw "icons-used.txt too small/empty: $iconsListed" 
 if (-not (Test-Path (Join-Path $AppDir 'licenses\MaterialSymbols-LICENSE.txt'))) { throw "MaterialSymbols license missing in app-image" }
 if (-not (Test-Path (Join-Path $AppDir 'licenses\RobotoFlex-OFL.txt'))) { throw "RobotoFlex license missing in app-image" }
 if (-not (Test-Path (Join-Path $AppDir 'licenses\MaterialColorUtilities-LICENSE.txt'))) { throw "MaterialColorUtilities license missing in app-image" }
+if (-not (Test-Path (Join-Path $AppDir 'runtime\bin\server\classes.jsa'))) { throw "runtime/bin/server/classes.jsa missing in app-image" }
+if (Test-Path (Join-Path $AppDir 'runtime\bin\server\classes_nocoops.jsa')) { throw "unused classes_nocoops.jsa still present in app-image" }
 Write-Host "FONT_BUNDLED_BYTES=$fontBytes ICONS_LISTED=$iconsListed FONT_VERIFY=PASS"
 
 # Locate installers produced by Gradle packageReleaseMsi/packageReleaseExe

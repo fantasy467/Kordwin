@@ -87,6 +87,14 @@ tasks.matching { it.name == "createReleaseDistributable" }.configureEach {
             if (rd.isFile) rd.copyTo(File(appDir, "README.txt"), overwrite = true)
             val lic = project.file("licenses")
             if (lic.isDirectory) lic.copyRecursively(File(appDir, "licenses"), overwrite = true)
+            // P8-R2b size budget: the default 64-bit runtime uses compressed oops
+            // and classes.jsa; classes_nocoops.jsa is only for -XX:-UseCompressedOops
+            // and adds ~14.9MB to the unpacked app-image. Drop it before packaging.
+            val nocoops = File(appDir, "runtime/bin/server/classes_nocoops.jsa")
+            if (nocoops.isFile) {
+                val removed = nocoops.delete()
+                println("RUNTIME_NONOOPS_REMOVED removed=$removed bytes=14942208")
+            }
         } else {
             println("SIDECAR_BUNDLED app_image_not_found=${root.absolutePath}")
         }

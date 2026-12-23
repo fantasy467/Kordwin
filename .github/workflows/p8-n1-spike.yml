@@ -243,12 +243,14 @@ jobs:
           . .\spike\scripts\win-ui-harness.ps1
           $exe = (Resolve-Path "spike/audio-cli/target/release/kordwin-audio-spike.exe").Path
           foreach ($client in @("web_remix", "web", "android", "ios")) {
-            Run-Captured -Exe $exe -ArgumentLine "--client $client --video-id dQw4w9WgXcQ --duration 5 --memory --decode-only" -OutPath "out/p8-n1b-windows/audio-client-$client.out.log" -ErrPath "out/p8-n1b-windows/audio-client-$client.err.log" -TimeoutMs 120000
+            Write-Host "AUDIO_CLIENT_START client=$client"
+            Run-Captured -Exe $exe -ArgumentLine "--client $client --video-id dQw4w9WgXcQ --duration 5 --memory --decode-only" -OutPath "out/p8-n1b-windows/audio-client-$client.out.log" -ErrPath "out/p8-n1b-windows/audio-client-$client.err.log" -TimeoutMs 60000
+            Write-Host "AUDIO_CLIENT_DONE client=$client"
           }
           $summary = "out/p8-n1b-windows/audio-summary.log"
           Get-ChildItem "out/p8-n1b-windows/audio-*.log" | ForEach-Object {
             "=== $($_.Name) ==="
-            Get-Content $_.FullName -ErrorAction SilentlyContinue | Select-String -Pattern "MEMORY|AUDIO_STATS|TRACK_RESULT|AUDIO_SPIKE_RESULT|AUDIO_REAL_OK|AUDIO_IDLE_OK|player |stream selected|http|error|output=|EXE_BYTES|MSEDGEWEBVIEW2|WEBVIEW2" | ForEach-Object { $_.Line }
+            Get-Content $_.FullName -ErrorAction SilentlyContinue | Select-String -Pattern "MEMORY|AUDIO_STATS|TRACK_RESULT|AUDIO_SPIKE_RESULT|AUDIO_REAL_OK|AUDIO_IDLE_OK|player |stream selected|http|error|output=|EXE_BYTES|MSEDGEWEBVIEW2|WEBVIEW2|EXITCODE|BUILD_EXIT|AUDIO_CLIENT" | ForEach-Object { $_.Line }
           } | Out-File -Encoding utf8 $summary
           Get-Content $summary | ForEach-Object { Write-Host $_ }
           exit 0

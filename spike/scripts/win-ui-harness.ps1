@@ -17,6 +17,7 @@ public class WinShot {
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetConsoleWindow();
 }
 "@
 }
@@ -139,7 +140,7 @@ function Measure-ColdStart {
         $handle = [IntPtr]::Zero
         while (-not $p.HasExited -and $sw.ElapsedMilliseconds -lt $PerRunTimeoutMs) {
             $p.Refresh()
-            if ($p.MainWindowHandle -ne [IntPtr]::Zero) { $handle = $p.MainWindowHandle; break }
+            if ($p.MainWindowHandle -ne [IntPtr]::Zero -and [WinShot]::IsWindowVisible($p.MainWindowHandle)) { $handle = $p.MainWindowHandle; break }
             Start-Sleep -Milliseconds 10
         }
         $ms = $sw.ElapsedMilliseconds
@@ -172,11 +173,14 @@ function Capture-AppScreenshot {
         [int]$WaitWindowMs = 15000,
         [int]$SettleMs = 2500
     )
-    $base = [System.IO.Path]::ChangeExtension($OutPath, $null)
+    $outDir = [System.IO.Path]::GetDirectoryName($OutPath)
+    $outStem = [System.IO.Path]::GetFileNameWithoutExtension($OutPath)
+    $base = Join-Path $outDir $outStem
     $screenPath = "${base}-screen.png"
     $pwPath = "${base}-printwindow.png"
     $logPath = "${base}-capture.log"
     $lines = @()
+    try { $console = [WinShot]::GetConsoleWindow(); if ($console -ne [IntPtr]::Zero) { [WinShot]::ShowWindow($console, 0) | Out-Null } } catch {}
     $p = Start-Process -FilePath $Exe -ArgumentList $ArgumentLine -PassThru
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $h = [IntPtr]::Zero
@@ -197,8 +201,9 @@ function Capture-AppScreenshot {
         return
     }
     $lines += "CAPTURE_WINDOW found_ms=$($sw.ElapsedMilliseconds) handle=$h visible=$([WinShot]::IsWindowVisible($h))"
+    Start-Sleep -Milliseconds 1200
     [WinShot]::ShowWindow($h, 5) | Out-Null
-    [WinShot]::SetWindowPos($h, [IntPtr]::Zero, 0, 0, 1280, 800, 0x0004 -bor 0x0010) | Out-Null
+    [WinShot]::SetWindowPos($h, [IntPtr]::Zero, 0, 0, 1280, 800, 0x0040) | Out-Null
     [WinShot]::SetForegroundWindow($h) | Out-Null
     Start-Sleep -Milliseconds $SettleMs
     $rect = New-Object -TypeName "WinShot+RECT"

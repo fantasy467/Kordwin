@@ -44,7 +44,6 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonGroup
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -64,8 +63,11 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.MotionScheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.ShortNavigationBar
 import androidx.compose.material3.ShortNavigationBarItem
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.rememberSliderState
@@ -183,6 +185,11 @@ fun KordwinRoot(
     val dark = resolveDark(themeMode, forcedDark, systemDark)
     val scheme = remember(dark) { KordwinThemes.scheme(dark) }
     val typography = remember { KordwinThemes.typography() }
+    LaunchedEffect(themeMode, dark) {
+        if (forcedDark == null && renderPage == null) {
+            UiPrefs.logEvent("theme applied dark=$dark mode=${themeMode.id}")
+        }
+    }
     MaterialExpressiveTheme(
         colorScheme = scheme,
         motionScheme = MotionScheme.expressive(),
@@ -198,6 +205,7 @@ fun KordwinRoot(
                     themeMode = themeMode,
                     systemDark = systemDark,
                     onThemeModeChange = {
+                        UiPrefs.logEvent("theme click mode=${it.id}")
                         themeMode = it
                         UiPrefs.saveThemeMode(it)
                     },
@@ -2033,6 +2041,33 @@ fun DetailContent(
 // Settings
 // ---------------------------------------------------------------------------
 
+/** Official M3 single-choice segmented row with direct onClick selection. */
+@Composable
+private fun ChoiceSegmentedRow(
+    options: List<Pair<String, String>>,
+    selected: String,
+    onSelect: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    SingleChoiceSegmentedButtonRow(modifier = modifier) {
+        options.forEachIndexed { index, (value, label) ->
+            SegmentedButton(
+                selected = selected == value,
+                onClick = { onSelect(value) },
+                shape = SegmentedButtonDefaults.itemShape(index = index, count = options.size),
+                label = {
+                    Text(
+                        label,
+                        fontFamily = FontStore.mixed(500),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+            )
+        }
+    }
+}
+
 @Composable
 fun SettingsPage(
     client: SidecarClient?,
@@ -2199,21 +2234,15 @@ fun SettingsPage(
                     }
                 }
                 Spacer(Modifier.height(8.dp))
-                ButtonGroup(
-                    overflowIndicator = { state ->
-                        FilledTonalButton(onClick = { state.show() }, shape = RoundedCornerShape(50)) {
-                            Text("更多", fontFamily = FontStore.mixed(500))
-                        }
+                ChoiceSegmentedRow(
+                    options = ThemeMode.entries.map { it.id to it.label },
+                    selected = themeMode.id,
+                    onSelect = { id ->
+                        val mode = ThemeMode.parse(id)
+                        if (themeMode != mode) onThemeModeChange(mode)
                     },
-                ) {
-                    ThemeMode.entries.forEach { mode ->
-                        toggleableItem(
-                            checked = themeMode == mode,
-                            label = mode.label,
-                            onCheckedChange = { if (themeMode != mode) onThemeModeChange(mode) },
-                        )
-                    }
-                }
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
 
             SettingsCard("账号与登录") {
@@ -2324,34 +2353,20 @@ fun SettingsPage(
                     Spacer(Modifier.height(8.dp))
                     Text("连接方式", style = MaterialTheme.typography.bodySmall, fontFamily = FontStore.mixed(500))
                     Spacer(Modifier.height(6.dp))
-                    ButtonGroup(
-                        overflowIndicator = { state ->
-                            FilledTonalButton(onClick = { state.show() }, shape = RoundedCornerShape(50)) {
-                                Text("更多", fontFamily = FontStore.mixed(500))
-                            }
-                        },
-                    ) {
-                        proxyModeOptions().forEach { option ->
-                            toggleableItem(
-                                checked = proxyMode == option.value,
-                                label = option.label,
-                                onCheckedChange = { proxyMode = option.value; proxyMsg = null },
-                            )
-                        }
-                    }
+                    ChoiceSegmentedRow(
+                        options = proxyModeOptions().map { it.value to it.label },
+                        selected = proxyMode,
+                        onSelect = { proxyMode = it; proxyMsg = null },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                     if (proxyMode == "manual") {
                         Spacer(Modifier.height(10.dp))
-                        ButtonGroup(
-                            overflowIndicator = { state ->
-                                FilledTonalButton(onClick = { state.show() }, shape = RoundedCornerShape(50)) {
-                                    Text("更多", fontFamily = FontStore.mixed(500))
-                                }
-                            },
-                        ) {
-                            listOf("socks5" to "SOCKS5", "http" to "HTTP", "https" to "HTTPS").forEach { (k, label) ->
-                                toggleableItem(checked = proxyScheme == k, label = label, onCheckedChange = { proxyScheme = k; proxyMsg = null })
-                            }
-                        }
+                        ChoiceSegmentedRow(
+                            options = listOf("socks5" to "SOCKS5", "http" to "HTTP", "https" to "HTTPS"),
+                            selected = proxyScheme,
+                            onSelect = { proxyScheme = it; proxyMsg = null },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
                         Spacer(Modifier.height(8.dp))
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                             OutlinedTextField(
@@ -2500,24 +2515,11 @@ fun SettingsPage(
                             fontFamily = FontStore.mixed(400),
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                        ButtonGroup(
-                            overflowIndicator = { state ->
-                                FilledTonalButton(onClick = { state.show() }, shape = RoundedCornerShape(50)) {
-                                    Text("更多", fontFamily = FontStore.mixed(500))
-                                }
-                            },
-                        ) {
-                            toggleableItem(
-                                checked = ruleAction == "proxy",
-                                label = "走代理",
-                                onCheckedChange = { ruleAction = "proxy" },
-                            )
-                            toggleableItem(
-                                checked = ruleAction == "direct",
-                                label = "直连",
-                                onCheckedChange = { ruleAction = "direct" },
-                            )
-                        }
+                        ChoiceSegmentedRow(
+                            options = listOf("proxy" to "走代理", "direct" to "直连"),
+                            selected = ruleAction,
+                            onSelect = { ruleAction = it },
+                        )
                     }
                     Spacer(Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {

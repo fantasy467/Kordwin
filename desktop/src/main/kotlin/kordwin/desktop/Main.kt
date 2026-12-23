@@ -34,7 +34,7 @@ data class DesktopConfig(
     val smoke: Boolean = false,
     val renderDir: String? = null,
     val page: String = "main",
-    val theme: String = "light",
+    val theme: String = "",
     val firstFrameOut: String? = null,
     val dataDir: String? = null,
     val sidecar: String? = null,
@@ -64,7 +64,7 @@ fun parseConfig(args: Array<String>): DesktopConfig {
         cfg = when (key) {
             "--render-dir" -> cfg.copy(renderDir = value)
             "--page" -> cfg.copy(page = value.ifBlank { "main" })
-            "--theme" -> cfg.copy(theme = value.ifBlank { "light" })
+            "--theme" -> cfg.copy(theme = value.trim())
             "--first-frame-out" -> cfg.copy(firstFrameOut = value)
             "--data-dir" -> cfg.copy(dataDir = value)
             "--sidecar" -> cfg.copy(sidecar = value)
@@ -152,6 +152,8 @@ private fun captureWindow(win: java.awt.Window, out: File) {
     println("WINDOW_CAPTURE path=${out.absolutePath} bounds=${bounds.width}x${bounds.height}")
 }
 
+private fun geometryToken(g: WindowGeometry): String = "${g.x},${g.y},${g.width},${g.height}"
+
 private fun displayScaleFactor(): Float = runCatching {
     val device = GraphicsEnvironment.getLocalGraphicsEnvironment().defaultScreenDevice
     device.defaultConfiguration.defaultTransform.scaleX.toFloat().coerceAtLeast(0.5f)
@@ -177,6 +179,9 @@ fun main(args: Array<String>) {
         return
     }
     val dataDir = cfg.dataDir?.let { Path.of(it) } ?: defaultDataDir()
+    // File-backed theme/window preferences live inside the app data dir; load
+    // (or migrate old java.util.prefs) before any UI/window state is read.
+    UiPrefs.init(dataDir)
     val sidecarOverride = cfg.sidecar?.let { Path.of(it) }
     val exe = locateSidecar(sidecarOverride)
     diag(cfg, "DIAG_SIDECAR path=${exe?.toAbsolutePath() ?: "missing"} data_dir=${dataDir.toAbsolutePath()}")
@@ -188,8 +193,13 @@ fun main(args: Array<String>) {
         val scale = remember { displayScaleFactor() }
         val initialWindow = remember {
             val clamped = clampWindowGeometry(savedWindow?.geometry, screens)
-            if (savedWindow == null && cfg.windowWidth != DEFAULT_WINDOW_WIDTH || savedWindow == null && cfg.windowHeight != DEFAULT_WINDOW_HEIGHT) {
-                WindowGeometry(clamped.x, clamped.y, cfg.windowWidth.coerceAtLeast(MIN_WINDOW_WIDTH), cfg.windowHeight.coerceAtLeast(MIN_WINDOW_HEIGHT))
+            if (savedWindow == null && (cfg.windowWidth != DEFAULT_WINDOW_WIDTH || cfg.windowHeight != DEFAULT_WINDOW_HEIGHT)) {
+                WindowGeometry(
+                    clamped.x,
+                    clamped.y,
+                    cfg.windowWidth.coerceAtLeast(MIN_WINDOW_WIDTH),
+                    cfg.windowHeight.coerceAtLeast(MIN_WINDOW_HEIGHT),
+                )
             } else clamped
         }
         val initialMaximized = savedWindow?.maximized == true
@@ -200,7 +210,7 @@ fun main(args: Array<String>) {
         )
         var windowRef by remember { mutableStateOf<java.awt.Window?>(null) }
         var lastNormalGeometry by remember { mutableStateOf(initialWindow) }
-        fun persistWindowState() {
+        fun persistWindowState(reason: String) {
             val maximized = windowState.placement == WindowPlacement.Maximized ||
                 windowState.placement == WindowPlacement.Fullscreen
             val win = windowRef
@@ -210,7 +220,9 @@ fun main(args: Array<String>) {
                     WindowGeometry(b.x, b.y, b.width, b.height).also { lastNormalGeometry = it }
                 } else lastNormalGeometry
             } else lastNormalGeometry
-            UiPrefs.saveWindowState(SavedWindowState(geometry, maximized))
+            val state = SavedWindowState(geometry, maximized)
+            UiPrefs.logEvent("window save trigger=$reason geometry=${geometryToken(geometry)} max=$maximized")
+            UiPrefs.saveWindowState(state)
         }
         val client = remember {
             if (exe == null) null else SidecarClient(dataDir, sidecarOverride)
@@ -221,7 +233,7 @@ fun main(args: Array<String>) {
         }
         Window(
             onCloseRequest = {
-                persistWindowState()
+                persistWindowState("close")
                 client?.close()
                 exitApplication()
             },
@@ -231,6 +243,12 @@ fun main(args: Array<String>) {
             val win = window
             windowRef = win
             LaunchedEffect(Unit) {
+                val savedToken = savedWindow?.geometry?.let { geometryToken(it) } ?: "none"
+                val clamped = savedWindow != null && (initialWindow != savedWindow.geometry)
+                UiPrefs.logEvent(
+                    "window restored saved=$savedToken geometry=${geometryToken(initialWindow)} " +
+                        "clamped=$clamped max=$initialMaximized scale=$scale",
+                )
                 runCatching { win.minimumSize = Dimension(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT) }
                 if (initialMaximized) runCatching { windowState.placement = WindowPlacement.Maximized }
                 withFrameNanos { }
@@ -253,14 +271,17 @@ fun main(args: Array<String>) {
                 } else if (cfg.windowsCapture != null) {
                     win.isVisible = true
                     delay(2600)
-                    runCatching { captureWindow(win, File(cfg.windowsCapture!!)) }
+                    runCatching { captureWindow(win, File(cfg.windowsCapture)) }
                     exitApplication()
                 } else if (cfg.smoke) {
                     // P8-R2b: allow sidecar spawn + hello handshake and log flush.
                     delay(3500)
+                    persistWindowState("smoke")
                     exitApplication()
                 }
             }
+            // Debounced save while moving/resizing so window memory survives
+            // even if the native close callback arrives late or is bypassed.
             LaunchedEffect(windowState.placement, windowState.size, windowState.position) {
                 if (windowState.placement == WindowPlacement.Floating && !windowState.isMinimized) {
                     runCatching { win.bounds }.getOrNull()?.let { b ->
@@ -269,6 +290,8 @@ fun main(args: Array<String>) {
                         }
                     }
                 }
+                delay(500)
+                if (windowRef != null) persistWindowState("change")
             }
             KordwinRoot(
                 client = client,

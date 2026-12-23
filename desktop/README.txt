@@ -1,17 +1,25 @@
-Kordwin Compose Desktop (P8-R4)
+Kordwin Compose Desktop (P8-R4h)
 
 安装（推荐）：
-1. 运行 kordwin-cmp-r4-setup.exe（jpackage Windows 安装器，默认安装到
+1. 运行 kordwin-cmp-r4h-setup.exe（jpackage Windows 安装器，默认安装到
    %LOCALAPPDATA%\Programs\Kordwin，支持覆盖升级；卸载不会删除用户数据）。
 2. 安装/升级前请先退出旧版 egui Kordwin（含系统托盘）和旧 CMP 实例。
    旧 egui 使用 instance.lock，CMP sidecar 使用独立的 kordwin-cmp.lock，
    两者共享同一数据目录但建议迁移期间不要同时运行，避免争用缓存/登录态。
-3. 便携包与安装器二选一：解压 kordwin-cmp-r4-win.zip 后运行 Kordwin.exe
+3. 便携包与安装器二选一：解压 kordwin-cmp-r4h-win.zip 后运行 Kordwin.exe
    （kordwin-sidecar.exe 必须与 Kordwin.exe 同目录）。
 
 数据与隐私：
 - 数据目录：%LOCALAPPDATA%\Kordwin（兼容旧版登录态、proxy.config、曲库缓存、
   图片缓存与日志）；安装/卸载/覆盖升级均不会删除该目录。
+- UI 偏好文件：%LOCALAPPDATA%\Kordwin\cmp-ui-prefs.properties（UTF-8）。格式为
+  `themeMode=light|dark|system`、`window=x,y,w,h`（物理像素）、`maximized=true|false`；
+  主题切换与窗口移动/缩放/关闭均写入该文件（临时文件+原子替换，保存后读回校验；
+  读写失败写 logs\cmp-ui.log，不再静默吞异常；首次启动会尝试从旧 java.util.prefs 迁移一次）。
+  启动时读取并夹取到当前可见屏幕，日志记录 prefs loaded / window restored / theme applied。
+- 播放桥：kordwin-sidecar.exe 入口必须把 `--bridge-window --bridge-url ... --bridge-relay ...`
+  分发到 bridge_process 子进程模式；桥子进程不得进入 sidecar server、不得抢 kordwin-cmp.lock
+  或向 stdout 写 JSON-RPC。
 - 升级一致性：Windows 安装器自 R2a 起固定同一 upgradeUuid
   （1f7a5e6d-9c30-4b1d-8b6c-1d2f3a4b5c6d），后续版本覆盖安装沿用同一身份，
   不会出现两份安装；构建时由 verifyPackagingIdentity 打印/校验版本、APP_STAGE
@@ -27,11 +35,14 @@ Kordwin Compose Desktop (P8-R4)
 - 设置 → 网络与代理 先选连接方式（直连/系统/手动，三选一互斥），分流规则
   作为独立小节提供开关与列表增删；保存/测试连接保留，旧版保存的 proxy.config
   可回显，密码不回显且留空不修改。登录窗使用真实 WebView2 Google 登录与持久 profile。
+- 设置主题/代理单选项使用官方 SingleChoiceSegmentedButtonRow + SegmentedButton（直接 onClick 回调）；
+  点击后立即重算主题并写入偏好。
 - 设置信息架构：外观 → 账号与登录 → 网络与代理 → 诊断与连接 → 关于 Kordwin；
   连接详情中保留日志路径、复制路径、打开日志文件夹与重连，诊断包支持默认导出、
   选择目录导出、复制路径与打开所在文件夹。版本/阶段/构建号只在“关于”展示，
   sidecar 的 app.hello 与桌面构建共享根目录 APP_STAGE 与短提交号；`--version`
-  输出同一版本号、阶段与构建号。
+  输出同一版本号、阶段与构建号。CMP sidecar 入口必须分发 bridge child args，
+  禁止在桥子进程里 boot sidecar/lock。
 
 界面与功能：
 - 键盘快捷键：Ctrl+K 聚焦顶栏搜索框并全选；Esc 关闭最上层覆盖层（快捷键帮助 > 设置子对话框 >

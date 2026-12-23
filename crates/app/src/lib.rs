@@ -10,6 +10,7 @@ pub mod queue_store;
 pub mod self_test;
 pub mod shell;
 pub mod sidecar;
+pub mod sidecar_cli;
 pub mod ui;
 pub mod update;
 

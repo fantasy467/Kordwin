@@ -294,16 +294,117 @@ class DesktopModelTest {
         assertTrue(resolveDark(ThemeMode.Light, forcedDark = true, systemDark = false))
         assertFalse(resolveDark(ThemeMode.Dark, forcedDark = false, systemDark = true))
 
-        val original = UiPrefs.loadThemeMode()
+        val dir = Files.createTempDirectory("kordwin-theme-prefs-test")
         try {
-            UiPrefs.saveThemeMode(ThemeMode.Dark)
-            assertEquals(ThemeMode.Dark, UiPrefs.loadThemeMode())
-            UiPrefs.saveThemeMode(ThemeMode.System)
-            assertEquals(ThemeMode.System, UiPrefs.loadThemeMode())
+            val logs = mutableListOf<String>()
+            val store = UiPrefsStore(dir.resolve(UiPrefsStore.FILE_NAME), logs::add)
+            assertTrue(store.save(UiPrefsData(ThemeMode.Dark), "test"))
+            val reloaded = UiPrefsStore(dir.resolve(UiPrefsStore.FILE_NAME), logs::add).loadOrFallback()
+            assertEquals(ThemeMode.Dark, reloaded.themeMode)
+            assertTrue(store.save(UiPrefsData(ThemeMode.System), "test"))
+            assertEquals(ThemeMode.System, UiPrefsStore(dir.resolve(UiPrefsStore.FILE_NAME), logs::add).loadOrFallback().themeMode)
         } finally {
-            UiPrefs.saveThemeMode(original)
+            dir.toFile().deleteRecursively()
         }
         println("KOTLIN_LYRICS_STALE drop_video_changed=true drop_superseded=true prefs_roundtrip=true PASS")
+    }
+
+    @Test
+    fun themeConfigDoesNotForceLightWhenNoCliOverride() {
+        val defaultCfg = parseConfig(arrayOf("--smoke", "--data-dir", "C:\\tmp\\kx"))
+        assertTrue(defaultCfg.theme.isBlank(), "default launch must not force light/default theme")
+        // Root logic: forcedDark stays null -> saved ThemeMode.Dark resolves dark.
+        assertTrue(resolveDark(ThemeMode.Dark, forcedDark = null, systemDark = false))
+        val darkCfg = parseConfig(arrayOf("--theme", "dark"))
+        assertEquals("dark", darkCfg.theme)
+        assertTrue(resolveDark(ThemeMode.Light, forcedDark = true, systemDark = false))
+        println("KOTLIN_THEME_OVERRIDE default_forcedDark=null saved_dark=true cli_dark=true PASS")
+    }
+
+    @Test
+    fun filePrefsRoundTripIsAtomicAndReloadsInNewInstance() {
+        val dir = Files.createTempDirectory("kordwin-prefs-test")
+        try {
+            val file = dir.resolve(UiPrefsStore.FILE_NAME)
+            val logs = mutableListOf<String>()
+            val store = UiPrefsStore(file, logs::add)
+            assertEquals(UiPrefsData(), store.loadOrFallback())
+            val state = UiPrefsData(
+                themeMode = ThemeMode.Dark,
+                windowState = SavedWindowState(WindowGeometry(100, 120, 1100, 720), true),
+            )
+            assertTrue(store.save(state, "test"))
+            assertTrue(Files.isRegularFile(file))
+            assertFalse(Files.exists(dir.resolve("cmp-ui-prefs.properties.tmp")))
+            val raw = Files.readString(file, StandardCharsets.UTF_8)
+            assertContains(raw, "themeMode=dark")
+            assertContains(raw, "window=100,120,1100,720")
+            assertContains(raw, "maximized=true")
+            val secondLogs = mutableListOf<String>()
+            val fresh = UiPrefsStore(file, secondLogs::add).loadOrFallback()
+            assertEquals(state, fresh)
+            assertEquals(WindowGeometry(100, 120, 1100, 720), fresh.windowState?.geometry)
+            assertTrue(fresh.windowState?.maximized == true)
+            assertTrue(logs.any { it.contains("prefs saved") && it.contains("themeMode=dark") })
+            assertTrue(logs.any { it.contains("window=100,120,1100,720") && it.contains("max=true") })
+            println("KOTLIN_PREFS_FILE roundtrip=true atomic_tmp_absent=true new_instance=true PASS")
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun corruptPrefsFallbackAndWriteFailureAreLoggedNotSwallowed() {
+        val dir = Files.createTempDirectory("kordwin-prefs-corrupt-test")
+        try {
+            val file = dir.resolve(UiPrefsStore.FILE_NAME)
+            Files.writeString(file, "themeMode=neon\nwindow=bad\n", StandardCharsets.UTF_8)
+            val logs = mutableListOf<String>()
+            val fallback = UiPrefsStore(file, logs::add).loadOrFallback()
+            assertEquals(UiPrefsData(), fallback)
+            assertTrue(logs.any { it.contains("prefs load failed") && it.contains("fallback=default") })
+
+            val blocker = dir.resolve("not-a-directory")
+            Files.writeString(blocker, "x", StandardCharsets.UTF_8)
+            val failLogs = mutableListOf<String>()
+            val failStore = UiPrefsStore(blocker.resolve(UiPrefsStore.FILE_NAME), failLogs::add)
+            assertFalse(failStore.save(UiPrefsData(ThemeMode.Light), "test"))
+            assertTrue(failLogs.any { it.contains("prefs save failed") && it.contains("trigger=test") })
+            println("KOTLIN_PREFS_ERRORS corrupt_fallback=true save_failure_logged=true PASS")
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun legacyPrefsMigrationIsOneShotAndToleratesFailure() {
+        val dir = Files.createTempDirectory("kordwin-prefs-migrate-test")
+        try {
+            val file = dir.resolve(UiPrefsStore.FILE_NAME)
+            val logs = mutableListOf<String>()
+            val store = UiPrefsStore(file, logs::add)
+            val legacy = UiPrefsData(
+                ThemeMode.Dark,
+                SavedWindowState(WindowGeometry(10, 20, 1000, 700), false),
+            )
+            val migrated = migrateLegacyPreferences({ legacy }, store, logs::add)
+            assertEquals(legacy, migrated)
+            assertEquals(legacy, UiPrefsStore(file, logs::add).loadOrFallback())
+            assertTrue(logs.any { it.contains("prefs migrated") && it.contains("java.util.prefs") })
+
+            val failLogs = mutableListOf<String>()
+            val failingStore = UiPrefsStore(dir.resolve("other").resolve(UiPrefsStore.FILE_NAME), failLogs::add)
+            val result = migrateLegacyPreferences(
+                { throw IllegalStateException("Preferences unavailable") },
+                failingStore,
+                failLogs::add,
+            )
+            assertEquals(null, result)
+            assertTrue(failLogs.any { it.contains("prefs migrate failed") && it.contains("IllegalStateException") })
+            println("KOTLIN_PREFS_MIGRATE migrated=true failure_tolerated=true PASS")
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
     }
 
     @Test

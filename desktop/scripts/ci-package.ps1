@@ -88,11 +88,11 @@ Write-Host "FONT_BUNDLED_BYTES=$fontBytes ICONS_LISTED=$iconsListed FONT_VERIFY=
 $msi = Get-ChildItem "desktop/build/compose/binaries" -Recurse -Filter '*.msi' -ErrorAction SilentlyContinue | Select-Object -First 1
 $instBuilt = Get-ChildItem "desktop/build/compose/binaries" -Recurse -Filter 'Kordwin-0.*.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($null -eq $instBuilt) { throw "jpackage installer EXE not found under desktop/build/compose/binaries" }
-$setupOut = Join-Path $OutDir 'kordwin-cmp-r4-setup.exe'
+$setupOut = Join-Path $OutDir 'kordwin-cmp-r4h-setup.exe'
 Copy-Item -Force $instBuilt.FullName $setupOut
 $msiOut = $null
 if ($msi) {
-    $msiOut = Join-Path $OutDir 'kordwin-cmp-r4.msi'
+    $msiOut = Join-Path $OutDir 'kordwin-cmp-r4h.msi'
     Copy-Item -Force $msi.FullName $msiOut
 }
 
@@ -138,7 +138,7 @@ if ($msi) {
     if ($msiProc.ExitCode -ne 0 -and $msiProc.ExitCode -ne 3010) { throw "msiexec /a failed exit=$($msiProc.ExitCode)" }
 }
 
-$zip = Join-Path $OutDir 'kordwin-cmp-r4-win.zip'
+$zip = Join-Path $OutDir 'kordwin-cmp-r4h-win.zip'
 if (Test-Path $zip) { Remove-Item -Force $zip }
 Compress-Archive -Path (Join-Path $AppDir '*') -DestinationPath $zip -CompressionLevel Optimal
 
@@ -279,6 +279,28 @@ Assert-SmokeLogs $ddSpace 'SPACE_PATH' $false
 $spaceCmp = Get-Content (Join-Path $ddSpace 'logs\cmp-ui.log') -Raw
 Write-Host "SPACE_PATH_SIDECAR_LOGGED=$($spaceCmp -match 'Kordwin Install Space Test')"
 
+# Smoke scenario 4: file-backed prefs (dark theme + restored window + saved)
+$ddPrefs = Join-Path $env:TEMP 'kordwin-smoke-prefs'
+Remove-Item -Recurse -Force $ddPrefs -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force $ddPrefs | Out-Null
+$prefsFile = Join-Path $ddPrefs 'cmp-ui-prefs.properties'
+@('themeMode=dark', 'window=100,120,1100,720', 'maximized=false') | Set-Content -Path $prefsFile -Encoding ASCII
+$p4 = Start-Process -FilePath $exe -ArgumentList @('--smoke', '--data-dir', $ddPrefs) -PassThru
+Wait-Process -Id $p4.Id -Timeout 40 -ErrorAction SilentlyContinue
+if (-not $p4.HasExited) { Stop-Process -Id $p4.Id -Force; throw "prefs smoke did not exit" }
+if ($p4.ExitCode -ne 0) { throw "prefs smoke exit code $($p4.ExitCode)" }
+Assert-SmokeLogs $ddPrefs 'PREFS' $false
+$prefsLogText = Get-Content (Join-Path $ddPrefs 'logs\cmp-ui.log') -Raw
+$prefsLoaded = $prefsLogText -match 'prefs loaded themeMode=dark'
+$prefsSaved = $prefsLogText -match 'prefs saved'
+$themeApplied = $prefsLogText -match 'theme applied dark=true'
+$prefsInside = (Test-Path (Join-Path $ddPrefs 'cmp-ui-prefs.properties')) -and ([System.IO.Path]::GetFullPath((Join-Path $ddPrefs 'cmp-ui-prefs.properties'))).StartsWith([System.IO.Path]::GetFullPath($ddPrefs))
+if (-not $prefsLoaded) { throw "prefs smoke missing 'prefs loaded themeMode=dark'" }
+if (-not $prefsSaved) { throw "prefs smoke missing 'prefs saved'" }
+if (-not $themeApplied) { throw "prefs smoke missing 'theme applied dark=true'" }
+if (-not $prefsInside) { throw "prefs file not inside requested data_dir" }
+Write-Host "PREFS_SMOKE_OK loaded=$prefsLoaded saved=$prefsSaved theme_dark=$themeApplied file_in_data_dir=True"
+
 # Cold start (AOT ON release app-image, 3 runs: process creation -> first frame visible)
 $starts = @()
 for ($i = 0; $i -lt 3; $i++) {
@@ -332,3 +354,36 @@ $memLines | Set-Content -Path (Join-Path $Reports 'memory.txt') -Encoding UTF8
 $memLines | ForEach-Object { Write-Host $_ }
 Wait-Process -Id $p.Id -Timeout 20 -ErrorAction SilentlyContinue
 Get-Process -Name 'Kordwin','kordwin-sidecar' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+
+# Bridge child dispatch: while kordwin-cmp.lock is held, the sidecar exe must
+# route --bridge-window args into bridge_process (not boot sidecar/lock/fail).
+$ddBridge = Join-Path $env:TEMP 'kordwin-bridge-dispatch'
+Remove-Item -Recurse -Force $ddBridge -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force $ddBridge | Out-Null
+$bridgeLockFile = Join-Path $ddBridge 'kordwin-cmp.lock'
+New-Item -ItemType File -Force -Path $bridgeLockFile | Out-Null
+$bridgeLockProc = Start-Process -FilePath $py -ArgumentList @($lockScript, $bridgeLockFile) -PassThru -WindowStyle Hidden
+Start-Sleep -Milliseconds 1200
+if ($bridgeLockProc.HasExited) { throw "bridge lock holder exited early code=$($bridgeLockProc.ExitCode)" }
+$sidecarExe = Join-Path $AppDir 'kordwin-sidecar.exe'
+if (-not (Test-Path $sidecarExe)) { throw "sidecar exe missing for bridge dispatch check: $sidecarExe" }
+$bridgeErr = Join-Path $ddBridge 'bridge-stderr.txt'
+$bridgeOut = Join-Path $ddBridge 'bridge-stdout.txt'
+$bridgeProfile = Join-Path $ddBridge 'webview2'
+$bridgeProc = Start-Process -FilePath $sidecarExe -ArgumentList @('--bridge-window', '--bridge-url', 'https://music.youtube.com/watch?v=test', '--bridge-relay', '127.0.0.1:9', '--bridge-profile', $bridgeProfile) -PassThru -WindowStyle Hidden -RedirectStandardError $bridgeErr -RedirectStandardOutput $bridgeOut
+Start-Sleep -Milliseconds 2500
+$bridgeExitedEarly = $bridgeProc.HasExited
+if (-not $bridgeProc.HasExited) {
+    & taskkill /PID $bridgeProc.Id /T /F 2>$null | Out-Null
+    Start-Sleep -Milliseconds 300
+    if (-not $bridgeProc.HasExited) { Stop-Process -Id $bridgeProc.Id -Force -ErrorAction SilentlyContinue }
+}
+Stop-Process -Id $bridgeLockProc.Id -Force -ErrorAction SilentlyContinue
+$bridgeErrText = if (Test-Path $bridgeErr) { [string](Get-Content $bridgeErr -Raw) } else { "" }
+$bridgeKlog = Join-Path $ddBridge 'logs\kordwin.log'
+$bridgeKlogText = if (Test-Path $bridgeKlog) { [string](Get-Content $bridgeKlog -Raw) } else { "" }
+if ($bridgeErrText -match 'another Kordwin CMP instance is already running' -or $bridgeKlogText -match 'another Kordwin instance is already running') {
+    throw "BRIDGE_CHILD_DISPATCH_FAIL: bridge child hit sidecar lock: $bridgeErrText $bridgeKlogText"
+}
+$bridgeHasLog = Test-Path (Join-Path $ddBridge 'logs\bridge.log')
+Write-Host "BRIDGE_CHILD_DISPATCH_OK=True exited_early=$bridgeExitedEarly bridge_log=$bridgeHasLog stderr_len=$($bridgeErrText.Length)"

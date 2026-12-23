@@ -59,25 +59,26 @@ if ($sevenExe) {
     & $sevenExe l $setupOut | Out-File -FilePath $listFile -Encoding utf8
     $listText = Get-Content $listFile -Raw -ErrorAction SilentlyContinue
     Write-Host "INSTALLER_PE_TYPE_PRESENT=$($listText -match 'Kordwin Installer')"
-    if ($msi) {
-        $extract = Join-Path $env:TEMP 'kordwin-msi-extract'
-        Remove-Item -Recurse -Force $extract -ErrorAction SilentlyContinue
-        & $sevenExe x $msi.FullName "-o$extract" -y | Out-Null
-        $cab = Get-ChildItem $extract -Recurse -Filter '*.cab' -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($cab) {
-            $cabList = Join-Path $Reports 'msi-cab-contents.txt'
-            & $sevenExe l $cab.FullName | Out-File -FilePath $cabList -Encoding utf8
-            $cabText = Get-Content $cabList -Raw -ErrorAction SilentlyContinue
-            $cabSidecar = $cabText -match 'kordwin-sidecar\.exe'
-            $cabReadme = $cabText -match 'README\.txt'
-            Write-Host "MSI_CAB_HAS_SIDECAR=$cabSidecar MSI_CAB_HAS_README=$cabReadme MSI_CAB=$($cab.Name)"
-            if (-not $cabSidecar) { throw "sidecar missing in MSI Data.cab" }
-        } else {
-            throw "Data.cab not found after extracting MSI"
-        }
-    }
 } else {
     Write-Host "INSTALLER_7Z=unavailable; verified via app-image file list + install-layout smoke"
+}
+if ($msi) {
+    # Administrative MSI extraction is the authoritative check that the
+    # packaged Windows installer contains the sidecar + README + licenses.
+    $extract = Join-Path $env:TEMP 'kordwin-msi-admin'
+    Remove-Item -Recurse -Force $extract -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force $extract | Out-Null
+    $msiProc = Start-Process msiexec.exe -ArgumentList @('/a', $msi.FullName, '/qn', "TARGETDIR=$extract") -PassThru -Wait
+    $sidecarInMsi = Get-ChildItem $extract -Recurse -Filter 'kordwin-sidecar.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+    $readmeInMsi = Get-ChildItem $extract -Recurse -Filter 'README.txt' -ErrorAction SilentlyContinue | Select-Object -First 1
+    $licInMsi = Get-ChildItem $extract -Recurse -Filter 'MaterialSymbols-LICENSE.txt' -ErrorAction SilentlyContinue | Select-Object -First 1
+    $msiList = Join-Path $Reports 'msi-admin-files.txt'
+    if (Test-Path $extract) {
+        Get-ChildItem $extract -Recurse -File | ForEach-Object { $_.FullName.Substring($extract.Length).TrimStart('\') } | Sort-Object | Set-Content $msiList -Encoding UTF8
+    }
+    Write-Host "MSI_ADMIN_EXIT=$($msiProc.ExitCode) MSI_HAS_SIDECAR=$([bool]$sidecarInMsi) MSI_HAS_README=$([bool]$readmeInMsi) MSI_HAS_LICENSE=$([bool]$licInMsi)"
+    if (-not $sidecarInMsi) { throw "sidecar missing in MSI administrative install" }
+    if ($msiProc.ExitCode -ne 0 -and $msiProc.ExitCode -ne 3010) { throw "msiexec /a failed exit=$($msiProc.ExitCode)" }
 }
 
 $zip = Join-Path $OutDir 'kordwin-cmp-r2a-win.zip'

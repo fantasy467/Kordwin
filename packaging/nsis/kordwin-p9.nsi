@@ -1,4 +1,4 @@
-; Kordwin P9-R3 中文安装器（NSIS，per-user，无需管理员）
+﻿; Kordwin P9-R3 中文安装器（NSIS，per-user，无需管理员）
 ; 静默安装/升级/卸载：/VERYSILENT /SUPPRESSMSGBOXES /NORESTART [/DIR=...]
 Unicode true
 !include "MUI2.nsh"

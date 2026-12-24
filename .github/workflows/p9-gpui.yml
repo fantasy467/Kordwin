@@ -156,6 +156,8 @@ jobs:
           Capture-AppScreenshot -Exe $exe -ArgumentLine "--light --page 0 --panel-open" -OutPath (Join-Path $outDir "panel-light.png") -WaitWindowMs 20000 -SettleMs 6000
           Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 0 --open-help" -OutPath (Join-Path $outDir "help-dark.png") -WaitWindowMs 20000 -SettleMs 2500
           Capture-AppScreenshot -Exe $exe -ArgumentLine "--light --page 0 --open-help" -OutPath (Join-Path $outDir "help-light.png") -WaitWindowMs 20000 -SettleMs 2500
+          Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 0 --panel-open --lyrics-fixture crates/gpui-app/tests/fixtures/lyrics-demo.lrc" -OutPath (Join-Path $outDir "lyrics-dark.png") -WaitWindowMs 20000 -SettleMs 900
+          Capture-AppScreenshot -Exe $exe -ArgumentLine "--light --page 0 --panel-open --lyrics-fixture crates/gpui-app/tests/fixtures/lyrics-demo.lrc" -OutPath (Join-Path $outDir "lyrics-light.png") -WaitWindowMs 20000 -SettleMs 900
           Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 0 --motion-slow-open" -OutPath (Join-Path $outDir "panel-opening-mid-dark.png") -WaitWindowMs 20000 -SettleMs 500
           Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 0 --panel-open --motion-slow-close" -OutPath (Join-Path $outDir "panel-closing-mid-dark.png") -WaitWindowMs 20000 -SettleMs 500
           Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 0 --window-size 960x640" -OutPath (Join-Path $outDir "small-home-dark.png") -WaitWindowMs 20000 -SettleMs 5000 -SkipResize
@@ -420,7 +422,7 @@ jobs:
           $un = Join-Path $dir "uninstall.exe"
           $p3 = Start-Process -FilePath $un -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
           if ($p3.ExitCode -ne 0) { "UNINSTALL_FAIL code=$($p3.ExitCode)" | Tee-Object -FilePath $log -Append; exit 1 }
-          Start-Sleep -Seconds 1
+          for ($wi = 0; $wi -lt 20 -and (Test-Path $exe); $wi++) { Start-Sleep -Milliseconds 500 }
           if ((Test-Path $exe) -or -not (Test-Path (Join-Path $dataDir "kordwin.db")) -or -not (Test-Path (Join-Path $dataDir "proxy.config"))) { "UNINSTALL_ASSERT_FAIL exe_exists=$((Test-Path $exe)) data_dir_exists=$((Test-Path $dataDir))" | Tee-Object -FilePath $log -Append; exit 1 }
           "UNINSTALL_OK exe_removed=true data_preserved=true" | Out-File -Append -Encoding utf8 $log
           Remove-Item $dataDir -Recurse -Force -ErrorAction SilentlyContinue

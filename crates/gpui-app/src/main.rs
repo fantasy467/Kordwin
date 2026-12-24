@@ -77,6 +77,7 @@ struct Args {
     motion_slow_close: bool,
     open_help: bool,
     scroll_bottom: bool,
+    lyrics_fixture: Option<String>,
 }
 
 fn parse_args() -> Args {
@@ -102,6 +103,7 @@ fn parse_args() -> Args {
         motion_slow_close: false,
         open_help: false,
         scroll_bottom: false,
+        lyrics_fixture: None,
     };
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -147,6 +149,10 @@ fn parse_args() -> Args {
             "--dark" => a.force_dark = Some(true),
             "--audio-smoke" => a.audio_smoke = true,
             "--panel-open" => a.panel_open = true,
+            "--lyrics-fixture" => {
+                i += 1;
+                a.lyrics_fixture = raw.get(i).cloned();
+            }
             "--page" => {
                 i += 1;
                 a.page = raw.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -393,6 +399,7 @@ impl App {
             .map(|v| v == "1")
             .unwrap_or(false);
         let update_state = update::UpdateUiState::Idle;
+        let lyrics_fixture_path = args.lyrics_fixture.clone();
         let ui_logged_in = svc.is_logged_in();
         let motion_slow = args.motion_slow_open || args.motion_slow_close;
         let test_scale = args.test_scale;
@@ -532,6 +539,40 @@ impl App {
             hwnd,
             _subs: Vec::new(),
         };
+        if let Some(path) = lyrics_fixture_path {
+            // CI-only visual fixture: data is loaded from an external file and
+            // never bundled into the release binary.
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    let duration = 215.0f64;
+                    let lines = lyrics::parse_lyrics(&text, duration);
+                    let timed = lines.iter().filter(|l| l.timed).count();
+                    this.snapshot.current = Some(QueueItem {
+                        video_id: "fixture-lrc".into(),
+                        title: "歌词时间轴 fixture（测试模式）".into(),
+                        artist: "仅用于 CI 截图 · 非真实曲目".into(),
+                        duration_secs: Some(duration as u32),
+                        thumbnail_url: None,
+                    });
+                    this.snapshot.position_secs = 87.5;
+                    this.snapshot.duration_secs = duration;
+                    this.lyrics_for = Some("fixture-lrc".into());
+                    this.lyrics_text = Some(text);
+                    this.lyrics_lines = lines;
+                    this.lyrics_active_line = 0;
+                    log::info!(
+                        "lyrics_fixture_test_mode=true path={} lines={} timed_lines={} sync={} position_secs=87.5",
+                        path,
+                        this.lyrics_lines.len(),
+                        timed,
+                        if timed > 0 { "timestamps" } else { "duration_even" }
+                    );
+                }
+                Err(e) => {
+                    log::warn!("lyrics fixture load failed path={} err={e}", path);
+                }
+            }
+        }
         {
             let close_to_tray = this.close_to_tray.clone();
             let allow_exit = this.allow_exit.clone();
@@ -713,7 +754,8 @@ impl App {
             cx.background_executor()
                 .timer(Duration::from_millis(120))
                 .await;
-            let ok = this.update_in(cx, |app, window, cx| {
+            let mut toggle_show = false;
+            let res = this.update(cx, |app, cx| {
                 use kordwin_platform_win::media_session::{
                     command_for_smtc_button, command_for_tray_action, MediaCommand,
                     MediaSessionSnapshot, PlaybackStatus,
@@ -735,7 +777,7 @@ impl App {
                                 changed = true;
                             }
                             PumpEvent::Tray(TrayAction::Show) => {
-                                window.activate_window();
+                                toggle_show = true;
                             }
                             PumpEvent::Tray(t) => {
                                 if let Some(cmd) = command_for_tray_action(t) {
@@ -804,8 +846,18 @@ impl App {
                     cx.notify();
                 }
             });
-            if ok.is_err() {
+            if res.is_err() {
                 break;
+            }
+            if toggle_show {
+                let _ = this.update_in(cx, |_app, window, _cx| {
+                    if window.is_window_visible() {
+                        window.hide_window();
+                    } else {
+                        window.show_window();
+                        window.activate_window();
+                    }
+                });
             }
         })
         .detach();
@@ -826,7 +878,7 @@ impl App {
             cx.background_executor()
                 .timer(Duration::from_millis(400))
                 .await;
-            let res = this.update_in(cx, |app, window, cx| {
+            let res = this.update(cx, |app, cx| {
                 let now = app.svc.is_logged_in();
                 if now != app.ui_logged_in {
                     app.ui_logged_in = now;
@@ -834,15 +886,24 @@ impl App {
                     app.library_error = None;
                     if now {
                         log::info!("session state changed logged_in=true; reloading library");
-                        app.start_library(window, cx);
+                        true
                     } else {
                         log::info!("session state changed logged_in=false; library cleared");
+                        cx.notify();
+                        false
                     }
-                    cx.notify();
+                } else {
+                    false
                 }
             });
-            if res.is_err() {
-                break;
+            match res {
+                Ok(true) => {
+                    let _ = this.update_in(cx, |app, window, cx| {
+                        app.start_library(window, cx);
+                    });
+                }
+                Ok(false) => {}
+                Err(_) => break,
             }
         })
         .detach();
@@ -1281,7 +1342,9 @@ impl App {
                             app.card_epoch = app.card_epoch.wrapping_add(1);
                         }
                         "theme-switch" => {
-                            let next = if matches!(app.theme_pref, ThemePref::Dark) {
+                            // Toggle the effective appearance so forced --dark/--light
+                            // runs still exercise the transition in both directions.
+                            let next = if app.dark {
                                 ThemePref::Light
                             } else {
                                 ThemePref::Dark
@@ -1343,6 +1406,15 @@ impl App {
                 if scenario == "reduced-motion" {
                     reduced_short_ok = frames <= 12 || trace.iter().all(|v| *v >= 0.99 || *v <= 0.01);
                     let _ = this.update_in(cx, |app, _window, cx| {
+                        // Close the panel while reduced motion is still on so the
+                        // idle sample starts from a settled, closed panel.
+                        app.panel_open = false;
+                        cx.notify();
+                    });
+                    cx.background_executor()
+                        .timer(Duration::from_millis(120))
+                        .await;
+                    let _ = this.update_in(cx, |app, _window, cx| {
                         app.reduced_motion = false;
                         cx.set_reduce_motion(false);
                         cx.notify();
@@ -1361,7 +1433,7 @@ impl App {
             // Idle evidence: no state change, no render requests should occur.
             let _ = this.update_in(cx, |_app, _window, cx| cx.notify());
             cx.background_executor()
-                .timer(Duration::from_millis(350))
+                .timer(Duration::from_millis(700))
                 .await;
             let c0 = this
                 .read_with(cx, |app, _| app.render_count.load(Ordering::Relaxed))
@@ -4063,13 +4135,25 @@ impl App {
             } else {
                 let active_line = lyrics::active_line_index(&self.lyrics_lines, pos, dur)
                     .min(self.lyrics_lines.len().saturating_sub(1));
+                let exact_timed = self.lyrics_lines.iter().any(|l| l.timed);
                 if active_line != self.lyrics_active_line
                     || self.lyrics_scroll.bounds_for_item(active_line).is_none()
                 {
+                    if active_line != self.lyrics_active_line {
+                        log::info!(
+                            "lyrics active_line={} total={} sync={} auto_scroll=true",
+                            active_line,
+                            self.lyrics_lines.len(),
+                            if exact_timed {
+                                "timestamps"
+                            } else {
+                                "duration_even"
+                            }
+                        );
+                    }
                     self.lyrics_active_line = active_line;
                     self.lyrics_scroll.scroll_to_item(active_line);
                 }
-                let exact_timed = self.lyrics_lines.iter().any(|l| l.timed);
                 lyrics_box = lyrics_box.child(
                     v_flex()
                         .id("lyrics-scroll")
@@ -5397,8 +5481,9 @@ fn main() {
             } else {
                 (prefs.x, prefs.y, prefs.width, prefs.height)
             };
+            let forced_size = args2.window_size.is_some();
             let (w, h, x, y) = if let Some((tw, th)) = args2.window_size {
-                // Test-only fixed logical viewport (small-window screenshots).
+                // Test-only fixed logical viewport (small-window and DPI screenshots).
                 clamp_window_bounds((x, y, tw, th), (0.0, 0.0, 1280.0, 800.0))
             } else {
                 (w, h, x, y)
@@ -5407,7 +5492,7 @@ fn main() {
                 origin: point(px(x), px(y)),
                 size: size(px(w), px(h)),
             };
-            let wb = if prefs.maximized {
+            let wb = if prefs.maximized && !forced_size {
                 WindowBounds::Maximized(bounds)
             } else {
                 WindowBounds::Windowed(bounds)

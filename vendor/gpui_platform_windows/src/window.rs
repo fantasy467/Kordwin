@@ -985,24 +985,21 @@ impl PlatformWindow for WindowsWindow {
         let hwnd = self.inner.hwnd;
         let bounds = gpui::bounds(self.bounds().origin, logical).to_device_pixels(scale);
         let rect = calculate_window_rect(bounds, &self.state.border_offset);
-        self.inner
-            .executor
-            .spawn(async move {
-                unsafe {
-                    SetWindowPos(
-                        hwnd,
-                        None,
-                        bounds.origin.x.0,
-                        bounds.origin.y.0,
-                        rect.right - rect.left,
-                        rect.bottom - rect.top,
-                        SWP_NOMOVE,
-                    )
-                    .context("unable to set window content size")
-                    .log_err();
-                }
-            })
-            .detach();
+        // Apply synchronously so the WM_SIZE handler recomputes the logical
+        // content size at the overridden scale before the first frame is drawn.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                bounds.origin.x.0,
+                bounds.origin.y.0,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOMOVE,
+            )
+            .context("unable to set window content size for test scale override")
+            .log_err();
+        }
     }
 
     fn zoom(&self) {

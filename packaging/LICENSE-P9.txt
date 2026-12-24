@@ -1,4 +1,4 @@
-Kordwin License and Third-Party Notices
+﻿Kordwin License and Third-Party Notices
 ========================================
 
 Kordwin application code is licensed under the MIT License.

@@ -253,7 +253,7 @@ jobs:
           }
           $midOk = $true
           foreach ($sc in @("panel-open","panel-close","nav-switch","card-stagger","theme-switch")) {
-            if ($out -notmatch ("KORDWIN_MOTION scenario=" + [regex]::Escape($sc) + " [^\r\n]*intermediate=[3-9][0-9]*")) { $midOk = $false }
+            if ($out -notmatch ("KORDWIN_MOTION scenario=" + [regex]::Escape($sc) + " [^\r\n]*intermediate=([3-9]|[1-9][0-9]+)")) { $midOk = $false }
           }
           if ($code -ne 0 -or $out -notmatch "KORDWIN_MOTION_DONE ok=true" -or $missing.Count -gt 0 -or -not $midOk -or $out -notmatch "empty_spin=true") {
             Write-Host "MOTION_ASSERT_FAIL missing=$($missing -join ',') midOk=$midOk exit=$code"

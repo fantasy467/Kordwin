@@ -71,7 +71,7 @@ mod win {
         };
         let ok = unsafe {
             CryptProtectData(
-                &mut input,
+                &input,
                 core::ptr::null(),
                 core::ptr::null(),
                 core::ptr::null_mut(),
@@ -101,7 +101,7 @@ mod win {
         };
         let ok = unsafe {
             CryptUnprotectData(
-                &mut input,
+                &input,
                 core::ptr::null_mut(),
                 core::ptr::null(),
                 core::ptr::null_mut(),

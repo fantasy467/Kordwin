@@ -317,7 +317,7 @@ impl App {
             let hwnd = {
                 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
                 match window.window_handle().map(|h| h.as_raw()) {
-                    Ok(RawWindowHandle::Win32(h)) => Some(h.hwnd.get() as isize),
+                    Ok(RawWindowHandle::Win32(h)) => Some(h.hwnd.get()),
                     _ => None,
                 }
             };
@@ -340,7 +340,7 @@ impl App {
             page: if !args.query.trim().is_empty() {
                 4
             } else {
-                args.page.min(3)
+                args.page.min(4)
             },
             dark,
             theme_pref,
@@ -534,7 +534,7 @@ impl App {
                 .await;
             let ok = this.update_in(cx, |app, window, cx| {
                 use kordwin_platform_win::media_session::{
-                    command_for_smtc_button, command_for_tray_action, MediaCommand, MediaSession,
+                    command_for_smtc_button, command_for_tray_action, MediaCommand,
                     MediaSessionSnapshot, PlaybackStatus,
                 };
                 let mut changed = false;
@@ -635,7 +635,12 @@ impl App {
         if args.smoke {
             this.start_smoke(window, cx);
         } else {
-            this.start_home(window, cx);
+            match this.page {
+                0 => this.start_home(window, cx),
+                1 => this.start_explore(cx),
+                2 => this.start_library(window, cx),
+                _ => {}
+            }
         }
         if args.motion_smoke {
             this.start_motion_smoke(window, cx);

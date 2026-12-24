@@ -983,30 +983,29 @@ impl PlatformWindow for WindowsWindow {
         let logical = self.state.logical_size.get();
         self.state.scale_factor.set(scale);
         let hwnd = self.inner.hwnd;
-        let bounds = gpui::bounds(self.bounds().origin, logical).to_device_pixels(scale);
-        let rect = calculate_window_rect(bounds, &self.state.border_offset);
-        // Test-only: temporarily drop the resizable frame so Windows' default
-        // maximum tracking size (the physical screen) does not clamp a scaled
-        // test window larger than the CI display. Restore the style immediately
-        // so titlebar chrome and normal interaction are unchanged.
+        // Test-only: switch to a borderless popup so the physical surface can
+        // exceed the small CI virtual display (Windows clamps framed windows
+        // to the screen's maximum tracking size). Content stays at the same
+        // logical viewport and is rendered at the overridden scale.
         let style = WINDOW_STYLE(unsafe { get_window_long(hwnd, GWL_STYLE) } as u32);
-        let unlocked = style & !(WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX);
-        unsafe { set_window_long(hwnd, GWL_STYLE, unlocked.0 as isize) };
-        // Apply synchronously so the WM_SIZE handler recomputes the logical
-        // content size at the overridden scale before the first frame is drawn.
+        let popup = WS_POPUP | (style & WS_VISIBLE);
+        unsafe { set_window_long(hwnd, GWL_STYLE, popup.0 as isize) };
+        let lw: f32 = logical.width.into();
+        let lh: f32 = logical.height.into();
+        let pw = (lw * scale).round() as i32;
+        let ph = (lh * scale).round() as i32;
         unsafe {
             SetWindowPos(
                 hwnd,
                 None,
-                bounds.origin.x.0,
-                bounds.origin.y.0,
-                rect.right - rect.left,
-                rect.bottom - rect.top,
-                SWP_NOMOVE | SWP_FRAMECHANGED,
+                0,
+                0,
+                pw,
+                ph,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED,
             )
             .context("unable to set window content size for test scale override")
             .log_err();
-            set_window_long(hwnd, GWL_STYLE, style.0 as isize);
         }
     }
 

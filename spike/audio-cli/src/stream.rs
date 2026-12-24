@@ -13,6 +13,8 @@ pub struct StreamFormat {
     pub audio_quality: Option<String>,
     pub url: Option<String>,
     pub signature_cipher: Option<String>,
+    /// Key names present on this adaptiveFormats entry (for safe diagnostics; values never logged).
+    pub field_keys: Vec<String>,
 }
 
 impl std::fmt::Debug for StreamFormat {
@@ -26,6 +28,7 @@ impl std::fmt::Debug for StreamFormat {
             .field("audio_quality", &self.audio_quality)
             .field("has_url", &self.url.is_some())
             .field("has_cipher", &self.signature_cipher.is_some())
+            .field("field_keys", &self.field_keys)
             .finish()
     }
 }
@@ -121,8 +124,17 @@ pub fn parse_player_response(v: &Value) -> ParsedPlayer {
                 url: f.get("url").and_then(|x| x.as_str()).map(str::to_string),
                 signature_cipher: f
                     .get("signatureCipher")
+                    .or_else(|| f.get("cipher"))
                     .and_then(|x| x.as_str())
                     .map(str::to_string),
+                field_keys: f
+                    .as_object()
+                    .map(|o| {
+                        let mut keys: Vec<String> = o.keys().cloned().collect();
+                        keys.sort();
+                        keys
+                    })
+                    .unwrap_or_default(),
             });
         }
     }
@@ -174,7 +186,7 @@ pub fn format_candidates_summary(p: &ParsedPlayer) -> String {
                 .map(url_flags)
                 .unwrap_or_default();
             format!(
-                "{}:{}:{}kbps:len={}:dur_ms={}:url={}:cipher={}:n={}:sig={}:decodable={}",
+                "{}:{}:{}kbps:len={}:dur_ms={}:url={}:cipher={}:n={}:sig={}:decodable={}:keys=[{}]",
                 f.itag,
                 f.mime,
                 f.bitrate / 1000,
@@ -184,7 +196,8 @@ pub fn format_candidates_summary(p: &ParsedPlayer) -> String {
                 has_cipher,
                 flags.has_n,
                 flags.has_sig,
-                f.decodable_with_symphonia()
+                f.decodable_with_symphonia(),
+                f.field_keys.join(",")
             )
         })
         .collect::<Vec<_>>()
@@ -318,6 +331,12 @@ pub fn has_n_param(raw: &str) -> bool {
     url_flags(raw).has_n
 }
 
+/// Read one query parameter without logging the URL or value.
+pub fn get_query_param(raw: &str, key: &str) -> Option<String> {
+    let u = url::Url::parse(raw).ok()?;
+    u.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.into_owned())
+}
+
 /// Apply a solver-produced n value; no-op transformation is caller's responsibility and logged.
 pub fn rewrite_n_param(raw: &str, transformed: &str) -> Result<String> {
     rewrite_url_param(raw, "n", transformed)
@@ -424,6 +443,10 @@ mod tests {
         assert!(flags.has_n);
         assert_eq!(flags.expire_ts, Some(1_799_999_999));
         assert!(!with_n.contains("freshN=unused"));
+        let f140 = p.formats.iter().find(|f| f.itag == 140).unwrap();
+        assert_eq!(get_query_param(f140.url.as_deref().unwrap(), "n").as_deref(), Some("abcDEF123"));
+        assert_eq!(get_query_param(&rewritten, "sig").as_deref(), Some("AQ=="));
+        assert_eq!(get_query_param(&rewritten, "missing"), None);
     }
 
     #[test]

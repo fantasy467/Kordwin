@@ -6,6 +6,7 @@ mod args;
 mod audio;
 mod buffer;
 mod config;
+mod js_solver;
 mod logging;
 mod memory;
 mod player;
@@ -169,6 +170,7 @@ async fn run(args: Args) -> Result<()> {
         },
         po_token,
         &args.client,
+        data_dir.join("spike-cache"),
     );
     log::info!("session {}", resolver.session_summary());
     if args.memory {
@@ -228,7 +230,7 @@ async fn run(args: Args) -> Result<()> {
             last_client = stream.client.to_string();
             last_itag = stream.format.itag;
             log::info!(
-                "stream selected video_id={} client={} itag={} bitrate={} content_length={} duration_s={:.1} expires_in_s={} host={} has_n={} has_sig={} resign_attempt={}",
+                "stream selected video_id={} client={} itag={} bitrate={} content_length={} duration_s={:.1} expires_in_s={} host={} has_n={} n_solved={} has_sig={} resign_attempt={}",
                 video_id,
                 stream.client,
                 stream.format.itag,
@@ -238,6 +240,7 @@ async fn run(args: Args) -> Result<()> {
                 stream.expires_secs.unwrap_or(0),
                 stream.host,
                 stream.flags.has_n,
+                stream.n_solved,
                 stream.flags.has_sig,
                 attempt
             );

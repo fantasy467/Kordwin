@@ -2,13 +2,16 @@
 //! Supports WEB_REMIX / WEB / ANDROID / IOS fallback; never logs URLs, cookies or tokens.
 
 use crate::config::SessionInfo;
+use crate::js_solver::PlayerJsSolver;
 use crate::stream::{
-    choose_decodable_format, decode_signature_cipher, format_candidates_summary, has_n_param,
-    parse_player_response, rewrite_url_param, sanitize_reason, url_flags, StreamFormat, UrlFlags,
+    choose_decodable_format, decode_signature_cipher, format_candidates_summary, get_query_param,
+    has_n_param, parse_player_response, rewrite_n_param, rewrite_url_param, sanitize_reason,
+    url_flags, StreamFormat, UrlFlags,
 };
 use anyhow::{anyhow, Result};
 use kordwin_proxy::Egress;
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -23,6 +26,7 @@ pub struct ClientProfile {
     pub user_agent: Option<&'static str>,
     pub android_sdk: Option<u32>,
     pub device_model: Option<&'static str>,
+    pub os_version: Option<&'static str>,
     pub uses_cookies: bool,
 }
 
@@ -36,42 +40,47 @@ const WEB_REMIX_PROFILE: ClientProfile = ClientProfile {
     user_agent: None,
     android_sdk: None,
     device_model: None,
+    os_version: None,
     uses_cookies: true,
 };
 const WEB_PROFILE: ClientProfile = ClientProfile {
     key: "web",
     client_name: "WEB",
     client_id: "1",
-    version: "2.20261220.00.00",
+    version: "2.20260708.00.00",
     api_key: "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8",
     origin: "https://www.youtube.com",
     user_agent: None,
     android_sdk: None,
     device_model: None,
+    os_version: None,
     uses_cookies: true,
 };
 const ANDROID_PROFILE: ClientProfile = ClientProfile {
     key: "android",
     client_name: "ANDROID",
     client_id: "3",
-    version: "19.44.38",
-    api_key: "AIzaSyA8eiZmM1FaDVjRy-df2KTyQ_vz_yYM39w",
+    version: "21.26.364",
+    // Android/iOS InnerTube player requests do not require a web API key (per yt-dlp).
+    api_key: "",
     origin: "https://www.youtube.com",
-    user_agent: Some("com.google.android.youtube/19.44.38 (Linux; U; Android 11) gzip"),
+    user_agent: Some("com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip"),
     android_sdk: Some(30),
     device_model: None,
+    os_version: Some("11"),
     uses_cookies: false,
 };
 const IOS_PROFILE: ClientProfile = ClientProfile {
     key: "ios",
     client_name: "IOS",
     client_id: "5",
-    version: "19.45.4",
-    api_key: "AIzaSyB-63vPrdThhKuerbB2N_l7Kwwcxj6yUAc",
+    version: "21.26.4",
+    api_key: "",
     origin: "https://www.youtube.com",
-    user_agent: Some("com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)"),
+    user_agent: Some("com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"),
     android_sdk: None,
     device_model: Some("iPhone16,2"),
+    os_version: Some("18.3.2.22D82"),
     uses_cookies: false,
 };
 
@@ -95,6 +104,7 @@ pub struct ResolvedStream {
     pub flags: UrlFlags,
     pub client: &'static str,
     pub needs_nsig: bool,
+    pub n_solved: bool,
     pub po_token_used: bool,
 }
 
@@ -110,6 +120,7 @@ impl std::fmt::Debug for ResolvedStream {
             .field("flags", &self.flags)
             .field("client", &self.client)
             .field("needs_nsig", &self.needs_nsig)
+            .field("n_solved", &self.n_solved)
             .field("po_token_used", &self.po_token_used)
             .finish()
     }
@@ -123,6 +134,7 @@ pub struct StreamResolver {
     visitor_data: Option<String>,
     visitor_source: &'static str,
     profiles_tried: Vec<&'static str>,
+    js_solver: PlayerJsSolver,
 }
 
 impl StreamResolver {
@@ -131,6 +143,7 @@ impl StreamResolver {
         session: SessionInfo,
         po_token: Option<String>,
         choice: &str,
+        cache_dir: PathBuf,
     ) -> Self {
         Self {
             egress,
@@ -140,6 +153,7 @@ impl StreamResolver {
             visitor_data: None,
             visitor_source: "none",
             profiles_tried: Vec::new(),
+            js_solver: PlayerJsSolver::new(cache_dir),
         }
     }
 
@@ -218,10 +232,14 @@ impl StreamResolver {
             } else {
                 "www.youtube.com"
             };
-            let url = format!(
-                "https://{endpoint_host}/youtubei/v1/player?prettyPrint=false&key={}",
-                profile.api_key
-            );
+            let url = if profile.api_key.is_empty() {
+                format!("https://{endpoint_host}/youtubei/v1/player?prettyPrint=false")
+            } else {
+                format!(
+                    "https://{endpoint_host}/youtubei/v1/player?prettyPrint=false&key={}",
+                    profile.api_key
+                )
+            };
             let body = build_player_body(&profile, video_id, &visitor, sts, self.po_token.as_deref());
             let referer = format!("{}/", profile.origin);
             let mut headers: Vec<(&str, &str)> = vec![
@@ -265,8 +283,24 @@ impl StreamResolver {
                 status,
                 text.len()
             );
-            if status == 403 || status == 429 || status >= 500 {
-                last_error = format!("client={} http={status}", profile.key);
+            if status == 403 || status == 429 || status >= 500 || status == 400 {
+                let hint = serde_json::from_str::<Value>(&text)
+                    .ok()
+                    .and_then(|v| {
+                        v.pointer("/error/message")
+                            .or_else(|| v.pointer("/error/status"))
+                            .and_then(|x| x.as_str())
+                            .map(str::to_string)
+                    })
+                    .map(|m| sanitize_reason(&m))
+                    .unwrap_or_else(|| "no_error_message".into());
+                log::warn!(
+                    "player http_error client={} status={} message={}",
+                    profile.key,
+                    status,
+                    hint
+                );
+                last_error = format!("client={} http={status} message={hint}", profile.key);
                 continue;
             }
             let v: Value = match serde_json::from_str(&text) {
@@ -293,7 +327,14 @@ impl StreamResolver {
                 continue;
             }
             let Some((idx, fmt)) = choose_decodable_format(&parsed) else {
-                last_error = format!("client={} no_decodable_aac_formats", profile.key);
+                let missing_url = parsed
+                    .formats
+                    .iter()
+                    .all(|f| f.url.is_none() && f.signature_cipher.is_none());
+                last_error = format!(
+                    "client={} no_decodable_aac_formats missing_adaptive_url={}",
+                    profile.key, missing_url
+                );
                 log::warn!("player {}", last_error);
                 continue;
             };
@@ -326,19 +367,67 @@ impl StreamResolver {
                 last_error = format!("client={} format_{}_no_url", profile.key, fmt.itag);
                 continue;
             };
+            let original_has_n = has_n_param(&raw_url);
+            let mut raw_url = raw_url;
+            let mut n_solved = false;
+            if original_has_n {
+                let raw_n = get_query_param(&raw_url, "n").unwrap_or_default();
+                let refresh_solver = attempt > 0;
+                match self
+                    .js_solver
+                    .ensure_loaded(&self.egress, video_id, refresh_solver)
+                    .await
+                {
+                    Ok(meta) => match self.js_solver.solve_n(&raw_n) {
+                        Ok(solved) => match rewrite_n_param(&raw_url, &solved) {
+                            Ok(u) => {
+                                raw_url = u;
+                                n_solved = true;
+                                log::info!(
+                                    "n_param solved client={} itag={} player_id={} player_js_source={} refresh_solver={} input_len={} output_len={} rewritten=true",
+                                    profile.key,
+                                    fmt.itag,
+                                    meta.player_id,
+                                    meta.source,
+                                    refresh_solver,
+                                    raw_n.len(),
+                                    solved.len()
+                                );
+                            }
+                            Err(e) => {
+                                log::warn!(
+                                    "n_param rewrite_failed client={} itag={} error={} attempt=raw_url",
+                                    profile.key,
+                                    fmt.itag,
+                                    sanitize_reason(&e.to_string())
+                                );
+                            }
+                        },
+                        Err(e) => {
+                            log::warn!(
+                                "n_param solver_failed client={} itag={} error={} attempt=raw_url",
+                                profile.key,
+                                fmt.itag,
+                                sanitize_reason(&e.to_string())
+                            );
+                        }
+                    },
+                    Err(e) => {
+                        log::warn!(
+                            "player_js unavailable client={} itag={} error={} attempt=raw_url",
+                            profile.key,
+                            fmt.itag,
+                            sanitize_reason(&e.to_string())
+                        );
+                    }
+                }
+            }
             let flags = url_flags(&raw_url);
             let host = url::Url::parse(&raw_url)
                 .ok()
                 .and_then(|u| u.host_str().map(str::to_string))
                 .unwrap_or_default();
-            let needs_nsig = has_n_param(&raw_url);
-            if needs_nsig {
-                log::warn!(
-                    "n_param present client={} itag={} solver=not_embedded attempt=raw_url",
-                    profile.key,
-                    fmt.itag
-                );
-            }
+            let needs_nsig = original_has_n && !n_solved;
             if !self.egress.uses_proxy(&host) {
                 // Safety: never fetch audio directly; relay config is mandatory.
                 last_error = format!("client={} stream_host_not_relayed", profile.key);
@@ -349,7 +438,7 @@ impl StreamResolver {
             fmt_owned.url = None; // don't keep URL in Debug-able struct
             fmt_owned.signature_cipher = None;
             log::info!(
-                "player selected client={} itag={} mime={} bitrate={} content_length={} duration_ms={} index={} expires_s={} host={} has_n={} has_sig={} po_token={}",
+                "player selected client={} itag={} mime={} bitrate={} content_length={} duration_ms={} index={} expires_s={} host={} has_n={} n_solved={} has_sig={} po_token={}",
                 profile.key,
                 fmt_owned.itag,
                 fmt_owned.mime,
@@ -360,6 +449,7 @@ impl StreamResolver {
                 expires.unwrap_or(0),
                 host,
                 flags.has_n,
+                n_solved,
                 flags.has_sig,
                 self.po_token.is_some()
             );
@@ -373,6 +463,7 @@ impl StreamResolver {
                 flags,
                 client: profile.key,
                 needs_nsig,
+                n_solved,
                 po_token_used: self.po_token.is_some(),
             });
         }
@@ -400,13 +491,13 @@ pub fn build_player_body(
     if let Some(sdk) = profile.android_sdk {
         client["androidSdkVersion"] = json!(sdk);
         client["osName"] = json!("Android");
-        client["osVersion"] = json!("11");
+        client["osVersion"] = json!(profile.os_version.unwrap_or("11"));
     }
     if let Some(dm) = profile.device_model {
         client["deviceMake"] = json!("Apple");
         client["deviceModel"] = json!(dm);
         client["osName"] = json!("iPhone");
-        client["osVersion"] = json!("17.5.1.21F90");
+        client["osVersion"] = json!(profile.os_version.unwrap_or("18.3.2.22D82"));
     }
     let mut cpc = json!({ "html5Preference": "HTML5_PREF_WANTS" });
     if let Some(v) = sts {
@@ -446,6 +537,8 @@ mod tests {
         assert_eq!(profiles_for_choice("web_remix")[0].key, "web_remix");
         assert_eq!(profiles_for_choice("ios")[0].key, "ios");
         assert_eq!(profiles_for_choice("android")[0].client_name, "ANDROID");
+        assert_eq!(profiles_for_choice("android")[0].version, "21.26.364");
+        assert_eq!(profiles_for_choice("ios")[0].version, "21.26.4");
         assert_eq!(profiles_for_choice("web")[0].api_key, "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8");
     }
 
@@ -461,6 +554,7 @@ mod tests {
         assert_eq!(b2["context"]["client"]["androidSdkVersion"], 30);
         let b3 = build_player_body(&IOS_PROFILE, "vid12345678", "v", None, None);
         assert_eq!(b3["context"]["client"]["deviceModel"], "iPhone16,2");
+        assert_eq!(b3["context"]["client"]["osVersion"], "18.3.2.22D82");
         // Po token only ever appears in the request body, not in any summary formatting.
         let summary = format!("po_token_present={}", true);
         assert!(!summary.contains("po_marker_token"));

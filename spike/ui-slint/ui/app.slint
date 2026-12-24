@@ -1,4 +1,4 @@
-import { Button, LineEdit, Slider, ListView, ScrollView, Palette, AboutSlint } from "std-widgets.slint";
+import { Button, LineEdit, Slider, ListView, ScrollView, Palette, AboutSlint, ProgressIndicator, Spinner } from "std-widgets.slint";
 
 export global Theme {
     in-out property <bool> dark: true;
@@ -10,6 +10,8 @@ export global Theme {
     out property <brush> muted: dark ? #98a0b3 : #5d6575;
     out property <brush> accent: dark ? #8ab4ff : #3157d5;
     out property <brush> player: dark ? #151820 : #ffffff;
+    out property <brush> card-hover: dark ? #232a38 : #eef2fc;
+    out property <brush> card-pressed: dark ? #25324a : #dce4fb;
     out property <length> radius: 14px;
 }
 
@@ -44,6 +46,25 @@ export component KordwinWindow inherits Window {
     in-out property <[Playlist]> playlists;
     in-out property <[Track]> tracks;
     in-out property <length> track-scroll-y: 0px;
+    in-out property <bool> loading: false;
+    in-out property <bool> panel-open: false;
+    in-out property <bool> list-entered: false;
+    in-out property <int> card-demo-state: 0;
+
+    // Official Slint spring easing on the selected-nav indicator; interrupted targets keep velocity.
+    property <length> nav-y: root.page * 46px;
+    animate nav-y { duration: 320ms; easing: spring(0.2); }
+    out property <length> nav-indicator-y: nav-y;
+
+    // Expandable now-playing panel height/opacity (official PropertyAnimation).
+    property <length> panel-h: root.panel-open ? 176px : 0px;
+    animate panel-h { duration: 280ms; easing: ease-out; }
+    out property <length> panel-anim-height: panel-h;
+    property <float> panel-op: root.panel-open ? 1.0 : 0.0;
+    animate panel-op { duration: 220ms; easing: ease-out; }
+    out property <float> panel-opacity: panel-op;
+
+    out property <float> row0-opacity: 0.0;
 
     callback toggle-theme();
     callback toggle-play();
@@ -51,6 +72,7 @@ export component KordwinWindow inherits Window {
     callback volume-changed(float);
     callback nav-clicked(int);
     callback search-edited(string);
+    callback toggle-panel();
 
     init => {
         Palette.color-scheme = root.dark ? ColorScheme.dark : ColorScheme.light;
@@ -86,21 +108,51 @@ export component KordwinWindow inherits Window {
                         font-size: 12px;
                     }
                     Rectangle { height: 6px; background: transparent; }
-                    Button {
-                        text: "首页";
-                        clicked => { root.nav-clicked(0); root.page = 0; }
-                    }
-                    Button {
-                        text: "探索";
-                        clicked => { root.nav-clicked(1); root.page = 1; }
-                    }
-                    Button {
-                        text: "曲库";
-                        clicked => { root.nav-clicked(2); root.page = 2; }
-                    }
-                    Button {
-                        text: "设置";
-                        clicked => { root.nav-clicked(3); root.page = 3; }
+                    Rectangle {
+                        width: 176px;
+                        height: 174px;
+                        background: transparent;
+                        // Selected indicator follows the official spring animation target.
+                        Rectangle {
+                            x: 0px;
+                            y: root.nav-indicator-y;
+                            width: 4px;
+                            height: 36px;
+                            border-radius: 2px;
+                            background: Theme.accent;
+                        }
+                        Button {
+                            x: 10px;
+                            y: 0px;
+                            width: 166px;
+                            height: 36px;
+                            text: "首页";
+                            clicked => { root.nav-clicked(0); root.page = 0; }
+                        }
+                        Button {
+                            x: 10px;
+                            y: 46px;
+                            width: 166px;
+                            height: 36px;
+                            text: "探索";
+                            clicked => { root.nav-clicked(1); root.page = 1; }
+                        }
+                        Button {
+                            x: 10px;
+                            y: 92px;
+                            width: 166px;
+                            height: 36px;
+                            text: "曲库";
+                            clicked => { root.nav-clicked(2); root.page = 2; }
+                        }
+                        Button {
+                            x: 10px;
+                            y: 138px;
+                            width: 166px;
+                            height: 36px;
+                            text: "设置";
+                            clicked => { root.nav-clicked(3); root.page = 3; }
+                        }
                     }
                     Rectangle { vertical-stretch: 1; background: transparent; }
                     Text {
@@ -210,12 +262,18 @@ export component KordwinWindow inherits Window {
                             HorizontalLayout {
                                 spacing: 12px;
                                 for p in root.playlists : Rectangle {
+                                    property <bool> demo-hover: root.card-demo-state == 1;
+                                    property <bool> demo-pressed: root.card-demo-state == 2;
+                                    property <brush> card-bg: card-touch.pressed || demo-pressed ? Theme.card-pressed : (card-touch.has-hover || demo-hover ? Theme.card-hover : Theme.card);
+                                    animate background { duration: 120ms; easing: ease-out; }
+                                    property <brush> card-border-c: card-touch.pressed || demo-pressed || card-touch.has-hover || demo-hover ? Theme.accent : Theme.card-border;
+                                    animate border-color { duration: 120ms; easing: ease-out; }
                                     width: 152px;
                                     height: 166px;
                                     border-radius: Theme.radius;
-                                    background: Theme.card;
+                                    background: card-bg;
                                     border-width: 1px;
-                                    border-color: Theme.card-border;
+                                    border-color: card-border-c;
                                     VerticalLayout {
                                         padding: 10px;
                                         spacing: 6px;
@@ -245,6 +303,18 @@ export component KordwinWindow inherits Window {
                                             overflow: elide;
                                         }
                                     }
+                                    card-touch := TouchArea {
+                                        x: 0px;
+                                        y: 0px;
+                                        width: 100%;
+                                        height: 100%;
+                                        mouse-cursor: pointer;
+                                        clicked => {
+                                            root.now-title = p.title;
+                                            root.now-artist = p.subtitle;
+                                            root.panel-open = true;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -259,6 +329,10 @@ export component KordwinWindow inherits Window {
                             vertical-stretch: 1;
                             min-height: 220px;
                             for t in root.tracks : Rectangle {
+                                property <float> row-op: root.list-entered ? 1.0 : 0.0;
+                                animate row-op { duration: 240ms; delay: (t.index - 1) * 12ms; easing: ease-out; }
+                                changed row-op => { if (t.index == 1) { root.row0-opacity = row-op; } }
+                                opacity: row-op;
                                 width: 100%;
                                 height: 54px;
                                 background: touch.pressed ? Theme.card : transparent;
@@ -345,6 +419,64 @@ export component KordwinWindow inherits Window {
             }
         }
 
+        // Expandable now-playing panel above the bottom bar (official PropertyAnimation, interruptible)
+        Rectangle {
+            width: 100%;
+            height: root.panel-h;
+            clip: true;
+            opacity: root.panel-op;
+            background: Theme.player;
+            border-width: 1px;
+            border-color: Theme.card-border;
+            HorizontalLayout {
+                width: 100%;
+                padding-left: 24px;
+                padding-right: 24px;
+                padding-top: 14px;
+                padding-bottom: 14px;
+                spacing: 16px;
+                Rectangle {
+                    width: 104px;
+                    height: 104px;
+                    border-radius: 10px;
+                    clip: true;
+                    Image {
+                        source: root.playlists[0].cover;
+                        width: 104px;
+                        height: 104px;
+                        image-fit: cover;
+                    }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 8px;
+                    Text { text: root.now-title; color: Theme.fg; font-size: 20px; font-weight: 700; overflow: elide; }
+                    Text { text: root.now-artist; color: Theme.muted; font-size: 13px; overflow: elide; }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Spinner { visible: root.loading; width: 22px; height: 22px; indeterminate: true; }
+                        Text {
+                            text: root.loading ? "正在加载音频…" : "正在播放";
+                            color: Theme.muted;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                    }
+                    ProgressIndicator {
+                        width: 100%;
+                        height: 8px;
+                        progress: root.progress;
+                        indeterminate: root.loading;
+                    }
+                    Text {
+                        text: "连续播放进度 " + round(root.progress * 100) + "% / 04:00";
+                        color: Theme.muted;
+                        font-size: 12px;
+                    }
+                }
+            }
+        }
+
         // Bottom player bar
         Rectangle {
             width: 100%;
@@ -378,12 +510,22 @@ export component KordwinWindow inherits Window {
                 }
                 HorizontalLayout {
                     spacing: 8px;
+                    Spinner { visible: root.loading; width: 22px; height: 22px; indeterminate: true; }
+                    Button {
+                        height: 36px;
+                        text: root.panel-open ? "收起正在播放" : "展开正在播放";
+                        clicked => {
+                            root.panel-open = !root.panel-open;
+                            root.toggle-panel();
+                        }
+                    }
                     Button { height: 36px; text: "上一首"; clicked => { root.progress = 0; } }
                     Button {
                         height: 36px;
                         text: root.playing ? "暂停" : "播放";
                         clicked => {
                             root.playing = !root.playing;
+                            if (root.playing) { root.panel-open = true; }
                             root.toggle-play();
                         }
                     }

@@ -23,6 +23,7 @@ kordwin-core = { path = "../../crates/core" }
 kordwin-proxy = { path = "../../crates/proxy" }
 kordwin-ytm-auth = { path = "../../crates/ytm-auth" }
 ytm-api = { path = "../../crates/ytm-api" }
+rquickjs = "0.15"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_System_ProcessStatus", "Win32_System_Threading"] }

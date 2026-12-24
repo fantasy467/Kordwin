@@ -34,7 +34,7 @@ jobs:
       - name: Cache Cargo (Slint)
         uses: Swatinem/rust-cache@v2
         with:
-          key: p8-n1b-slint
+          key: p8-n1c-slint
           workspaces: |
             spike/ui-slint -> target
 
@@ -42,26 +42,26 @@ jobs:
         shell: powershell
         continue-on-error: true
         run: |
-          New-Item -ItemType Directory -Force -Path out/p8-n1b-windows | Out-Null
+          New-Item -ItemType Directory -Force -Path out/p8-n1c-windows | Out-Null
           Add-Type -AssemblyName System.Windows.Forms
           $before = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-          "SCREEN_BEFORE=$($before.Width)x$($before.Height)" | Tee-Object -FilePath out/p8-n1b-windows/slint-display.log
+          "SCREEN_BEFORE=$($before.Width)x$($before.Height)" | Tee-Object -FilePath out/p8-n1c-windows/slint-display.log
           try {
             Get-Command Set-DisplayResolution -ErrorAction Stop | Out-Null
             Set-DisplayResolution -Width 1280 -Height 800 -Force
-            "SET_DISPLAY_RESOLUTION=ok" | Tee-Object -Append -FilePath out/p8-n1b-windows/slint-display.log
+            "SET_DISPLAY_RESOLUTION=ok" | Tee-Object -Append -FilePath out/p8-n1c-windows/slint-display.log
           } catch {
-            "SET_DISPLAY_RESOLUTION=failed $($_.Exception.Message)" | Tee-Object -Append -FilePath out/p8-n1b-windows/slint-display.log
+            "SET_DISPLAY_RESOLUTION=failed $($_.Exception.Message)" | Tee-Object -Append -FilePath out/p8-n1c-windows/slint-display.log
           }
           $after = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-          "SCREEN_AFTER=$($after.Width)x$($after.Height)" | Tee-Object -Append -FilePath out/p8-n1b-windows/slint-display.log
+          "SCREEN_AFTER=$($after.Width)x$($after.Height)" | Tee-Object -Append -FilePath out/p8-n1c-windows/slint-display.log
 
       - name: Build Slint spike (release)
         shell: powershell
         run: |
           . .\spike\scripts\win-ui-harness.ps1
-          New-Item -ItemType Directory -Force -Path out/p8-n1b-windows | Out-Null
-          $code = Run-CargoBuild -ManifestPath "spike/ui-slint/Cargo.toml" -OutDir "out/p8-n1b-windows" -Tag "slint" -TimeoutMs 2400000
+          New-Item -ItemType Directory -Force -Path out/p8-n1c-windows | Out-Null
+          $code = Run-CargoBuild -ManifestPath "spike/ui-slint/Cargo.toml" -OutDir "out/p8-n1c-windows" -Tag "slint" -TimeoutMs 2400000
           if ($code -ne 0) { exit 1 }
 
       - name: Smoke Slint spike (Windows, redirect + exit code)
@@ -69,9 +69,19 @@ jobs:
         run: |
           . .\spike\scripts\win-ui-harness.ps1
           $exe = (Resolve-Path "spike/ui-slint/target/release/kordwin-ui-slint-spike.exe").Path
-          "EXE_BYTES=$((Get-Item $exe).Length) EXE=$exe" | Out-File -Encoding utf8 out/p8-n1b-windows/slint-size.log
-          $code = Run-Captured -Exe $exe -ArgumentLine "--smoke" -OutPath "out/p8-n1b-windows/slint-smoke.out.log" -ErrPath "out/p8-n1b-windows/slint-smoke.err.log" -TimeoutMs 90000
-          "SLINT_SMOKE_EXIT=$code" | Out-File -Append -Encoding utf8 out/p8-n1b-windows/slint-smoke.out.log
+          "EXE_BYTES=$((Get-Item $exe).Length) EXE=$exe" | Out-File -Encoding utf8 out/p8-n1c-windows/slint-size.log
+          $code = Run-Captured -Exe $exe -ArgumentLine "--smoke" -OutPath "out/p8-n1c-windows/slint-smoke.out.log" -ErrPath "out/p8-n1c-windows/slint-smoke.err.log" -TimeoutMs 90000
+          "SLINT_SMOKE_EXIT=$code" | Out-File -Append -Encoding utf8 out/p8-n1c-windows/slint-smoke.out.log
+          exit 0
+
+      - name: Motion smoke Slint (4 official-motion demos, Windows)
+        shell: powershell
+        run: |
+          . .\spike\scripts\win-ui-harness.ps1
+          $exe = (Resolve-Path "spike/ui-slint/target/release/kordwin-ui-slint-spike.exe").Path
+          $code = Run-Captured -Exe $exe -ArgumentLine "--motion-smoke" -OutPath "out/p8-n1c-windows/slint-motion-smoke.out.log" -ErrPath "out/p8-n1c-windows/slint-motion-smoke.err.log" -TimeoutMs 90000
+          "SLINT_MOTION_SMOKE_EXIT=$code" | Out-File -Encoding utf8 out/p8-n1c-windows/slint-motion-smoke.exit.log
+          Get-Content out/p8-n1c-windows/slint-motion-smoke.out.log,out/p8-n1c-windows/slint-motion-smoke.err.log -ErrorAction SilentlyContinue | Select-String -Pattern "MOTION_STATS|MOTION_SMOKE" | ForEach-Object { Write-Host $_.Line }
           exit 0
 
       - name: Cold start Slint (3 runs, median)
@@ -79,7 +89,7 @@ jobs:
         run: |
           . .\spike\scripts\win-ui-harness.ps1
           $exe = (Resolve-Path "spike/ui-slint/target/release/kordwin-ui-slint-spike.exe").Path
-          Measure-ColdStart -Exe $exe -ArgumentLine "--dark --page 2" -LogPath "out/p8-n1b-windows/slint-coldstart.log" -Runs 3 -PerRunTimeoutMs 15000
+          Measure-ColdStart -Exe $exe -ArgumentLine "--dark --page 2" -LogPath "out/p8-n1c-windows/slint-coldstart.log" -Runs 3 -PerRunTimeoutMs 15000
           exit 0
 
       - name: Screenshot Slint (dark/light, Windows)
@@ -88,17 +98,18 @@ jobs:
         run: |
           . .\spike\scripts\win-ui-harness.ps1
           $exe = (Resolve-Path "spike/ui-slint/target/release/kordwin-ui-slint-spike.exe").Path
-          $outDir = (Join-Path (Get-Location) "out/p8-n1b-windows")
+          $outDir = (Join-Path (Get-Location) "out/p8-n1c-windows")
           Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 2" -OutPath (Join-Path $outDir "slint-dark.png") -WaitWindowMs 15000 -SettleMs 2500
           Capture-AppScreenshot -Exe $exe -ArgumentLine "--light --page 2" -OutPath (Join-Path $outDir "slint-light.png") -WaitWindowMs 15000 -SettleMs 2500
+          Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 2 --panel-open" -OutPath (Join-Path $outDir "slint-motion-panel.png") -WaitWindowMs 15000 -SettleMs 2500
 
       - name: Upload Slint artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: p8-n1b-slint
+          name: p8-n1c-slint
           path: |
-            out/p8-n1b-windows/**
+            out/p8-n1c-windows/**
             spike/ui-slint/target/release/kordwin-ui-slint-spike.exe
           if-no-files-found: warn
 
@@ -119,7 +130,7 @@ jobs:
       - name: Cache Cargo (GPUI Kit)
         uses: Swatinem/rust-cache@v2
         with:
-          key: p8-n1b-gpui
+          key: p8-n1c-gpui
           workspaces: |
             spike/ui-gpui-kit -> target
 
@@ -127,26 +138,26 @@ jobs:
         shell: powershell
         continue-on-error: true
         run: |
-          New-Item -ItemType Directory -Force -Path out/p8-n1b-windows | Out-Null
+          New-Item -ItemType Directory -Force -Path out/p8-n1c-windows | Out-Null
           Add-Type -AssemblyName System.Windows.Forms
           $before = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-          "SCREEN_BEFORE=$($before.Width)x$($before.Height)" | Tee-Object -FilePath out/p8-n1b-windows/gpui-display.log
+          "SCREEN_BEFORE=$($before.Width)x$($before.Height)" | Tee-Object -FilePath out/p8-n1c-windows/gpui-display.log
           try {
             Get-Command Set-DisplayResolution -ErrorAction Stop | Out-Null
             Set-DisplayResolution -Width 1280 -Height 800 -Force
-            "SET_DISPLAY_RESOLUTION=ok" | Tee-Object -Append -FilePath out/p8-n1b-windows/gpui-display.log
+            "SET_DISPLAY_RESOLUTION=ok" | Tee-Object -Append -FilePath out/p8-n1c-windows/gpui-display.log
           } catch {
-            "SET_DISPLAY_RESOLUTION=failed $($_.Exception.Message)" | Tee-Object -Append -FilePath out/p8-n1b-windows/gpui-display.log
+            "SET_DISPLAY_RESOLUTION=failed $($_.Exception.Message)" | Tee-Object -Append -FilePath out/p8-n1c-windows/gpui-display.log
           }
           $after = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-          "SCREEN_AFTER=$($after.Width)x$($after.Height)" | Tee-Object -Append -FilePath out/p8-n1b-windows/gpui-display.log
+          "SCREEN_AFTER=$($after.Width)x$($after.Height)" | Tee-Object -Append -FilePath out/p8-n1c-windows/gpui-display.log
 
       - name: Build GPUI Kit spike (release)
         shell: powershell
         run: |
           . .\spike\scripts\win-ui-harness.ps1
-          New-Item -ItemType Directory -Force -Path out/p8-n1b-windows | Out-Null
-          $code = Run-CargoBuild -ManifestPath "spike/ui-gpui-kit/Cargo.toml" -OutDir "out/p8-n1b-windows" -Tag "gpui" -TimeoutMs 9000000
+          New-Item -ItemType Directory -Force -Path out/p8-n1c-windows | Out-Null
+          $code = Run-CargoBuild -ManifestPath "spike/ui-gpui-kit/Cargo.toml" -OutDir "out/p8-n1c-windows" -Tag "gpui" -TimeoutMs 9000000
           if ($code -ne 0) { exit 1 }
 
       - name: Smoke GPUI spike (Windows, redirect + exit code)
@@ -154,20 +165,19 @@ jobs:
         run: |
           . .\spike\scripts\win-ui-harness.ps1
           $exe = (Resolve-Path "spike/ui-gpui-kit/target/release/kordwin-ui-gpui-spike.exe").Path
-          "EXE_BYTES=$((Get-Item $exe).Length) EXE=$exe" | Out-File -Encoding utf8 out/p8-n1b-windows/gpui-size.log
-          $code = Run-Captured -Exe $exe -ArgumentLine "--smoke" -OutPath "out/p8-n1b-windows/gpui-smoke.out.log" -ErrPath "out/p8-n1b-windows/gpui-smoke.err.log" -TimeoutMs 120000
-          "GPUI_SMOKE_EXIT=$code" | Out-File -Append -Encoding utf8 out/p8-n1b-windows/gpui-smoke.out.log
+          "EXE_BYTES=$((Get-Item $exe).Length) EXE=$exe" | Out-File -Encoding utf8 out/p8-n1c-windows/gpui-size.log
+          $code = Run-Captured -Exe $exe -ArgumentLine "--smoke" -OutPath "out/p8-n1c-windows/gpui-smoke.out.log" -ErrPath "out/p8-n1c-windows/gpui-smoke.err.log" -TimeoutMs 120000
+          "GPUI_SMOKE_EXIT=$code" | Out-File -Append -Encoding utf8 out/p8-n1c-windows/gpui-smoke.out.log
           exit 0
 
-      - name: GPUI memory attribution probe (default vs GPUI_DISABLE_DIRECT_COMPOSITION=1)
+      - name: Motion smoke GPUI Kit (4 official-motion demos, Windows)
         shell: powershell
         run: |
           . .\spike\scripts\win-ui-harness.ps1
           $exe = (Resolve-Path "spike/ui-gpui-kit/target/release/kordwin-ui-gpui-spike.exe").Path
-          Run-Captured -Exe $exe -ArgumentLine "--smoke" -OutPath "out/p8-n1b-windows/gpui-probe-default.out.log" -ErrPath "out/p8-n1b-windows/gpui-probe-default.err.log" -TimeoutMs 90000
-          $env:GPUI_DISABLE_DIRECT_COMPOSITION = "1"
-          Run-Captured -Exe $exe -ArgumentLine "--smoke" -OutPath "out/p8-n1b-windows/gpui-probe-nodcomp.out.log" -ErrPath "out/p8-n1b-windows/gpui-probe-nodcomp.err.log" -TimeoutMs 90000
-          Remove-Item Env:\GPUI_DISABLE_DIRECT_COMPOSITION -ErrorAction SilentlyContinue
+          $code = Run-Captured -Exe $exe -ArgumentLine "--motion-smoke" -OutPath "out/p8-n1c-windows/gpui-motion-smoke.out.log" -ErrPath "out/p8-n1c-windows/gpui-motion-smoke.err.log" -TimeoutMs 120000
+          "GPUI_MOTION_SMOKE_EXIT=$code" | Out-File -Encoding utf8 out/p8-n1c-windows/gpui-motion-smoke.exit.log
+          Get-Content out/p8-n1c-windows/gpui-motion-smoke.out.log,out/p8-n1c-windows/gpui-motion-smoke.err.log -ErrorAction SilentlyContinue | Select-String -Pattern "MOTION_STATS|MOTION_SMOKE" | ForEach-Object { Write-Host $_.Line }
           exit 0
 
       - name: Cold start GPUI (3 runs, median)
@@ -175,7 +185,7 @@ jobs:
         run: |
           . .\spike\scripts\win-ui-harness.ps1
           $exe = (Resolve-Path "spike/ui-gpui-kit/target/release/kordwin-ui-gpui-spike.exe").Path
-          Measure-ColdStart -Exe $exe -ArgumentLine "--dark --page 2" -LogPath "out/p8-n1b-windows/gpui-coldstart.log" -Runs 3 -PerRunTimeoutMs 30000
+          Measure-ColdStart -Exe $exe -ArgumentLine "--dark --page 2" -LogPath "out/p8-n1c-windows/gpui-coldstart.log" -Runs 3 -PerRunTimeoutMs 30000
           exit 0
 
       - name: Screenshot GPUI (dark/light, Windows)
@@ -184,17 +194,18 @@ jobs:
         run: |
           . .\spike\scripts\win-ui-harness.ps1
           $exe = (Resolve-Path "spike/ui-gpui-kit/target/release/kordwin-ui-gpui-spike.exe").Path
-          $outDir = (Join-Path (Get-Location) "out/p8-n1b-windows")
+          $outDir = (Join-Path (Get-Location) "out/p8-n1c-windows")
           Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 2" -OutPath (Join-Path $outDir "gpui-dark.png") -WaitWindowMs 30000 -SettleMs 3500
           Capture-AppScreenshot -Exe $exe -ArgumentLine "--light --page 2" -OutPath (Join-Path $outDir "gpui-light.png") -WaitWindowMs 30000 -SettleMs 3500
+          Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 2 --panel-open" -OutPath (Join-Path $outDir "gpui-motion-panel.png") -WaitWindowMs 30000 -SettleMs 3500
 
       - name: Upload GPUI artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: p8-n1b-gpui
+          name: p8-n1c-gpui
           path: |
-            out/p8-n1b-windows/**
+            out/p8-n1c-windows/**
             spike/ui-gpui-kit/target/release/kordwin-ui-gpui-spike.exe
           if-no-files-found: warn
 
@@ -215,20 +226,20 @@ jobs:
       - name: Cache Cargo (Audio)
         uses: Swatinem/rust-cache@v2
         with:
-          key: p8-n1b-audio
+          key: p8-n1c-audio
           workspaces: |
             spike/audio-cli -> target
 
       - name: Setup output directory
         shell: powershell
-        run: New-Item -ItemType Directory -Force -Path out/p8-n1b-windows | Out-Null
+        run: New-Item -ItemType Directory -Force -Path out/p8-n1c-windows | Out-Null
 
       - name: Build Audio CLI spike (release)
         shell: powershell
         run: |
           . .\spike\scripts\win-ui-harness.ps1
-          New-Item -ItemType Directory -Force -Path out/p8-n1b-windows | Out-Null
-          $code = Run-CargoBuild -ManifestPath "spike/audio-cli/Cargo.toml" -OutDir "out/p8-n1b-windows" -Tag "audio" -TimeoutMs 3600000
+          New-Item -ItemType Directory -Force -Path out/p8-n1c-windows | Out-Null
+          $code = Run-CargoBuild -ManifestPath "spike/audio-cli/Cargo.toml" -OutDir "out/p8-n1c-windows" -Tag "audio" -TimeoutMs 3600000
           if ($code -ne 0) { exit 1 }
 
       - name: Audio idle/decode memory and WebView2 checks (Windows)
@@ -236,16 +247,16 @@ jobs:
         run: |
           . .\spike\scripts\win-ui-harness.ps1
           $exe = (Resolve-Path "spike/audio-cli/target/release/kordwin-audio-spike.exe").Path
-          "EXE_BYTES=$((Get-Item $exe).Length) EXE=$exe" | Out-File -Encoding utf8 out/p8-n1b-windows/audio-size.log
+          "EXE_BYTES=$((Get-Item $exe).Length) EXE=$exe" | Out-File -Encoding utf8 out/p8-n1c-windows/audio-size.log
           $before = @(Get-Process msedgewebview2 -ErrorAction SilentlyContinue).Count
-          "MSEDGEWEBVIEW2_BEFORE=$before" | Out-File -Encoding utf8 out/p8-n1b-windows/audio-webview2.log
+          "MSEDGEWEBVIEW2_BEFORE=$before" | Out-File -Encoding utf8 out/p8-n1c-windows/audio-webview2.log
           $match = Select-String -Path $exe -Pattern 'msedgewebview2','WebView2Loader' -SimpleMatch -Quiet -ErrorAction SilentlyContinue
-          "WEBVIEW2_BINARY_STRINGS_MATCH=$match" | Tee-Object -Append -FilePath out/p8-n1b-windows/audio-webview2.log
-          Run-Captured -Exe $exe -ArgumentLine "--idle-only --memory --decode-only --idle-ms 1500" -OutPath "out/p8-n1b-windows/audio-idle.out.log" -ErrPath "out/p8-n1b-windows/audio-idle.err.log" -TimeoutMs 30000
-          Run-Captured -Exe $exe -ArgumentLine "--smoke --video-id dQw4w9WgXcQ --duration 5 --memory --decode-only" -OutPath "out/p8-n1b-windows/audio-smoke-decode.out.log" -ErrPath "out/p8-n1b-windows/audio-smoke-decode.err.log" -TimeoutMs 120000
-          Run-Captured -Exe $exe -ArgumentLine "--smoke --video-id dQw4w9WgXcQ --duration 5 --memory" -OutPath "out/p8-n1b-windows/audio-smoke-auto.out.log" -ErrPath "out/p8-n1b-windows/audio-smoke-auto.err.log" -TimeoutMs 120000
+          "WEBVIEW2_BINARY_STRINGS_MATCH=$match" | Tee-Object -Append -FilePath out/p8-n1c-windows/audio-webview2.log
+          Run-Captured -Exe $exe -ArgumentLine "--idle-only --memory --decode-only --idle-ms 1500" -OutPath "out/p8-n1c-windows/audio-idle.out.log" -ErrPath "out/p8-n1c-windows/audio-idle.err.log" -TimeoutMs 30000
+          Run-Captured -Exe $exe -ArgumentLine "--smoke --video-id dQw4w9WgXcQ --duration 5 --memory --decode-only" -OutPath "out/p8-n1c-windows/audio-smoke-decode.out.log" -ErrPath "out/p8-n1c-windows/audio-smoke-decode.err.log" -TimeoutMs 120000
+          Run-Captured -Exe $exe -ArgumentLine "--smoke --video-id dQw4w9WgXcQ --duration 5 --memory" -OutPath "out/p8-n1c-windows/audio-smoke-auto.out.log" -ErrPath "out/p8-n1c-windows/audio-smoke-auto.err.log" -TimeoutMs 120000
           $after = @(Get-Process msedgewebview2 -ErrorAction SilentlyContinue).Count
-          "MSEDGEWEBVIEW2_AFTER=$after" | Out-File -Append -Encoding utf8 out/p8-n1b-windows/audio-webview2.log
+          "MSEDGEWEBVIEW2_AFTER=$after" | Out-File -Append -Encoding utf8 out/p8-n1c-windows/audio-webview2.log
           exit 0
 
       - name: Audio anonymous real fetch per client (Windows)
@@ -253,17 +264,22 @@ jobs:
         run: |
           . .\spike\scripts\win-ui-harness.ps1
           $exe = (Resolve-Path "spike/audio-cli/target/release/kordwin-audio-spike.exe").Path
+          Write-Host "AUDIO_CLIENT_START client=auto"
+          $autoCode = Run-Captured -Exe $exe -ArgumentLine "--client auto --video-id dQw4w9WgXcQ --duration 5 --memory --decode-only" -OutPath "out/p8-n1c-windows/audio-client-auto.out.log" -ErrPath "out/p8-n1c-windows/audio-client-auto.err.log" -TimeoutMs 120000
+          "AUDIO_AUTO_EXIT=$autoCode" | Out-File -Encoding utf8 out/p8-n1c-windows/audio-client-auto.exit.log
+          Write-Host "AUDIO_CLIENT_DONE client=auto exit=$autoCode"
           foreach ($client in @("web_remix", "web", "android", "ios")) {
             Write-Host "AUDIO_CLIENT_START client=$client"
-            Run-Captured -Exe $exe -ArgumentLine "--client $client --video-id dQw4w9WgXcQ --duration 5 --memory --decode-only" -OutPath "out/p8-n1b-windows/audio-client-$client.out.log" -ErrPath "out/p8-n1b-windows/audio-client-$client.err.log" -TimeoutMs 60000
-            Write-Host "AUDIO_CLIENT_DONE client=$client"
+            $code = Run-Captured -Exe $exe -ArgumentLine "--client $client --video-id dQw4w9WgXcQ --duration 5 --memory --decode-only" -OutPath "out/p8-n1c-windows/audio-client-$client.out.log" -ErrPath "out/p8-n1c-windows/audio-client-$client.err.log" -TimeoutMs 90000
+            "AUDIO_CLIENT_EXIT=$code" | Out-File -Encoding utf8 "out/p8-n1c-windows/audio-client-$client.exit.log"
+            Write-Host "AUDIO_CLIENT_DONE client=$client exit=$code"
           }
-          $summary = "out/p8-n1b-windows/audio-summary.log"
+          $summary = "out/p8-n1c-windows/audio-summary.log"
           $summaryLines = New-Object 'System.Collections.Generic.List[string]'
-          $files = @(Get-ChildItem "out/p8-n1b-windows/audio-*.log" | Where-Object { $_.Name -ne "audio-summary.log" -and $_.Length -lt 10485760 })
+          $files = @(Get-ChildItem "out/p8-n1c-windows/audio-*.log" | Where-Object { $_.Name -ne "audio-summary.log" -and $_.Length -lt 10485760 })
           foreach ($f in $files) {
             $summaryLines.Add("=== $($f.Name) ===")
-            Get-Content $f.FullName -ErrorAction SilentlyContinue | Select-String -Pattern "MEMORY|AUDIO_STATS|TRACK_RESULT|AUDIO_SPIKE_RESULT|AUDIO_REAL_OK|AUDIO_IDLE_OK|player |stream selected|http|error|output=|EXE_BYTES|MSEDGEWEBVIEW2|WEBVIEW2|EXITCODE|BUILD_EXIT|AUDIO_CLIENT" | ForEach-Object { $summaryLines.Add($_.Line) }
+            Get-Content $f.FullName -ErrorAction SilentlyContinue | Select-String -Pattern "MEMORY|AUDIO_STATS|TRACK_RESULT|AUDIO_SPIKE_RESULT|AUDIO_REAL_OK|AUDIO_IDLE_OK|player |stream selected|http|n_param|player_js|missing_adaptive|error|output=|EXE_BYTES|MSEDGEWEBVIEW2|WEBVIEW2|EXITCODE|BUILD_EXIT|AUDIO_CLIENT|AUDIO_AUTO_EXIT" | ForEach-Object { $summaryLines.Add($_.Line) }
           }
           $summaryLines | Out-File -Encoding utf8 $summary
           Get-Content $summary | ForEach-Object { Write-Host $_ }
@@ -273,8 +289,8 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: p8-n1b-audio
+          name: p8-n1c-audio
           path: |
-            out/p8-n1b-windows/**
+            out/p8-n1c-windows/**
             spike/audio-cli/target/release/kordwin-audio-spike.exe
           if-no-files-found: warn

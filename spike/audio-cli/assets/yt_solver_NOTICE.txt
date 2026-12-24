@@ -1,0 +1,5 @@
+Bundled YouTube JS challenge solver scripts from yt-dlp/ejs 0.9.0 (as packaged in yt-dlp-ejs 0.9.0):
+  yt_solver_lib.min.js  (lib.min.js, sha256 e6fe4b2737342acc9d89fa5f92d396327f70e4eb440502559dd10698db4eeb92)
+  yt_solver_core.min.js (core.min.js, sha256 0d53402acfb7633a0cef0f7721a4c6afcaf535e69b9929b3735cd91d86b4d304)
+License: Unlicense AND MIT AND ISC (permissions equivalent to public domain for the solver, MIT for astring, ISC for meriyah).
+See https://github.com/yt-dlp/ejs and https://github.com/yt-dlp/yt-dlp-ejs.

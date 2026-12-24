@@ -159,6 +159,17 @@ jobs:
           "GPUI_SMOKE_EXIT=$code" | Out-File -Append -Encoding utf8 out/p8-n1b-windows/gpui-smoke.out.log
           exit 0
 
+      - name: GPUI memory attribution probe (default vs GPUI_DISABLE_DIRECT_COMPOSITION=1)
+        shell: powershell
+        run: |
+          . .\spike\scripts\win-ui-harness.ps1
+          $exe = (Resolve-Path "spike/ui-gpui-kit/target/release/kordwin-ui-gpui-spike.exe").Path
+          Run-Captured -Exe $exe -ArgumentLine "--smoke" -OutPath "out/p8-n1b-windows/gpui-probe-default.out.log" -ErrPath "out/p8-n1b-windows/gpui-probe-default.err.log" -TimeoutMs 90000
+          $env:GPUI_DISABLE_DIRECT_COMPOSITION = "1"
+          Run-Captured -Exe $exe -ArgumentLine "--smoke" -OutPath "out/p8-n1b-windows/gpui-probe-nodcomp.out.log" -ErrPath "out/p8-n1b-windows/gpui-probe-nodcomp.err.log" -TimeoutMs 90000
+          Remove-Item Env:\GPUI_DISABLE_DIRECT_COMPOSITION -ErrorAction SilentlyContinue
+          exit 0
+
       - name: Cold start GPUI (3 runs, median)
         shell: powershell
         run: |

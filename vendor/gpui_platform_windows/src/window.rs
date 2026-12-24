@@ -1007,16 +1007,6 @@ impl PlatformWindow for WindowsWindow {
             .context("unable to set window content size for test scale override")
             .log_err();
             set_window_long(hwnd, GWL_STYLE, style.0 as isize);
-            let mut client: RECT = std::mem::zeroed();
-            GetClientRect(hwnd, &mut client).ok().log_err();
-            log::info!(
-                "dpi_override_physical_client={}x{} logical={}x{} scale={:.2}",
-                client.right - client.left,
-                client.bottom - client.top,
-                logical.width.0 as i32,
-                logical.height.0 as i32,
-                scale
-            );
         }
     }
 

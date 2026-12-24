@@ -39,6 +39,7 @@ jobs:
         run: |
           rustup toolchain install 1.100.1 --profile minimal --no-self-update
           rustup default 1.100.1
+          rustup component add rustfmt clippy --toolchain 1.100.1
           rustc --version
           cargo --version
 

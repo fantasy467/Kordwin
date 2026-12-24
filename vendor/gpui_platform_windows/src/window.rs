@@ -985,6 +985,13 @@ impl PlatformWindow for WindowsWindow {
         let hwnd = self.inner.hwnd;
         let bounds = gpui::bounds(self.bounds().origin, logical).to_device_pixels(scale);
         let rect = calculate_window_rect(bounds, &self.state.border_offset);
+        // Test-only: temporarily drop the resizable frame so Windows' default
+        // maximum tracking size (the physical screen) does not clamp a scaled
+        // test window larger than the CI display. Restore the style immediately
+        // so titlebar chrome and normal interaction are unchanged.
+        let style = WINDOW_STYLE(unsafe { get_window_long(hwnd, GWL_STYLE) } as u32);
+        let unlocked = style & !(WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX);
+        unsafe { set_window_long(hwnd, GWL_STYLE, unlocked.0 as isize) };
         // Apply synchronously so the WM_SIZE handler recomputes the logical
         // content size at the overridden scale before the first frame is drawn.
         unsafe {
@@ -995,10 +1002,21 @@ impl PlatformWindow for WindowsWindow {
                 bounds.origin.y.0,
                 rect.right - rect.left,
                 rect.bottom - rect.top,
-                SWP_NOMOVE,
+                SWP_NOMOVE | SWP_FRAMECHANGED,
             )
             .context("unable to set window content size for test scale override")
             .log_err();
+            set_window_long(hwnd, GWL_STYLE, style.0 as isize);
+            let mut client: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut client).ok().log_err();
+            log::info!(
+                "dpi_override_physical_client={}x{} logical={}x{} scale={:.2}",
+                client.right - client.left,
+                client.bottom - client.top,
+                logical.width.0 as i32,
+                logical.height.0 as i32,
+                scale
+            );
         }
     }
 

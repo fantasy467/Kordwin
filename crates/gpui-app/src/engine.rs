@@ -3,7 +3,7 @@
 //! background worker with queue/prev/next/pause/seek/volume. No WebView2.
 
 use crate::{audio::PlaybackCtl, audio_config, player::StreamResolver, relay};
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use kordwin_proxy::config::{ProxyConfig, ProxyMode};
 use kordwin_proxy::system_proxy::SystemProxySnapshot;
 use kordwin_proxy::Egress;
@@ -48,30 +48,6 @@ enum Cmd {
     SetMuted(bool),
     Stop,
     Quit,
-}
-
-struct NoCreds;
-impl kordwin_core::cred::CredStore for NoCreds {
-    fn set(&self, _t: &str, _s: &str) -> Result<()> {
-        Err(anyhow!("read-only proxy cred store"))
-    }
-    fn get(&self, target: &str) -> Result<Option<String>> {
-        #[cfg(not(windows))]
-        {
-            kordwin_core::cred::LinuxFileStore::new(&PathBuf::from(
-                std::env::var("KORDWIN_DATA_DIR").unwrap_or_default(),
-            ))
-            .get(target)
-        }
-        #[cfg(windows)]
-        {
-            let _ = target;
-            Ok(None)
-        }
-    }
-    fn delete(&self, _t: &str) -> Result<()> {
-        Err(anyhow!("read-only proxy cred store"))
-    }
 }
 
 pub struct PlayerEngine {
@@ -159,9 +135,10 @@ async fn worker_loop(
         timeout_ms: 15_000,
         allow_direct_fallback: false,
     };
+    let creds = kordwin_platform_win::default_cred_store(data_dir);
     let egress = Arc::new(Egress::build(
         egress_cfg,
-        &NoCreds,
+        &*creds,
         SystemProxySnapshot::default(),
         1,
     )?);
@@ -283,24 +260,27 @@ async fn play_from_index(
         }
         let attempt = 0u32;
         let skip_track = false;
-        let mut resolver = StreamResolver::new(
-            egress.clone(),
-            session.clone(),
-            po_token.clone(),
-            "auto",
-            data_dir.join("spike-cache"),
-        );
-        let stream = match resolver.resolve(&item.video_id, 0).await {
-            Ok(s) => s,
-            Err(e) => {
-                log::warn!("audio resolve failed video={} error={}", item.video_id, e);
-                if let Ok(mut s) = snap.lock() {
-                    s.error = Some("暂时无法播放这首歌，请稍后重试".into());
-                    s.playing = false;
-                    s.loading = false;
+        // Keep JS runtime + EJS cache scoped to resolution and drop before playback.
+        let stream = {
+            let mut resolver = StreamResolver::new(
+                egress.clone(),
+                session.clone(),
+                po_token.clone(),
+                "auto",
+                data_dir.join("spike-cache"),
+            );
+            match resolver.resolve(&item.video_id, 0).await {
+                Ok(s) => s,
+                Err(e) => {
+                    log::warn!("audio resolve failed video={} error={}", item.video_id, e);
+                    if let Ok(mut s) = snap.lock() {
+                        s.error = Some("暂时无法播放这首歌，请稍后重试".into());
+                        s.playing = false;
+                        s.loading = false;
+                    }
+                    *index += 1;
+                    continue;
                 }
-                *index += 1;
-                continue;
             }
         };
         let _ = attempt;
@@ -412,9 +392,13 @@ async fn play_from_index(
                         ctl.set_volume(if m { 0.0 } else { v });
                         if let Ok(mut s) = snap.lock() { s.muted = m; }
                     }
-                    Some(Cmd::Next) => { next_track = true; break; }
+                    Some(Cmd::Next) => {
+                        *index = if *index + 1 >= queue.len() { 0 } else { *index + 1 };
+                        next_track = true;
+                        break;
+                    }
                     Some(Cmd::Prev) => {
-                        *index = index.saturating_sub(1);
+                        *index = if *index == 0 { queue.len().saturating_sub(1) } else { *index - 1 };
                         next_track = true;
                         break;
                     }
@@ -451,16 +435,10 @@ async fn play_from_index(
             return None;
         }
         if next_track {
-            if *index < queue.len() {
-                continue;
+            if queue.is_empty() {
+                return None;
             }
-            *index = 0;
-            if let Ok(mut s) = snap.lock() {
-                s.playing = false;
-                s.loading = false;
-                s.paused = false;
-            }
-            return None;
+            continue;
         }
         // Track ended: advance.
         *index += 1;

@@ -111,7 +111,7 @@ fn read_font_substitutes() -> Vec<(String, String)> {
                 && ty == REG_SZ
                 && size > 0
             {
-                let mut buf = vec![0u16; (size as usize + 1) / 2];
+                let mut buf = vec![0u16; (size as usize).div_ceil(2)];
                 let mut size2 = size;
                 if RegQueryValueExW(
                     key,

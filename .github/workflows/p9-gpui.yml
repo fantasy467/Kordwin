@@ -145,7 +145,7 @@ jobs:
           Capture-AppScreenshot -Exe $exe -ArgumentLine "--light --page 0" -OutPath (Join-Path $outDir "home-light.png") -WaitWindowMs 20000 -SettleMs 6000
           Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 3" -OutPath (Join-Path $outDir "settings-dark.png") -WaitWindowMs 20000 -SettleMs 3000
           Capture-AppScreenshot -Exe $exe -ArgumentLine "--light --page 3" -OutPath (Join-Path $outDir "settings-light.png") -WaitWindowMs 20000 -SettleMs 3000
-          Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 1 --query "Jay Chou"" -OutPath (Join-Path $outDir "search-dark.png") -WaitWindowMs 20000 -SettleMs 6000
+          Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 1 --query JayChou" -OutPath (Join-Path $outDir "search-dark.png") -WaitWindowMs 20000 -SettleMs 6000
           Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 0 --panel-open" -OutPath (Join-Path $outDir "panel-dark.png") -WaitWindowMs 20000 -SettleMs 6000
           exit 0
 

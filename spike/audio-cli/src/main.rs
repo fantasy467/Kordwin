@@ -387,6 +387,10 @@ async fn run(args: Args) -> Result<()> {
                 }
                 if let Some(dl) = deadline {
                     if Instant::now() >= dl {
+                        if ctl.decoded_frames.load(Ordering::Relaxed) > 0 {
+                            // Duration-limited playback that actually decoded audio is success.
+                            track_ok = true;
+                        }
                         this_track_quit = true;
                         quit = true;
                         ctl.stop.store(true, Ordering::SeqCst);

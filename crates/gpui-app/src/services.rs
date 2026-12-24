@@ -3,7 +3,7 @@
 
 use crate::audio_config::{self, SessionInfo};
 use crate::engine::QueueItem;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use kordwin_proxy::config::{ProxyConfigDoc, ProxyMode, Rule, RuleAction};
 use kordwin_proxy::system_proxy::SystemProxySnapshot;
 use kordwin_proxy::Egress;
@@ -194,9 +194,25 @@ impl Services {
             });
         }
         *self.session.lock().unwrap() = session;
-        *self.client.try_lock().map_err(|_| anyhow!("busy"))? = client;
-        if let Ok(mut eg) = self.egress.try_lock() {
-            *eg = egress;
+        // If a background bootstrap is holding the client lock, queue the swap so
+        // saving proxy settings never fails with a transient "busy" error.
+        match self.client.try_lock() {
+            Ok(mut current) => *current = client,
+            Err(_) => {
+                let slot = self.client.clone();
+                self.rt().spawn(async move {
+                    *slot.lock().await = client;
+                });
+            }
+        }
+        match self.egress.try_lock() {
+            Ok(mut eg) => *eg = egress,
+            Err(_) => {
+                let slot = self.egress.clone();
+                self.rt().spawn(async move {
+                    *slot.lock().await = egress;
+                });
+            }
         }
         Ok(())
     }

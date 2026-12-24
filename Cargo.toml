@@ -12,14 +12,15 @@ members = [
     "crates/engine",
     "crates/audio",
     "xtask",
+    "crates/gpui-app",
 ]
+default-members = ["crates/gpui-app"]
 exclude = ["spike"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-rust-version = "1.97"
 
 [workspace.dependencies]
 anyhow = "1"
@@ -54,8 +55,14 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Securit
 # P5-A: release size budget (D22-4 allowed list only: LTO fat + panic=abort +
 # opt-level=s + codegen-units=1 + strip). No TLS convergence, no renderer swap.
 [profile.release]
-opt-level = "s"
-lto = "fat"
+opt-level = "z"
+lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[patch.crates-io]
+gpui-macros = { path = "vendor/gpui-macros" }
+gpui = { path = "vendor/gpui" }
+gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }

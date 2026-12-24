@@ -1,0 +1,182 @@
+name: P9 GPUI Windows
+
+on:
+  push:
+    branches:
+      - feat/gpui
+    paths:
+      - 'crates/gpui-app/**'
+      - 'crates/core/**'
+      - 'crates/proxy/**'
+      - 'crates/store/**'
+      - 'crates/ytm-api/**'
+      - 'crates/ytm-auth/**'
+      - 'crates/platform-win/**'
+      - 'vendor/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/p9-gpui.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: "1.100.1"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  KORDWIN_DATA_DIR: "out/p9-r1-windows/data"
+
+jobs:
+  gpui-windows:
+    runs-on: windows-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare Rust 1.100.1
+        shell: powershell
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          rustup default 1.100.1
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo (P9 GPUI root)
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: p9-r1-gpui-root
+          workspaces: |
+            . -> target
+
+      - name: Prepare output
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory -Force -Path out/p9-r1-windows, out/p9-r1-windows/data, out/p9-r1-windows/screenshots | Out-Null
+          Add-Type -AssemblyName System.Windows.Forms
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          "SCREEN=$($b.Width)x$($b.Height)" | Out-File -Encoding utf8 out/p9-r1-windows/display.log
+
+      - name: Format check (gpui-app)
+        shell: powershell
+        run: |
+          cargo fmt --check -p kordwin-gpui-app 2>&1 | Tee-Object -FilePath out/p9-r1-windows/fmt.log
+          exit $LASTEXITCODE
+
+      - name: Clippy (gpui-app)
+        shell: powershell
+        run: |
+          cargo clippy -p kordwin-gpui-app --all-targets -- -D warnings 2>&1 | Tee-Object -FilePath out/p9-r1-windows/clippy.log
+          exit $LASTEXITCODE
+
+      - name: Unit tests (gpui-app)
+        shell: powershell
+        run: |
+          cargo test -p kordwin-gpui-app -- --nocapture 2>&1 | Tee-Object -FilePath out/p9-r1-windows/test.log
+          exit $LASTEXITCODE
+
+      - name: Build release kordwin.exe
+        shell: powershell
+        run: |
+          . .\spike\scripts\win-ui-harness.ps1
+          $code = Run-CargoBuild -ManifestPath "Cargo.toml" -OutDir "out/p9-r1-windows" -Tag "p9-gpui" -TimeoutMs 5400000
+          if ($code -ne 0) { exit 1 }
+          $exe = (Resolve-Path "target/release/kordwin.exe").Path
+          Copy-Item $exe "out/p9-r1-windows/kordwin.exe" -Force
+          "EXE_BYTES=$((Get-Item $exe).Length) EXE=$exe" | Out-File -Encoding utf8 out/p9-r1-windows/exe-size.log
+
+      - name: Startup + real home/search smoke (Windows)
+        shell: powershell
+        run: |
+          . .\spike\scripts\win-ui-harness.ps1
+          $exe = (Resolve-Path "out/p9-r1-windows/kordwin.exe").Path
+          $code = Run-Captured -Exe $exe -ArgumentLine "--smoke" -OutPath "out/p9-r1-windows/kordwin-smoke.out.log" -ErrPath "out/p9-r1-windows/kordwin-smoke.err.log" -TimeoutMs 180000
+          "KORDWIN_SMOKE_EXIT=$code" | Out-File -Append -Encoding utf8 out/p9-r1-windows/kordwin-smoke.out.log
+          Copy-Item "out/p9-r1-windows/data/logs/*" "out/p9-r1-windows/" -ErrorAction SilentlyContinue
+          Get-ChildItem "out/p9-r1-windows/data/logs" -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName "out/p9-r1-windows/kordwin-$($_.Name)" -Force }
+          $out = Get-Content "out/p9-r1-windows/kordwin-smoke.out.log" -Raw -ErrorAction SilentlyContinue
+          if ($code -ne 0 -or $out -notmatch "KORDWIN_SMOKE step=settings ok=True" -or $out -notmatch "zero_webview2=True child_processes=0") {
+            Write-Host "SMOKE_ASSERT_FAIL exit=$code"
+            exit 1
+          }
+          Write-Host "SMOKE_ASSERT_OK"
+          exit 0
+
+      - name: Real anonymous audio playback smoke
+        shell: powershell
+        continue-on-error: true
+        run: |
+          . .\spike\scripts\win-ui-harness.ps1
+          $exe = (Resolve-Path "out/p9-r1-windows/kordwin.exe").Path
+          $code = Run-Captured -Exe $exe -ArgumentLine "--audio-smoke" -OutPath "out/p9-r1-windows/audio-smoke.out.log" -ErrPath "out/p9-r1-windows/audio-smoke.err.log" -TimeoutMs 120000
+          "AUDIO_SMOKE_EXIT=$code" | Out-File -Append -Encoding utf8 out/p9-r1-windows/audio-smoke.out.log
+          Get-ChildItem "out/p9-r1-windows/data/logs" -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName "out/p9-r1-windows/audio-log-$($_.Name)" -Force }
+          $out = Get-Content "out/p9-r1-windows/audio-smoke.out.log" -Raw -ErrorAction SilentlyContinue
+          if ($code -eq 0 -and $out -match "AUDIO_REAL_OK" -and $out -match "zero_webview2=True child_processes=0") {
+            Write-Host "AUDIO_ASSERT_OK"
+          } else {
+            Write-Host "AUDIO_ASSERT_FAIL exit=$code"
+          }
+          exit 0
+
+      - name: Cold start (3 runs, median)
+        shell: powershell
+        continue-on-error: true
+        run: |
+          . .\spike\scripts\win-ui-harness.ps1
+          $exe = (Resolve-Path "out/p9-r1-windows/kordwin.exe").Path
+          Measure-ColdStart -Exe $exe -ArgumentLine "--dark --page 0" -LogPath "out/p9-r1-windows/coldstart.log" -Runs 3 -PerRunTimeoutMs 20000
+
+      - name: Screenshots (dark/light, key pages)
+        shell: powershell
+        continue-on-error: true
+        run: |
+          . .\spike\scripts\win-ui-harness.ps1
+          $exe = (Resolve-Path "out/p9-r1-windows/kordwin.exe").Path
+          $outDir = (Join-Path (Get-Location) "out/p9-r1-windows/screenshots")
+          Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 0" -OutPath (Join-Path $outDir "home-dark.png") -WaitWindowMs 20000 -SettleMs 6000
+          Capture-AppScreenshot -Exe $exe -ArgumentLine "--light --page 0" -OutPath (Join-Path $outDir "home-light.png") -WaitWindowMs 20000 -SettleMs 6000
+          Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 3" -OutPath (Join-Path $outDir "settings-dark.png") -WaitWindowMs 20000 -SettleMs 3000
+          Capture-AppScreenshot -Exe $exe -ArgumentLine "--light --page 3" -OutPath (Join-Path $outDir "settings-light.png") -WaitWindowMs 20000 -SettleMs 3000
+          Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 1 --query 周杰伦" -OutPath (Join-Path $outDir "search-dark.png") -WaitWindowMs 20000 -SettleMs 6000
+          exit 0
+
+      - name: Collect logs and privacy audit
+        if: always()
+        shell: powershell
+        run: |
+          Get-ChildItem "out/p9-r1-windows/data/logs" -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName "out/p9-r1-windows/kordwin-$($_.Name)" -Force }
+          $exe = "out/p9-r1-windows/kordwin.exe"
+          $report = @()
+          if (Test-Path $exe) {
+            $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $exe).Path)
+            $text = [System.Text.Encoding]::ASCII.GetString($bytes)
+            foreach ($needle in @("C:\Users\", "fantasy467", "dev-fixtures", "kordwin-sidecar", "compose-desktop")) {
+              $hit = $text.Contains($needle)
+              $report += "EXE_AUDIT needle=$needle hit=$hit"
+            }
+          }
+          $logFiles = Get-ChildItem "out/p9-r1-windows" -Filter "*.log" -ErrorAction SilentlyContinue
+          $bad = @()
+          foreach ($lf in $logFiles) {
+            $lines = Get-Content $lf.FullName -ErrorAction SilentlyContinue
+            foreach ($l in $lines) {
+              if ($l -match "(?i)SAPISIDHASH|Cookie:\s|Authorization:\s|search_query=|password=") { $bad += "$($lf.Name): $l" }
+            }
+          }
+          $report += "LOG_AUDIT files=$($logFiles.Count) sensitive_hits=$($bad.Count)"
+          $bad | Select-Object -First 10 | ForEach-Object { $report += "LOG_HIT $_" }
+          $report | Tee-Object -FilePath out/p9-r1-windows/privacy-audit.log
+          $mem = Get-ChildItem "out/p9-r1-windows" -Filter "kordwin-*.log" -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName -ErrorAction SilentlyContinue | Select-String -Pattern "KORDWIN_MEM|ui_font_family=" } | ForEach-Object { $_.Line }
+          $mem | Out-File -Encoding utf8 out/p9-r1-windows/memory-and-font.log
+          exit 0
+
+      - name: Upload P9-R1 artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: p9-r1-windows
+          path: |
+            out/p9-r1-windows/**
+            target/release/kordwin.exe
+          if-no-files-found: warn

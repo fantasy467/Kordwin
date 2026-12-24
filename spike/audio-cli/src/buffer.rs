@@ -399,7 +399,19 @@ pub async fn download_stream(
         if status == 403 || status == 410 {
             shared.stats.http_403.fetch_add(1, Ordering::Relaxed);
             shared.fail("forbidden");
-            log::warn!("stream http status host={host} offset={offset} status={status}");
+            let body = resp.text().await.unwrap_or_default();
+            let hint: String = body
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(120)
+                .collect();
+            log::warn!(
+                "stream http status host={host} offset={offset} status={status} body_bytes={} body_hint={:?}",
+                body.len(),
+                hint
+            );
             return Err(DownloadError::Forbidden(status));
         }
         if status == 416 {

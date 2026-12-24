@@ -84,13 +84,34 @@ const IOS_PROFILE: ClientProfile = ClientProfile {
     uses_cookies: false,
 };
 
+const TV_SAMSUNG_PROFILE: ClientProfile = ClientProfile {
+    key: "tv_samsung",
+    client_name: "TVHTML5",
+    client_id: "7",
+    version: "5.20260707",
+    api_key: "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8",
+    origin: "https://www.youtube.com",
+    user_agent: Some("Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1"),
+    android_sdk: None,
+    device_model: None,
+    os_version: Some("2.4.0"),
+    uses_cookies: false,
+};
+
 pub fn profiles_for_choice(choice: &str) -> Vec<ClientProfile> {
     match choice {
         "web_remix" => vec![WEB_REMIX_PROFILE],
         "web" => vec![WEB_PROFILE],
         "android" => vec![ANDROID_PROFILE],
         "ios" => vec![IOS_PROFILE],
-        _ => vec![WEB_REMIX_PROFILE, WEB_PROFILE, ANDROID_PROFILE, IOS_PROFILE],
+        "tv_samsung" => vec![TV_SAMSUNG_PROFILE],
+        _ => vec![
+            WEB_REMIX_PROFILE,
+            WEB_PROFILE,
+            ANDROID_PROFILE,
+            IOS_PROFILE,
+            TV_SAMSUNG_PROFILE,
+        ],
     }
 }
 
@@ -214,18 +235,22 @@ impl StreamResolver {
     /// Resolve one video id to a decodable AAC stream. `attempt` > 0 means 403 re-sign.
     pub async fn resolve(&mut self, video_id: &str, attempt: u32) -> Result<ResolvedStream> {
         let refresh = attempt > 0;
-        // Load (or on 403 refresh) the matching player JS first so its signatureTimestamp
-        // is sent to the player endpoint and signatures match the JS that solves n.
+        // Load the matching player JS first so its signatureTimestamp is sent to the
+        // player endpoint and signatures match the JS that solves n. On 403 retries we
+        // re-sign the URL (fresh visitor/player response) while reusing the cached
+        // player JS + preprocessed solver cache; only refresh JS if STS was missing.
+        let refresh_solver = refresh && self.js_solver.sts().is_none();
         let preload_ok = match self
             .js_solver
-            .ensure_loaded(&self.egress, video_id, refresh, None)
+            .ensure_loaded(&self.egress, video_id, refresh_solver, None)
             .await
         {
             Ok(meta) => {
                 log::info!(
-                    "player_js preload ok source={} player_id={} refresh={}",
+                    "player_js preload ok source={} player_id={} refresh_solver={} url_refresh={}",
                     meta.source,
                     meta.player_id,
+                    refresh_solver,
                     refresh
                 );
                 true
@@ -255,10 +280,15 @@ impl StreamResolver {
         );
         let mut profiles = profiles_for_choice(&self.choice);
         let auto = matches!(self.choice.as_str(), "auto");
-        if !auto && !profiles.iter().any(|p| p.key == "web_remix") {
-            // Explicit web/android/ios: if YouTube returns SABR-only formats with no URL,
-            // fall back to the WEB_REMIX profile (recorded in logs/report).
-            profiles.push(WEB_REMIX_PROFILE);
+        if !auto {
+            // Explicit web/android/ios/web_remix: if the requested client is SABR-only
+            // or googlevideo rejects the URL without a PO token, fall back to
+            // WEB_REMIX and then the official TVHTML5 (tv_samsung) client.
+            for fallback in [WEB_REMIX_PROFILE, TV_SAMSUNG_PROFILE] {
+                if !profiles.iter().any(|p| p.key == fallback.key) {
+                    profiles.push(fallback);
+                }
+            }
         }
         log::info!(
             "player client_plan requested={} profiles=[{}] fallback_web_remix={}",
@@ -275,6 +305,13 @@ impl StreamResolver {
             {
                 log::warn!(
                     "client fallback requested={} fallback=web_remix reason={}",
+                    self.choice,
+                    sanitize_reason(&last_error)
+                );
+            }
+            if profile.key == "tv_samsung" && !last_error.is_empty() {
+                log::warn!(
+                    "client fallback requested={} fallback=tv_samsung reason={}",
                     self.choice,
                     sanitize_reason(&last_error)
                 );
@@ -553,6 +590,13 @@ pub fn build_player_body(
         client["osName"] = json!("iPhone");
         client["osVersion"] = json!(profile.os_version.unwrap_or("18.3.2.22D82"));
     }
+    if profile.key == "tv_samsung" {
+        client["deviceMake"] = json!("Samsung");
+        client["deviceModel"] = json!("UKS9800");
+        client["osName"] = json!("Tizen");
+        client["osVersion"] = json!("2.4.0");
+        client["userAgent"] = json!("Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1");
+    }
     let mut cpc = json!({ "html5Preference": "HTML5_PREF_WANTS" });
     if let Some(v) = sts {
         cpc["signatureTimestamp"] = json!(v);
@@ -587,13 +631,19 @@ mod tests {
 
     #[test]
     fn profiles_respect_choice_and_auto_order() {
-        assert_eq!(profiles_for_choice("auto").len(), 4);
+        assert_eq!(profiles_for_choice("auto").len(), 5);
+        assert_eq!(profiles_for_choice("auto")[0].key, "web_remix");
         assert_eq!(profiles_for_choice("web_remix")[0].key, "web_remix");
         assert_eq!(profiles_for_choice("ios")[0].key, "ios");
         assert_eq!(profiles_for_choice("android")[0].client_name, "ANDROID");
         assert_eq!(profiles_for_choice("android")[0].version, "21.26.364");
         assert_eq!(profiles_for_choice("ios")[0].version, "21.26.4");
         assert_eq!(profiles_for_choice("web")[0].api_key, "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8");
+        assert_eq!(profiles_for_choice("auto").last().unwrap().key, "tv_samsung");
+        let b_tv = build_player_body(&TV_SAMSUNG_PROFILE, "vid12345678", "v", None, None);
+        assert_eq!(b_tv["context"]["client"]["clientName"], "TVHTML5");
+        assert_eq!(b_tv["context"]["client"]["deviceModel"], "UKS9800");
+        assert_eq!(b_tv["context"]["client"]["osName"], "Tizen");
     }
 
     #[test]

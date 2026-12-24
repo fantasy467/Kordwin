@@ -10,17 +10,22 @@ publish = false
 [dependencies]
 gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
 anyhow = "1"
+mimalloc = { version = "3.7.3", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = "thin"
-codegen-units = 4
+codegen-units = 1
 panic = "abort"
 strip = true
 
 [patch.crates-io]
 gpui-macros = { path = "vendor/gpui-macros" }
 gpui = { path = "vendor/gpui" }
+# P8-N1c memory spike patches (documented in vendor/README-PATCHES.md):
+# grayscale text atlas and 2-buffer swap chain.
+gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }

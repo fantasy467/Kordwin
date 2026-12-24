@@ -160,24 +160,31 @@ jobs:
           $code = Run-CargoBuild -ManifestPath "spike/ui-gpui-kit/Cargo.toml" -OutDir "out/p8-n1c-windows" -Tag "gpui" -TimeoutMs 9000000
           if ($code -ne 0) { exit 1 }
 
-      - name: Smoke GPUI spike (Windows, redirect + exit code)
+      - name: Smoke GPUI spike (3 runs, Windows)
         shell: powershell
         run: |
           . .\spike\scripts\win-ui-harness.ps1
           $exe = (Resolve-Path "spike/ui-gpui-kit/target/release/kordwin-ui-gpui-spike.exe").Path
           "EXE_BYTES=$((Get-Item $exe).Length) EXE=$exe" | Out-File -Encoding utf8 out/p8-n1c-windows/gpui-size.log
-          $code = Run-Captured -Exe $exe -ArgumentLine "--smoke" -OutPath "out/p8-n1c-windows/gpui-smoke.out.log" -ErrPath "out/p8-n1c-windows/gpui-smoke.err.log" -TimeoutMs 120000
-          "GPUI_SMOKE_EXIT=$code" | Out-File -Append -Encoding utf8 out/p8-n1c-windows/gpui-smoke.out.log
+          for ($i = 1; $i -le 3; $i++) {
+            $suffix = if ($i -eq 1) { "" } else { "-run$i" }
+            $code = Run-Captured -Exe $exe -ArgumentLine "--smoke" -OutPath "out/p8-n1c-windows/gpui-smoke$suffix.out.log" -ErrPath "out/p8-n1c-windows/gpui-smoke$suffix.err.log" -TimeoutMs 120000
+            "GPUI_SMOKE_EXIT_RUN$i=$code" | Out-File -Append -Encoding utf8 out/p8-n1c-windows/gpui-smoke$suffix.out.log
+            Get-Content "out/p8-n1c-windows/gpui-smoke$suffix.err.log" -ErrorAction SilentlyContinue | Select-String -Pattern "MEMORY phase=idle|MEMORY phase=before_theme|MEMORY phase=theme_light |MEMORY phase=scrolled |MEMORY peak|smoke=ok" | ForEach-Object { Write-Host "RUN$i $($_.Line)" }
+          }
           exit 0
 
-      - name: Motion smoke GPUI Kit (4 official-motion demos, Windows)
+      - name: Motion smoke GPUI Kit (3 runs, 4 official-motion demos)
         shell: powershell
         run: |
           . .\spike\scripts\win-ui-harness.ps1
           $exe = (Resolve-Path "spike/ui-gpui-kit/target/release/kordwin-ui-gpui-spike.exe").Path
-          $code = Run-Captured -Exe $exe -ArgumentLine "--motion-smoke" -OutPath "out/p8-n1c-windows/gpui-motion-smoke.out.log" -ErrPath "out/p8-n1c-windows/gpui-motion-smoke.err.log" -TimeoutMs 120000
-          "GPUI_MOTION_SMOKE_EXIT=$code" | Out-File -Encoding utf8 out/p8-n1c-windows/gpui-motion-smoke.exit.log
-          Get-Content out/p8-n1c-windows/gpui-motion-smoke.out.log,out/p8-n1c-windows/gpui-motion-smoke.err.log -ErrorAction SilentlyContinue | Select-String -Pattern "MOTION_STATS|MOTION_SMOKE" | ForEach-Object { Write-Host $_.Line }
+          for ($i = 1; $i -le 3; $i++) {
+            $suffix = if ($i -eq 1) { "" } else { "-run$i" }
+            $code = Run-Captured -Exe $exe -ArgumentLine "--motion-smoke" -OutPath "out/p8-n1c-windows/gpui-motion-smoke$suffix.out.log" -ErrPath "out/p8-n1c-windows/gpui-motion-smoke$suffix.err.log" -TimeoutMs 120000
+            "GPUI_MOTION_SMOKE_EXIT_RUN$i=$code" | Out-File -Encoding utf8 "out/p8-n1c-windows/gpui-motion-smoke$suffix.exit.log"
+            Get-Content "out/p8-n1c-windows/gpui-motion-smoke$suffix.out.log","out/p8-n1c-windows/gpui-motion-smoke$suffix.err.log" -ErrorAction SilentlyContinue | Select-String -Pattern "MOTION_STATS|MOTION_SMOKE" | ForEach-Object { Write-Host "RUN$i $($_.Line)" }
+          }
           exit 0
 
       - name: Cold start GPUI (3 runs, median)

@@ -572,42 +572,20 @@ pub fn extract_js_url_from_player_json(v: &Value) -> Option<String> {
 mod tests {
     use super::*;
 
-    // Raw synthetic player matching the EJS extractor's structural patterns:
-    // 2 top-level statements, IIFE block, string pool with set/alr/yes, and a solver
-    // function containing a `("alr","yes")` call.
-    fn fixture_player() -> String {
-        let mut pool = vec!["x".to_string(); 501];
-        pool[0] = "set".into();
-        pool[3] = "alr".into();
-        pool[4] = "yes".into();
-        let pool_json = serde_json::to_string(&pool).unwrap();
-        format!(
-            r#""use strict";
-(function(){{
-  var pool = {pool_json};
-  var helper = {{ check: function() {{}}, register: function() {{}} }};
-  function Box(p) {{ this._p = p; }}
-  Box.prototype.get = function(k) {{ return this._p[k] || ""; }};
-  Box.prototype.set = function(k, v) {{ this._p[k] = v; }};
-  Box.prototype.transform = function() {{
-    var v = this.get("n");
-    this.set("n", "solved_" + v.length + "_" + this.get("s").toUpperCase());
-  }};
-  var solver = function(url, sp, sig) {{
-    helper.check("alr", "yes");
-    return new Box({{ s: "sigval" }});
-  }};
-  helper.register(solver);
-}})();"#
-        )
-    }
+    // Raw synthetic player fixture lives in tests/fixtures/n_solver_player_fixture.js
+    // (501-entry pool with set/alr/yes + Box.prototype get/set/transform; EJS pattern).
+    const N_SOLVER_FIXTURE: &str = include_str!("../tests/fixtures/n_solver_player_fixture.js");
 
     #[test]
     fn extracts_and_solves_n_with_bundled_ejs_quickjs() {
         let mut solver = PlayerJsSolver::new(std::env::temp_dir().join("kordwin-js-solver-test"));
-        solver.code = Some(fixture_player());
+        solver.code = Some(N_SOLVER_FIXTURE.to_string());
         let solved = solver.solve_n("abc123").expect("solve n");
         assert_eq!(solved, "solved_6_SIGVAL");
+        assert!(solver.preprocessed.as_ref().map(|p| p.len() > 1000).unwrap_or(false));
+        // Second solve reuses the preprocessed player cache path.
+        let solved2 = solver.solve_n("xy").expect("solve n cached");
+        assert_eq!(solved2, "solved_2_SIGVAL");
         let debug = format!("{solved:?}");
         assert!(!debug.contains("abc123"));
     }

@@ -479,16 +479,17 @@ impl App {
                 app.search_loading = false;
                 match res {
                     Ok(r) => {
-                        let items: Vec<TrackItem> = r
-                            .songs
+                        let rows: Vec<TrackItem> =
+                            r.songs.iter().chain(r.videos.iter()).cloned().collect();
+                        let cards: Vec<TrackItem> = r
+                            .albums
                             .iter()
-                            .chain(r.videos.iter())
-                            .chain(r.albums.iter())
                             .chain(r.playlists.iter())
                             .chain(r.artists.iter())
                             .cloned()
                             .collect();
-                        app.preload_items(window, cx, &items, false);
+                        app.preload_items(window, cx, &rows, true);
+                        app.preload_items(window, cx, &cards, false);
                         app.search = Some(r);
                         app.search_error = None;
                         log_mem("after_search");

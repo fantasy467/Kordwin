@@ -5424,7 +5424,8 @@ fn main() {
     let ui_font = fonts::read_system_ui_font();
     let (children, zero_wv2) = proc_stats();
     log::info!(
-        "app start stage=P9-R2 ui_font_family={} zero_webview2={} child_processes={}",
+        "app start stage={} ui_font_family={} zero_webview2={} child_processes={}",
+        env!("APP_STAGE"),
         ui_font,
         zero_wv2,
         children
@@ -5467,7 +5468,7 @@ fn main() {
             Theme::global_mut(cx).font_family = ui_font.clone().into();
             let args2 = args.clone();
             // Clamp persisted logical geometry into the primary display's usable area.
-            let (w, h, x, y) = if let Some(display) = cx.primary_display() {
+            let (x, y, w, h) = if let Some(display) = cx.primary_display() {
                 let b = display.visible_bounds();
                 clamp_window_bounds(
                     (prefs.x, prefs.y, prefs.width, prefs.height),
@@ -5482,11 +5483,11 @@ fn main() {
                 (prefs.x, prefs.y, prefs.width, prefs.height)
             };
             let forced_size = args2.window_size.is_some();
-            let (w, h, x, y) = if let Some((tw, th)) = args2.window_size {
+            let (x, y, w, h) = if let Some((tw, th)) = args2.window_size {
                 // Test-only fixed logical viewport (small-window and DPI screenshots).
                 clamp_window_bounds((x, y, tw, th), (0.0, 0.0, 1280.0, 800.0))
             } else {
-                (w, h, x, y)
+                (x, y, w, h)
             };
             let bounds = Bounds {
                 origin: point(px(x), px(y)),

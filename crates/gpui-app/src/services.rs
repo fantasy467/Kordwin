@@ -387,6 +387,7 @@ impl Services {
                     title: it.title.clone(),
                     artist: it.subtitle_text(),
                     duration_secs: it.duration_secs,
+                    thumbnail_url: it.best_thumbnail().map(|t| t.url.clone()),
                 });
             }
         }
@@ -569,6 +570,7 @@ pub fn queue_items_preview(items: &[TrackItem], limit: usize) -> Vec<QueueItem> 
             title: it.title.clone(),
             artist: it.subtitle_text(),
             duration_secs: it.duration_secs,
+            thumbnail_url: it.best_thumbnail().map(|t| t.url.clone()),
         })
         .collect()
 }

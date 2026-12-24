@@ -19,6 +19,7 @@ pub struct QueueItem {
     pub title: String,
     pub artist: String,
     pub duration_secs: Option<u32>,
+    pub thumbnail_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -267,7 +268,7 @@ async fn play_from_index(
                 session.clone(),
                 po_token.clone(),
                 "auto",
-                data_dir.join("spike-cache"),
+                data_dir.join("audio-cache"),
             );
             match resolver.resolve(&item.video_id, 0).await {
                 Ok(s) => s,

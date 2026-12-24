@@ -785,6 +785,46 @@ impl App {
             )
     }
 
+    fn cover_path_for_url(&self, url: &str) -> Option<PathBuf> {
+        self.covers
+            .get(&format!("r:{url}"))
+            .or_else(|| self.covers.get(&format!("c:{url}")))
+            .cloned()
+    }
+
+    fn cover_box(
+        &self,
+        p: &Palette,
+        path: Option<PathBuf>,
+        w: f32,
+        h: f32,
+        label: &'static str,
+    ) -> AnyElement {
+        if let Some(path) = path {
+            img(path)
+                .w(px(w))
+                .h(px(h))
+                .rounded(px(8.))
+                .object_fit(ObjectFit::Cover)
+                .into_any_element()
+        } else {
+            div()
+                .w(px(w))
+                .h(px(h))
+                .rounded(px(8.))
+                .bg(p.hover)
+                .border_1()
+                .border_color(p.border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(p.muted)
+                .text_size(px(11.))
+                .child(label)
+                .into_any_element()
+        }
+    }
+
     fn cover_el(&self, p: &Palette, item: &TrackItem, row: bool, w: f32, h: f32) -> AnyElement {
         let url = item.best_thumbnail().map(|t| t.url.clone());
         let path = url.as_ref().and_then(|u| {
@@ -1168,7 +1208,7 @@ impl App {
                         .child("登录后查看你的音乐库"),
                 )
                 .child(div().text_color(p.muted).child(
-                    "登录可同步你的歌单和赞过的音乐。我们不会保存你的密码，也不会向你索要 Cookie。",
+                    "登录可同步你的歌单和赞过的音乐。我们不会保存你的密码，也不会读取或上传你的其他数据。",
                 ))
                 .child(
                     Button::new("library-login")
@@ -1741,9 +1781,12 @@ impl App {
                     .font_weight(FontWeight::BOLD)
                     .child("诊断与导出"),
             )
-            .child(div().text_color(p.muted).text_size(px(12.)).child(
-                "导出仅包含脱敏日志与版本信息，不包含 Cookie、数据库、代理密码或 URL query。",
-            ))
+            .child(
+                div()
+                    .text_color(p.muted)
+                    .text_size(px(12.))
+                    .child("导出仅包含脱敏日志与版本信息，不包含账号凭据、数据库或代理密码。"),
+            )
             .child(h_flex().gap(px(8.)).child(diag_export_btn));
         if let Some(path) = &self.diag_path {
             diag = diag
@@ -1805,6 +1848,8 @@ impl App {
         root = root.child(v_flex().gap(px(4.)).p(px(14.)).rounded(px(12.)).bg(p.card).border_1().border_color(p.border)
             .child(div().text_color(p.fg).text_size(px(15.)).font_weight(FontWeight::BOLD).child("关于 Kordwin"))
             .child(div().text_color(p.muted).text_size(px(12.)).child(format!("版本 {} · 阶段 {}", env!("CARGO_PKG_VERSION"), env!("APP_STAGE"))))
+            .child(div().text_color(p.muted).text_size(px(12.)).child(format!("数据目录：{}", self.svc.data_dir.display())))
+            .child(div().text_color(p.muted).text_size(px(12.)).child(format!("日志目录：{}", self.svc.data_dir.join("logs").display())))
             .child(div().text_color(p.muted).text_size(px(12.)).child("许可证：本应用 MIT · GPUI / GPUI Kit Apache-2.0 · rquickjs MIT · yt-dlp-ejs Unlicense/MIT/ISC · Symphonia MPL-2.0/Apache/MIT"))
             .child(div().text_color(p.muted).text_size(px(12.)).child("零遥测 · 单进程 · 无 JVM/Skia/常驻 WebView2")));
         let mut wrap = v_flex().w_full();
@@ -1863,6 +1908,24 @@ impl App {
                 st.set_value(pct, window, cx);
             });
         }
+        let cur_cover = cur
+            .as_ref()
+            .and_then(|q| q.thumbnail_url.as_deref())
+            .and_then(|u| self.cover_path_for_url(u));
+        let cur_cover_el = if snap.loading && cur_cover.is_none() {
+            div()
+                .w(px(54.))
+                .h(px(54.))
+                .rounded(px(8.))
+                .bg(p.hover)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(Spinner::new())
+                .into_any_element()
+        } else {
+            self.cover_box(p, cur_cover, 54., 54., "♪")
+        };
         h_flex()
             .h(px(96.))
             .w_full()
@@ -1873,39 +1936,32 @@ impl App {
             .border_t_1()
             .border_color(p.border)
             .child(
-                div()
-                    .w(px(54.))
-                    .h(px(54.))
-                    .rounded(px(8.))
-                    .bg(p.hover)
-                    .flex()
+                h_flex()
+                    .id("player-info")
+                    .gap(px(12.))
                     .items_center()
-                    .justify_center()
-                    .child(if snap.loading {
-                        Spinner::new().into_any_element()
-                    } else {
-                        div()
-                            .text_color(p.muted)
-                            .text_size(px(11.))
-                            .child("♪")
-                            .into_any_element()
-                    }),
-            )
-            .child(
-                v_flex()
-                    .w(px(200.))
-                    .gap(px(2.))
+                    .cursor_pointer()
+                    .child(cur_cover_el)
                     .child(
-                        div()
-                            .text_color(p.fg)
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::BOLD)
-                            .child(title),
+                        v_flex()
+                            .w(px(200.))
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_color(p.fg)
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(title),
+                            )
+                            .child(div().text_color(p.muted).text_size(px(11.)).child(artist))
+                            .when_some(snap.error.clone(), |r, e| {
+                                r.child(div().text_color(p.danger).text_size(px(10.)).child(e))
+                            }),
                     )
-                    .child(div().text_color(p.muted).text_size(px(11.)).child(artist))
-                    .when_some(snap.error.clone(), |r, e| {
-                        r.child(div().text_color(p.danger).text_size(px(10.)).child(e))
-                    }),
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.panel_open = !this.panel_open;
+                        cx.notify();
+                    })),
             )
             .child(
                 Button::new("prev")
@@ -1976,7 +2032,7 @@ impl App {
     fn render_now_playing(
         &self,
         p: &Palette,
-        progress: f32,
+        _progress: f32,
         _cx: &mut Context<Self>,
     ) -> AnyElement {
         let snap = &self.snapshot;
@@ -2002,15 +2058,15 @@ impl App {
                     .gap(px(14.))
                     .items_center()
                     .child(
-                        div()
-                            .w(px(72.))
-                            .h(px(72.))
-                            .rounded(px(10.))
-                            .bg(p.hover)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(div().text_color(p.muted).child("正在播放")),
+                        self.cover_box(
+                            p,
+                            cur.as_ref()
+                                .and_then(|q| q.thumbnail_url.as_deref())
+                                .and_then(|u| self.cover_path_for_url(u)),
+                            72.,
+                            72.,
+                            "正在播放",
+                        ),
                     )
                     .child(
                         v_flex()
@@ -2031,11 +2087,12 @@ impl App {
                             ),
                     ),
             )
-            .child(div().text_color(p.muted).text_size(px(12.)).child(format!(
-                "队列 {} 首 · 正在进行面板过渡（{:.2}）",
-                queue.len(),
-                progress
-            )))
+            .child(
+                div()
+                    .text_color(p.muted)
+                    .text_size(px(12.))
+                    .child(format!("队列 {} 首", queue.len())),
+            )
             .child(
                 v_flex()
                     .flex_1()
@@ -2351,6 +2408,7 @@ fn run_audio_smoke(data_dir: &std::path::Path) {
             title: "Anonymous stream smoke".into(),
             artist: String::new(),
             duration_secs: Some(213),
+            thumbnail_url: None,
         }],
         0,
     );

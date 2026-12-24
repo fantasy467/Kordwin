@@ -27,11 +27,11 @@ ShowUnInstDetails show
 BrandingText "Kordwin ${VERSION} · 中文安装向导"
 
 !define MUI_ABORTWARNING
-!define MUI_ICON "${__FILEDIR__}\..\windows\kordwin.ico"
-!define MUI_UNICON "${__FILEDIR__}\..\windows\kordwin.ico"
+!define MUI_ICON "..\windows\kordwin.ico"
+!define MUI_UNICON "..\windows\kordwin.ico"
 !define MUI_HEADERIMAGE
-!define MUI_HEADERIMAGE_BITMAP "${__FILEDIR__}\kordwin-header.bmp"
-!define MUI_WELCOMEFINISHPAGE_BITMAP "${__FILEDIR__}\kordwin-welcome.bmp"
+!define MUI_HEADERIMAGE_BITMAP "kordwin-header.bmp"
+!define MUI_WELCOMEFINISHPAGE_BITMAP "kordwin-welcome.bmp"
 !define MUI_WELCOMEPAGE_TITLE "欢迎安装 Kordwin"
 !define MUI_WELCOMEPAGE_TEXT "Kordwin 是一款第三方、非官方的 YouTube Music 桌面音乐播放器。$\r$\n$\r$\n本向导将把 Kordwin 安装到当前用户目录（默认 %LOCALAPPDATA%\Programs\Kordwin，无需管理员权限），不会修改或删除已有用户数据。$\r$\n$\r$\n点击「下一步」继续。"
 !define MUI_LICENSEPAGE_TEXT_TOP "请阅读 Kordwin 许可证与第三方组件声明；接受后继续安装。"

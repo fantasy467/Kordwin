@@ -253,8 +253,7 @@ fn read_window_metrics_faces() -> Vec<String> {
                 &mut size,
             ) == ERROR_SUCCESS
                 && ty == REG_BINARY
-                && size >= 92
-                && size <= 4096
+                && (92..=4096).contains(&size)
             {
                 let mut buf = vec![0u8; size as usize];
                 let mut size2 = size;

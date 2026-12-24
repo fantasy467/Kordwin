@@ -209,6 +209,7 @@ async fn run(args: Args) -> Result<()> {
         let mut last_shared: Option<Arc<SharedStream>> = None;
         let mut last_ctl: Option<Arc<PlaybackCtl>> = None;
         let mut last_client = String::new();
+        let mut last_client_key: Option<&'static str> = None;
         let mut last_itag = 0u64;
 
         'track: loop {
@@ -220,6 +221,7 @@ async fn run(args: Args) -> Result<()> {
                 }
             };
             last_client = stream.client.to_string();
+            last_client_key = Some(stream.client);
             last_itag = stream.format.itag;
             log::info!(
                 "stream selected video_id={} client={} itag={} bitrate={} content_length={} duration_s={:.1} expires_in_s={} host={} has_n={} n_solved={} has_sig={} resign_attempt={}",
@@ -320,6 +322,9 @@ async fn run(args: Args) -> Result<()> {
             if let Some(marker) = shared.error() {
                 stop_dl.store(true, Ordering::Relaxed);
                 if marker == "forbidden" && attempt < 2 {
+                    if let Some(key) = last_client_key {
+                        resolver.note_forbidden(key);
+                    }
                     attempt += 1;
                     totals.resigns += 1;
                     log::warn!("stream 403 resign attempt={} video_id={}", attempt, video_id);
@@ -414,6 +419,9 @@ async fn run(args: Args) -> Result<()> {
             if let Some(marker) = shared.error() {
                 if marker == "forbidden" || marker == "download_error:stream http 403 (403/410)" {
                     if attempt < 2 {
+                        if let Some(key) = last_client_key {
+                            resolver.note_forbidden(key);
+                        }
                         attempt += 1;
                         totals.resigns += 1;
                         log::warn!("stream 403 resign during playback attempt={} video_id={}", attempt, video_id);

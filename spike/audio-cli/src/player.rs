@@ -155,6 +155,7 @@ pub struct StreamResolver {
     visitor_data: Option<String>,
     visitor_source: &'static str,
     profiles_tried: Vec<&'static str>,
+    skip_clients: Vec<&'static str>,
     js_solver: PlayerJsSolver,
 }
 
@@ -174,7 +175,21 @@ impl StreamResolver {
             visitor_data: None,
             visitor_source: "none",
             profiles_tried: Vec::new(),
+            skip_clients: Vec::new(),
             js_solver: PlayerJsSolver::new(cache_dir),
+        }
+    }
+
+    /// Called after a googlevideo 403 so the next resolve attempt tries the next
+    /// fallback client instead of re-signing with the same rejected client forever.
+    pub fn note_forbidden(&mut self, client_key: &'static str) {
+        if !self.skip_clients.contains(&client_key) {
+            self.skip_clients.push(client_key);
+            log::warn!(
+                "client retry skip_forbidden={} skipped=[{}]",
+                client_key,
+                self.skip_clients.join(",")
+            );
         }
     }
 
@@ -290,12 +305,19 @@ impl StreamResolver {
                 }
             }
         }
+        if !self.skip_clients.is_empty() {
+            profiles.retain(|p| !self.skip_clients.contains(&p.key));
+        }
         log::info!(
-            "player client_plan requested={} profiles=[{}] fallback_web_remix={}",
+            "player client_plan requested={} profiles=[{}] fallback_web_remix={} skipped=[{}]",
             self.choice,
             profiles.iter().map(|p| p.key).collect::<Vec<_>>().join(","),
-            !auto && profiles.iter().any(|p| p.key == "web_remix") && self.choice != "web_remix"
+            !auto && profiles.iter().any(|p| p.key == "web_remix") && self.choice != "web_remix",
+            self.skip_clients.join(",")
         );
+        if profiles.is_empty() {
+            return Err(anyhow!("no_client_left skipped={}", self.skip_clients.join(",")));
+        }
         let mut last_error = String::new();
         for profile in profiles {
             if profile.key == "web_remix"

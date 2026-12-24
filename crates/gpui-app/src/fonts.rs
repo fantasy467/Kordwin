@@ -48,7 +48,6 @@ fn wide_to_string(buf: &[u16]) -> String {
 
 #[cfg(windows)]
 pub fn read_system_ui_font() -> String {
-    use windows_sys::Win32::Graphics::Gdi::LOGFONTW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SystemParametersInfoW, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS,
     };

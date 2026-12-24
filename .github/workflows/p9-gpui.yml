@@ -61,20 +61,26 @@ jobs:
       - name: Format check (gpui-app)
         shell: powershell
         run: |
-          cargo fmt --check -p kordwin-gpui-app 2>&1 | Tee-Object -FilePath out/p9-r1-windows/fmt.log
-          exit $LASTEXITCODE
+          cmd /c "cargo fmt --check -p kordwin-gpui-app > out\p9-r1-windows\fmt.log 2>&1"
+          $code = $LASTEXITCODE
+          Get-Content out/p9-r1-windows/fmt.log -ErrorAction SilentlyContinue | Select-Object -Last 80
+          exit $code
 
       - name: Clippy (gpui-app)
         shell: powershell
         run: |
-          cargo clippy -p kordwin-gpui-app --all-targets -- -D warnings 2>&1 | Tee-Object -FilePath out/p9-r1-windows/clippy.log
-          exit $LASTEXITCODE
+          cmd /c "cargo clippy -p kordwin-gpui-app --all-targets -- -D warnings > out\p9-r1-windows\clippy.log 2>&1"
+          $code = $LASTEXITCODE
+          Get-Content out/p9-r1-windows/clippy.log -ErrorAction SilentlyContinue | Select-Object -Last 120
+          exit $code
 
       - name: Unit tests (gpui-app)
         shell: powershell
         run: |
-          cargo test -p kordwin-gpui-app -- --nocapture 2>&1 | Tee-Object -FilePath out/p9-r1-windows/test.log
-          exit $LASTEXITCODE
+          cmd /c "cargo test -p kordwin-gpui-app -- --nocapture > out\p9-r1-windows\test.log 2>&1"
+          $code = $LASTEXITCODE
+          Get-Content out/p9-r1-windows/test.log -ErrorAction SilentlyContinue | Select-Object -Last 80
+          exit $code
 
       - name: Build release kordwin.exe
         shell: powershell

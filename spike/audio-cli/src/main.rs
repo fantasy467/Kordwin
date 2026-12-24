@@ -246,7 +246,14 @@ async fn run(args: Args) -> Result<()> {
             } else {
                 max_cap
             };
-            let cap = max_cap.min(need_for_duration);
+            // If the whole audio file fits in the buffer budget, allow downloading it:
+            // YouTube's itag 140 MP4 may place its moov index at the tail, and the
+            // decoder's SeekFrom::End must see the real file length to parse it.
+            let cap = if let Some(cl) = content_length.filter(|cl| *cl <= max_cap) {
+                cl
+            } else {
+                max_cap.min(need_for_duration)
+            };
             let shared = SharedStream::new(cap, content_length.map(|cl| cl.min(cap)));
             last_shared = Some(shared.clone());
 

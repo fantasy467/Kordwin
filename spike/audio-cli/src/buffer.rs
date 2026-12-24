@@ -430,7 +430,13 @@ pub async fn download_stream(
             return Err(DownloadError::Http(status));
         }
         let bytes = match resp.bytes().await {
-            Ok(b) => b,
+            Ok(b) => {
+                if offset == 0 && !b.is_empty() {
+                    let head: String = b.iter().take(12).map(|x| format!("{x:02x}")).collect();
+                    log::info!("stream first_chunk bytes={} head_hex={head}", b.len());
+                }
+                b
+            }
             Err(_) => {
                 let msg = "body_read_failed".to_string();
                 shared.fail(msg.clone());

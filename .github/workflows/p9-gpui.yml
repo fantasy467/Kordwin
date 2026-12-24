@@ -101,8 +101,8 @@ jobs:
           "KORDWIN_SMOKE_EXIT=$code" | Out-File -Append -Encoding utf8 out/p9-r1-windows/kordwin-smoke.out.log
           Copy-Item "out/p9-r1-windows/data/logs/*" "out/p9-r1-windows/" -ErrorAction SilentlyContinue
           Get-ChildItem "out/p9-r1-windows/data/logs" -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName "out/p9-r1-windows/kordwin-$($_.Name)" -Force }
-          $out = Get-Content "out/p9-r1-windows/kordwin-smoke.out.log" -Raw -ErrorAction SilentlyContinue
-          if ($code -ne 0 -or $out -notmatch "KORDWIN_SMOKE step=settings ok=True" -or $out -notmatch "zero_webview2=True child_processes=0") {
+          $out = (Get-Content "out/p9-r1-windows/kordwin-smoke.out.log" -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content "out/p9-r1-windows/kordwin-smoke.err.log" -Raw -ErrorAction SilentlyContinue)
+          if ($code -ne 0 -or $out -notmatch "KORDWIN_SMOKE step=settings ok=true" -or $out -notmatch "zero_webview2=true child_processes=0") {
             Write-Host "SMOKE_ASSERT_FAIL exit=$code"
             exit 1
           }
@@ -118,8 +118,8 @@ jobs:
           $code = Run-Captured -Exe $exe -ArgumentLine "--audio-smoke" -OutPath "out/p9-r1-windows/audio-smoke.out.log" -ErrPath "out/p9-r1-windows/audio-smoke.err.log" -TimeoutMs 120000
           "AUDIO_SMOKE_EXIT=$code" | Out-File -Append -Encoding utf8 out/p9-r1-windows/audio-smoke.out.log
           Get-ChildItem "out/p9-r1-windows/data/logs" -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName "out/p9-r1-windows/audio-log-$($_.Name)" -Force }
-          $out = Get-Content "out/p9-r1-windows/audio-smoke.out.log" -Raw -ErrorAction SilentlyContinue
-          if ($code -eq 0 -and $out -match "AUDIO_REAL_OK" -and $out -match "zero_webview2=True child_processes=0") {
+          $out = (Get-Content "out/p9-r1-windows/audio-smoke.out.log" -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content "out/p9-r1-windows/audio-smoke.err.log" -Raw -ErrorAction SilentlyContinue)
+          if ($code -eq 0 -and $out -match "AUDIO_REAL_OK" -and $out -match "zero_webview2=true child_processes=0") {
             Write-Host "AUDIO_ASSERT_OK"
           } else {
             Write-Host "AUDIO_ASSERT_FAIL exit=$code"

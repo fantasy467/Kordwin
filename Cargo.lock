@@ -5175,6 +5175,7 @@ dependencies = [
  "kordwin-store",
  "kordwin-ytm-auth",
  "log",
+ "raw-window-handle",
  "reqwest",
  "rquickjs",
  "rusqlite",

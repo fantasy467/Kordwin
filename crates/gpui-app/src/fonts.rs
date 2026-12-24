@@ -28,9 +28,14 @@ pub fn resolve_ui_font_family(
                 None => continue,
             }
         }
-        // Resolve one more alias hop (some utilities write chained substitutes).
+        // Resolve HKCU FontSubstitutes for any face name (noMeiryoUI writes
+        // entries such as "Segoe UI" -> chosen system UI font as well as the
+        // MS Shell Dlg aliases), then allow one chained hop.
         if let Some(v) = lookup(&name) {
             name = v;
+            if let Some(v2) = lookup(&name) {
+                name = v2;
+            }
         }
         if !name.is_empty() && !name.eq_ignore_ascii_case("MS Shell Dlg 2") {
             return name;
@@ -96,7 +101,7 @@ fn read_font_substitutes() -> Vec<(String, String)> {
         if RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_READ, &mut key) != ERROR_SUCCESS {
             return out;
         }
-        for name in ["MS Shell Dlg", "MS Shell Dlg 2"] {
+        for name in ["MS Shell Dlg", "MS Shell Dlg 2", "Segoe UI"] {
             let wname: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
             let mut ty = 0u32;
             let mut size = 0u32;
@@ -184,5 +189,12 @@ mod tests {
             ),
             "Microsoft YaHei UI"
         );
+    }
+
+    #[test]
+    fn nomeiryo_style_direct_substitute_wins() {
+        let subs = vec![("Segoe UI".into(), "Microsoft YaHei UI".into())];
+        let f = resolve_ui_font_family(&["Segoe UI".into()], &subs, "Segoe UI");
+        assert_eq!(f, "Microsoft YaHei UI");
     }
 }

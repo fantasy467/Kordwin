@@ -47,6 +47,9 @@ enum Cmd {
     Seek(f64),
     SetVolume(f32),
     SetMuted(bool),
+    Jump(usize),
+    ClearQueue,
+    ReloadProxy,
     Stop,
     Quit,
 }
@@ -115,6 +118,15 @@ impl PlayerEngine {
     pub fn stop(&self) {
         self.send(Cmd::Stop);
     }
+    pub fn jump(&self, index: usize) {
+        self.send(Cmd::Jump(index));
+    }
+    pub fn clear_queue(&self) {
+        self.send(Cmd::ClearQueue);
+    }
+    pub fn reload_proxy(&self) {
+        self.send(Cmd::ReloadProxy);
+    }
     pub fn snapshot(&self) -> PlaybackSnapshot {
         self.snapshot.lock().map(|g| g.clone()).unwrap_or_default()
     }
@@ -128,21 +140,9 @@ async fn worker_loop(
     let doc = audio_config::read_proxy_doc(data_dir);
     let upstream = audio_config::resolve_upstream(data_dir, &doc)?;
     let relay = relay::start(upstream).await?;
-    let egress_cfg = ProxyConfig {
-        mode: ProxyMode::Manual,
-        url: Some(format!("socks5h://127.0.0.1:{}", relay.addr().port())),
-        auth: None,
-        rules: Vec::new(),
-        timeout_ms: 15_000,
-        allow_direct_fallback: false,
-    };
-    let creds = kordwin_platform_win::default_cred_store(data_dir);
-    let egress = Arc::new(Egress::build(
-        egress_cfg,
-        &*creds,
-        SystemProxySnapshot::default(),
-        1,
-    )?);
+    let relay_port = relay.addr().port();
+    let mut relays = vec![relay];
+    let mut egress = build_local_egress(data_dir, relay_port)?;
     let session = audio_config::load_session(data_dir);
     let po_token = audio_config::load_po_token(data_dir);
     let mut gen: u64 = 0;
@@ -178,7 +178,25 @@ async fn worker_loop(
                     s.muted = m;
                 }
             }
-            Cmd::TogglePause => {}
+            Cmd::ClearQueue => {
+                gen += 1;
+                active_generation = gen;
+                if let Ok(mut s) = snap.lock() {
+                    s.playing = false;
+                    s.loading = false;
+                    s.paused = false;
+                    s.current = None;
+                    s.queue.clear();
+                    s.index = 0;
+                    s.position_secs = 0.0;
+                }
+            }
+            Cmd::ReloadProxy => {
+                if let Err(e) = reload_proxy_now(data_dir, &mut egress, &mut relays).await {
+                    log::warn!("audio proxy reload failed: {e}");
+                }
+            }
+            Cmd::TogglePause | Cmd::Jump(_) => {}
             Cmd::Next | Cmd::Prev | Cmd::Seek(_) => {}
             Cmd::PlayQueue(mut items, mut start) => {
                 if items.is_empty() {
@@ -191,10 +209,10 @@ async fn worker_loop(
                     active_generation = gen;
                     match play_from_index(
                         data_dir,
-                        &egress,
+                        &mut egress,
                         &session,
                         &po_token,
-                        &relay,
+                        &mut relays,
                         rx,
                         &snap,
                         &queue,
@@ -217,13 +235,48 @@ async fn worker_loop(
     Ok(())
 }
 
+fn build_local_egress(data_dir: &Path, relay_port: u16) -> Result<Arc<Egress>> {
+    let egress_cfg = ProxyConfig {
+        mode: ProxyMode::Manual,
+        url: Some(format!("socks5h://127.0.0.1:{relay_port}")),
+        auth: None,
+        rules: Vec::new(),
+        timeout_ms: 15_000,
+        allow_direct_fallback: false,
+    };
+    let creds = kordwin_platform_win::default_cred_store(data_dir);
+    Ok(Arc::new(Egress::build(
+        egress_cfg,
+        &*creds,
+        SystemProxySnapshot::default(),
+        1,
+    )?))
+}
+
+async fn reload_proxy_now(
+    data_dir: &Path,
+    egress: &mut Arc<Egress>,
+    relays: &mut Vec<relay::LocalRelay>,
+) -> Result<()> {
+    let doc = audio_config::read_proxy_doc(data_dir);
+    let upstream = audio_config::resolve_upstream(data_dir, &doc)?;
+    let new_relay = relay::start(upstream).await?;
+    let port = new_relay.addr().port();
+    let new_egress = build_local_egress(data_dir, port)?;
+    *egress = new_egress;
+    relays.clear();
+    relays.push(new_relay);
+    log::info!("audio proxy hot-switched relay_port={port}");
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn play_from_index(
     data_dir: &Path,
-    egress: &Arc<Egress>,
+    egress: &mut Arc<Egress>,
     session: &audio_config::SessionInfo,
     po_token: &Option<String>,
-    _relay: &relay::LocalRelay,
+    relays: &mut Vec<relay::LocalRelay>,
     rx: &mut mpsc::UnboundedReceiver<Cmd>,
     snap: &Arc<Mutex<PlaybackSnapshot>>,
     queue: &[QueueItem],
@@ -357,6 +410,7 @@ async fn play_from_index(
         let volume = vol;
         let mut next_track = false;
         let mut stop_all = false;
+        let mut clear_queue = false;
         let mut pending_queue: Option<(Vec<QueueItem>, usize)> = None;
         loop {
             if ctl.finished.load(Ordering::SeqCst) {
@@ -392,6 +446,19 @@ async fn play_from_index(
                         let v = snap.lock().map(|s| s.volume).unwrap_or(volume);
                         ctl.set_volume(if m { 0.0 } else { v });
                         if let Ok(mut s) = snap.lock() { s.muted = m; }
+                    }
+                    Some(Cmd::Jump(ix)) => {
+                        if ix < queue.len() {
+                            *index = ix;
+                            next_track = true;
+                        }
+                        break;
+                    }
+                    Some(Cmd::ClearQueue) => { stop_all = true; clear_queue = true; break; }
+                    Some(Cmd::ReloadProxy) => {
+                        if let Err(e) = reload_proxy_now(data_dir, egress, relays).await {
+                            log::warn!("audio proxy reload failed: {e}");
+                        }
                     }
                     Some(Cmd::Next) => {
                         *index = if *index + 1 >= queue.len() { 0 } else { *index + 1 };
@@ -432,6 +499,12 @@ async fn play_from_index(
                 s.playing = false;
                 s.loading = false;
                 s.paused = false;
+                if clear_queue {
+                    s.current = None;
+                    s.queue.clear();
+                    s.index = 0;
+                    s.position_secs = 0.0;
+                }
             }
             return None;
         }

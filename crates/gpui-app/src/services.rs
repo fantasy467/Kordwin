@@ -398,6 +398,85 @@ impl Services {
         (out, idx)
     }
 
+    pub fn save_proxy_from_form(
+        &self,
+        mode: ProxyMode,
+        scheme: &str,
+        host: &str,
+        port: &str,
+        username: &str,
+        password: &str,
+        rules: Vec<kordwin_proxy::Rule>,
+    ) -> Result<()> {
+        let prev = self.proxy_doc.lock().unwrap().proxy.clone();
+        let mut cfg = match mode {
+            ProxyMode::Manual => {
+                let port_num: u16 = port
+                    .trim()
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("端口必须在 1..=65535 之间"))?;
+                let creds = kordwin_platform_win::default_cred_store(&self.data_dir);
+                let user = username.trim();
+                if user.is_empty() && password.trim().is_empty() {
+                    // No new credentials entered: keep the previously stored credential reference.
+                    let mut c = kordwin_proxy::config::manual_config_from_parts(
+                        scheme, host, port_num, None, None, &*creds,
+                    )?;
+                    c.auth = prev.auth.clone();
+                    c.validate().map_err(|e| anyhow::anyhow!(e.to_string()))?;
+                    c
+                } else {
+                    kordwin_proxy::config::manual_config_from_parts(
+                        scheme,
+                        host,
+                        port_num,
+                        Some(user),
+                        Some(password),
+                        &*creds,
+                    )?
+                }
+            }
+            _ => {
+                let mut c = prev.clone();
+                c.mode = mode;
+                c
+            }
+        };
+        cfg.rules = rules;
+        self.save_proxy(cfg)
+    }
+
+    pub fn load_explore(&self) -> Result<HomePage, String> {
+        let client = self.client.clone();
+        self.rt().block_on(async {
+            let c = client.lock().await;
+            c.browse_explore().await.map_err(friendly)
+        })
+    }
+
+    pub fn browse_explore(
+        &self,
+        browse_id: &str,
+        params: Option<&str>,
+    ) -> Result<HomePage, String> {
+        let client = self.client.clone();
+        let bid = browse_id.to_string();
+        let p = params.map(|s| s.to_string());
+        self.rt().block_on(async {
+            let c = client.lock().await;
+            c.explore_browse(&bid, p.as_deref()).await.map_err(friendly)
+        })
+    }
+
+    pub fn load_lyrics(&self, video_id: &str) -> Result<Option<ytm_api::models::Lyrics>, String> {
+        let client = self.client.clone();
+        let vid = video_id.to_string();
+        self.rt().block_on(async {
+            let c = client.lock().await;
+            c.lyrics(&vid).await.map_err(friendly)
+        })
+    }
+
     pub fn test_connection(&self) -> String {
         let egress = self.egress.clone();
         self.rt().block_on(async {
@@ -413,7 +492,14 @@ impl Services {
     }
 
     pub fn export_diagnostics(&self) -> Result<PathBuf> {
-        let dir = self.data_dir.join("diag-exports");
+        self.export_diagnostics_to(None)
+    }
+
+    pub fn export_diagnostics_to(&self, target_dir: Option<&Path>) -> Result<PathBuf> {
+        let dir = match target_dir {
+            Some(d) => d.to_path_buf(),
+            None => self.data_dir.join("diag-exports"),
+        };
         std::fs::create_dir_all(&dir)?;
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

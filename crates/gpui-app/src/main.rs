@@ -53,6 +53,7 @@ struct Args {
     query: String,
     force_dark: Option<bool>,
     audio_smoke: bool,
+    panel_open: bool,
 }
 
 fn parse_args() -> Args {
@@ -64,6 +65,7 @@ fn parse_args() -> Args {
         query: String::new(),
         force_dark: None,
         audio_smoke: false,
+        panel_open: false,
     };
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -75,6 +77,7 @@ fn parse_args() -> Args {
             "--light" => a.force_dark = Some(false),
             "--dark" => a.force_dark = Some(true),
             "--audio-smoke" => a.audio_smoke = true,
+            "--panel-open" => a.panel_open = true,
             "--page" => {
                 i += 1;
                 a.page = raw.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -240,7 +243,7 @@ impl App {
             volume_slider,
             covers: HashMap::new(),
             cover_loading: HashSet::new(),
-            panel_open: false,
+            panel_open: args.panel_open,
             snapshot: PlaybackSnapshot::default(),
             proxy_mode,
             proxy_url_input: cx.new(|cx| {

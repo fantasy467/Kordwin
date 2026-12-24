@@ -147,34 +147,10 @@ impl PlayerJsSolver {
 
     /// Solve one n challenge using the loaded player JS (raw or cached preprocessed).
     pub fn solve_n(&mut self, raw_n: &str) -> Result<String> {
-        if self.code.is_none() {
-            return Err(anyhow!("player_js_not_loaded"));
-        }
         if raw_n.is_empty() {
             return Err(anyhow!("n_challenge_empty"));
         }
-        let cached_pre = self.preprocessed.clone();
-        let used_pre = cached_pre.is_some();
-        let (solved, new_pre) = match self.solve_once(raw_n, cached_pre.as_deref()) {
-            Ok(v) => v,
-            Err(e) if cached_pre.is_some() => {
-                log::warn!(
-                    "player_js preprocessed_failed error={} retry=raw",
-                    summarize_js_error(&e.to_string())
-                );
-                let _ = std::fs::remove_file(self.latest_preprocessed());
-                self.preprocessed = None;
-                let (solved, new_pre) = self.solve_once(raw_n, None)?;
-                (solved, new_pre)
-            }
-            Err(e) => return Err(e),
-        };
-        if let Some(pre) = new_pre {
-            if pre.len() > 1_000 {
-                let _ = std::fs::write(self.latest_preprocessed(), &pre);
-                self.preprocessed = Some(pre);
-            }
-        }
+        let (solved, used_pre) = self.solve_challenge(raw_n, "n")?;
         if solved.is_empty() {
             return Err(anyhow!("solver_empty_result"));
         }
@@ -190,7 +166,55 @@ impl PlayerJsSolver {
         Ok(solved)
     }
 
-    fn solve_once(&self, raw_n: &str, preprocessed: Option<&str>) -> Result<(String, Option<String>)> {
+    /// Decipher a signatureCipher `s` challenge using the same loaded player JS.
+    pub fn solve_sig(&mut self, raw_s: &str) -> Result<String> {
+        if raw_s.is_empty() {
+            return Err(anyhow!("sig_challenge_empty"));
+        }
+        let (solved, used_pre) = self.solve_challenge(raw_s, "sig")?;
+        if solved.is_empty() {
+            return Err(anyhow!("sig_solver_empty_result"));
+        }
+        log::info!(
+            "sig_param solved=true input_len={} output_len={} preprocessed_cache={}",
+            raw_s.len(),
+            solved.len(),
+            if used_pre { "hit" } else { "miss" }
+        );
+        Ok(solved)
+    }
+
+    fn solve_challenge(&mut self, raw: &str, kind: &str) -> Result<(String, bool)> {
+        if self.code.is_none() {
+            return Err(anyhow!("player_js_not_loaded"));
+        }
+        let cached_pre = self.preprocessed.clone();
+        let used_pre = cached_pre.is_some();
+        let (solved, new_pre) = match self.solve_once(raw, kind, cached_pre.as_deref()) {
+            Ok(v) => v,
+            Err(e) if cached_pre.is_some() => {
+                log::warn!(
+                    "player_js preprocessed_failed type={} error={} retry=raw",
+                    kind,
+                    summarize_js_error(&e.to_string())
+                );
+                let _ = std::fs::remove_file(self.latest_preprocessed());
+                self.preprocessed = None;
+                let (solved, new_pre) = self.solve_once(raw, kind, None)?;
+                (solved, new_pre)
+            }
+            Err(e) => return Err(e),
+        };
+        if let Some(pre) = new_pre {
+            if pre.len() > 1_000 {
+                let _ = std::fs::write(self.latest_preprocessed(), &pre);
+                self.preprocessed = Some(pre);
+            }
+        }
+        Ok((solved, used_pre))
+    }
+
+    fn solve_once(&self, raw: &str, kind: &str, preprocessed: Option<&str>) -> Result<(String, Option<String>)> {
         let Some(code) = self.code.as_deref() else {
             return Err(anyhow!("player_js_not_loaded"));
         };
@@ -198,13 +222,13 @@ impl PlayerJsSolver {
             json!({
                 "type": "preprocessed",
                 "preprocessed_player": pre,
-                "requests": [{"type": "n", "challenges": [raw_n]}],
+                "requests": [{"type": kind, "challenges": [raw]}],
             })
         } else {
             json!({
                 "type": "player",
                 "player": code,
-                "requests": [{"type": "n", "challenges": [raw_n]}],
+                "requests": [{"type": kind, "challenges": [raw]}],
                 "output_preprocessed": true,
             })
         };
@@ -269,7 +293,7 @@ JSON.stringify((() => {{\n  try {{ return {{ ok: true, data: jsc.default({input_
         }
         let solved = response
             .get("data")
-            .and_then(|d| d.get(raw_n))
+            .and_then(|d| d.get(raw))
             .and_then(|x| x.as_str())
             .ok_or_else(|| anyhow!("solver_missing_result"))?
             .to_string();

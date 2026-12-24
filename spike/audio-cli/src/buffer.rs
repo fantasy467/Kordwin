@@ -361,6 +361,7 @@ pub async fn download_stream(
     host: String,
     content_length: Option<u64>,
     cap_bytes: u64,
+    user_agent: String,
     shared: Arc<SharedStream>,
     stop: Arc<AtomicBool>,
 ) -> Result<u64, DownloadError> {
@@ -377,6 +378,7 @@ pub async fn download_stream(
         let resp = match client
             .get(&url)
             .header("Range", format!("bytes={offset}-{end}"))
+            .header("User-Agent", &user_agent)
             .send()
             .await
         {

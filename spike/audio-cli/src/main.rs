@@ -261,6 +261,7 @@ async fn run(args: Args) -> Result<()> {
             let dl_host = stream.host.clone();
             let dl_shared = shared.clone();
             let dl_stop = stop_dl.clone();
+            let dl_ua = stream.download_user_agent.to_string();
             let dl_task = tokio::spawn(async move {
                 match download_stream(
                     client,
@@ -268,6 +269,7 @@ async fn run(args: Args) -> Result<()> {
                     dl_host,
                     content_length,
                     cap,
+                    dl_ua,
                     dl_shared.clone(),
                     dl_stop,
                 )

@@ -124,6 +124,7 @@ pub struct ResolvedStream {
     pub expires_at: Option<u64>,
     pub flags: UrlFlags,
     pub client: &'static str,
+    pub download_user_agent: &'static str,
     pub needs_nsig: bool,
     pub n_solved: bool,
     pub po_token_used: bool,
@@ -424,6 +425,7 @@ impl StreamResolver {
             };
             let js_hint = extract_js_url_from_player_json(&v);
             let parsed = parse_player_response(&v);
+            log::info!("player js_hint client={} present={}", profile.key, js_hint.is_some());
             log::info!("player parsed client={} {}", profile.key, parsed.summary());
             log::info!(
                 "player formats client={} {}",
@@ -452,25 +454,68 @@ impl StreamResolver {
                 continue;
             };
             let mut fmt_owned = fmt.clone();
+            let mut sig_solver_failed = false;
             let raw_url = if let Some(u) = fmt.url.clone() {
                 u
             } else if let Some(cipher) = fmt.signature_cipher.as_deref() {
                 match decode_signature_cipher(cipher) {
-                    Ok(parts) => match rewrite_url_param(&parts.url, &parts.sp, &parts.sig) {
-                        Ok(u) => {
-                            log::info!(
-                                "cipher decoded client={} sp={} sig_len={} rewritten=true",
-                                profile.key,
-                                parts.sp,
-                                parts.sig.len()
-                            );
-                            u
+                    Ok(parts) => {
+                        let refresh_solver = attempt > 0 && !preload_ok;
+                        let solved_sig = match self
+                            .js_solver
+                            .ensure_loaded(&self.egress, video_id, refresh_solver, js_hint.as_deref())
+                            .await
+                        {
+                            Ok(meta) => match self.js_solver.solve_sig(&parts.sig) {
+                                Ok(sig) => {
+                                    log::info!(
+                                        "sig_param solved client={} itag={} player_id={} player_js_source={} input_len={} output_len={}",
+                                        profile.key,
+                                        fmt.itag,
+                                        meta.player_id,
+                                        meta.source,
+                                        parts.sig.len(),
+                                        sig.len()
+                                    );
+                                    sig
+                                }
+                                Err(e) => {
+                                    log::warn!(
+                                        "sig_param solver_failed client={} itag={} error={} attempt=raw_sig",
+                                        profile.key,
+                                        fmt.itag,
+                                        sanitize_reason(&e.to_string())
+                                    );
+                                    sig_solver_failed = true;
+                                    parts.sig.clone()
+                                }
+                            },
+                            Err(e) => {
+                                log::warn!(
+                                    "sig_param player_js_failed client={} error={} attempt=raw_sig",
+                                    profile.key,
+                                    sanitize_reason(&e.to_string())
+                                );
+                                sig_solver_failed = true;
+                                parts.sig.clone()
+                            }
+                        };
+                        match rewrite_url_param(&parts.url, &parts.sp, &solved_sig) {
+                            Ok(u) => {
+                                log::info!(
+                                    "cipher decoded client={} sp={} sig_len={} sig_rewritten=true",
+                                    profile.key,
+                                    parts.sp,
+                                    solved_sig.len()
+                                );
+                                u
+                            }
+                            Err(e) => {
+                                last_error = format!("client={} cipher_rewrite={e}", profile.key);
+                                continue;
+                            }
                         }
-                        Err(e) => {
-                            last_error = format!("client={} cipher_rewrite={e}", profile.key);
-                            continue;
-                        }
-                    },
+                    }
                     Err(e) => {
                         last_error = format!("client={} cipher_decode={e}", profile.key);
                         continue;
@@ -550,6 +595,9 @@ impl StreamResolver {
             let expires = parsed.expires_secs;
             fmt_owned.url = None; // don't keep URL in Debug-able struct
             fmt_owned.signature_cipher = None;
+            if sig_solver_failed {
+                log::warn!("sig_param used_raw_fallback client={} itag={}", profile.key, fmt.itag);
+            }
             log::info!(
                 "player selected client={} itag={} mime={} bitrate={} content_length={} duration_ms={} index={} expires_s={} host={} has_n={} n_solved={} has_sig={} po_token={}",
                 profile.key,
@@ -566,6 +614,7 @@ impl StreamResolver {
                 flags.has_sig,
                 self.po_token.is_some()
             );
+            let default_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
             return Ok(ResolvedStream {
                 video_id: video_id.to_string(),
                 url: raw_url,
@@ -575,6 +624,7 @@ impl StreamResolver {
                 expires_at: expires.map(|s| now_secs().saturating_add(s)),
                 flags,
                 client: profile.key,
+                download_user_agent: profile.user_agent.unwrap_or(default_ua),
                 needs_nsig,
                 n_solved,
                 po_token_used: self.po_token.is_some(),

@@ -141,7 +141,7 @@ fn palette(cx: &mut Context<App>) -> Palette {
         border: c.border,
         fg: c.foreground,
         muted: c.muted_foreground,
-        accent: c.accent,
+        accent: c.primary,
         hover: c.list_hover,
         input: c.input,
         danger: c.danger,
@@ -637,7 +637,7 @@ impl App {
         } else {
             match this.page {
                 0 => this.start_home(window, cx),
-                1 => this.start_explore(cx),
+                1 => this.start_explore(window, cx),
                 2 => this.start_library(window, cx),
                 _ => {}
             }
@@ -662,9 +662,11 @@ impl App {
                 app.home_loading = false;
                 match res {
                     Ok(page) => {
-                        let items: Vec<TrackItem> =
-                            page.sections.iter().flat_map(|s| s.items.clone()).collect();
-                        app.preload_items(window, cx, &items, false);
+                        // Preload the visible first row of each shelf (4 cards), keeping offscreen
+                        // horizontally scrolled covers lazy.
+                        for sec in &page.sections {
+                            app.preload_items(window, cx, &sec.items, false);
+                        }
                         app.home = Some(page);
                         app.home_error = None;
                         log_mem("after_home");
@@ -690,13 +692,8 @@ impl App {
                 app.library_loading = false;
                 match res {
                     Ok(lib) => {
-                        let items: Vec<TrackItem> = lib
-                            .playlists
-                            .iter()
-                            .chain(lib.liked_songs.iter())
-                            .cloned()
-                            .collect();
-                        app.preload_items(window, cx, &items, false);
+                        app.preload_items(window, cx, &lib.playlists, false);
+                        app.preload_items(window, cx, &lib.liked_songs, true);
                         app.library = Some(lib);
                         app.library_error = None;
                         log_mem("after_library");
@@ -709,19 +706,22 @@ impl App {
         .detach();
     }
 
-    fn start_explore(&mut self, cx: &mut Context<Self>) {
+    fn start_explore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.explore_loading = true;
         self.explore_error = None;
         let svc = self.svc.clone();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move { svc.load_explore() })
                 .await;
-            let _ = this.update(cx, |app, cx| {
+            let _ = this.update_in(cx, |app, window, cx| {
                 app.explore_loading = false;
                 match res {
                     Ok(page) => {
+                        for sec in &page.sections {
+                            app.preload_items(window, cx, &sec.items, false);
+                        }
                         app.explore = Some(page);
                         app.explore_error = None;
                         log::info!("explore ui loaded");
@@ -734,7 +734,12 @@ impl App {
         .detach();
     }
 
-    fn open_explore_category(&mut self, item: TrackItem, cx: &mut Context<Self>) {
+    fn open_explore_category(
+        &mut self,
+        item: TrackItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let browse_id = item
             .browse_id
             .clone()
@@ -761,12 +766,17 @@ impl App {
         });
         let svc = self.svc.clone();
         let browse_id_check = browse_id.clone();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move { svc.browse_explore(&browse_id, params.as_deref()) })
                 .await;
-            let _ = this.update(cx, |app, cx| {
+            let _ = this.update_in(cx, |app, window, cx| {
+                if let Ok(page) = &res {
+                    for sec in &page.sections {
+                        app.preload_items(window, cx, &sec.items, false);
+                    }
+                }
                 if let Some(view) = app.explore_view.as_mut() {
                     if view.browse_id == browse_id_check && view.title == title {
                         view.loading = false;
@@ -912,7 +922,7 @@ impl App {
     ) {
         let mut urls: Vec<String> = Vec::new();
         // Lazy/first-viewport preload budget: only decode covers likely visible without scrolling.
-        let limit = if row { 14 } else { 10 };
+        let limit = if row { 12 } else { 4 };
         for it in items.iter().take(limit) {
             if let Some(t) = it.best_thumbnail() {
                 let key = format!("{}{}", if row { "r:" } else { "c:" }, t.url);
@@ -1163,17 +1173,35 @@ impl App {
                     .child(v_flex().gap(px(4.)).children(nav.into_iter().map(
                         |(label, icon, idx)| {
                             let active = self.page == idx;
-                            Button::new(("nav", idx))
-                                .ghost()
-                                .rounded(px(20.))
+                            div()
+                                .id(("nav", idx))
                                 .h(px(40.))
                                 .w_full()
-                                .justify_start()
-                                .px(px(12.))
-                                .when(active, |b| b.selected(true))
-                                .icon(Icon::new(icon).with_size(px(17.)))
-                                .label(label)
-                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                .rounded(px(20.))
+                                .px(px(14.))
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .cursor_pointer()
+                                .when(active, |r| r.bg(p.hover).border_1().border_color(p.border))
+                                .hover(|s| s.bg(p.hover))
+                                .child(Icon::new(icon).with_size(px(17.)).text_color(if active {
+                                    p.accent
+                                } else {
+                                    p.muted
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(if active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if active { p.fg } else { p.muted })
+                                        .child(label),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     this.page = idx;
                                     this.detail = None;
                                     this.explore_view = None;
@@ -1185,7 +1213,14 @@ impl App {
                                         this.search_seq = this.search_seq.wrapping_add(1);
                                     }
                                     if idx == 1 && this.explore.is_none() && !this.explore_loading {
-                                        this.start_explore(cx);
+                                        this.start_explore(window, cx);
+                                    }
+                                    if idx == 2
+                                        && this.svc.is_logged_in()
+                                        && this.library.is_none()
+                                        && !this.library_loading
+                                    {
+                                        this.start_library(window, cx);
                                     }
                                     cx.notify();
                                 }))
@@ -1396,11 +1431,7 @@ impl App {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let title = item.title.clone();
-        let sub = if item.artists.is_empty() {
-            item.subtitle_text()
-        } else {
-            item.artists.join(" · ")
-        };
+        let sub = clean_subtitle(item);
         let vid = item.video_id.clone();
         let bid = item.browse_id.clone();
         let item_for_click = item.clone();
@@ -1513,7 +1544,7 @@ impl App {
                     cx.notify();
                 } else if let Some(b) = bid.as_ref() {
                     if b.starts_with("FEmusic_") || item_for_click.params.is_some() {
-                        this.open_explore_category(item_for_click.clone(), cx);
+                        this.open_explore_category(item_for_click.clone(), window, cx);
                     } else {
                         let kind = match item_for_click.page_type.as_deref() {
                             Some("album") => "album",
@@ -1535,11 +1566,7 @@ impl App {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let title = item.title.clone();
-        let sub = if item.artists.is_empty() {
-            item.subtitle_text()
-        } else {
-            item.artists.join(" · ")
-        };
+        let sub = clean_subtitle(item);
         let dur = item
             .duration_secs
             .map(|s| format!("{:02}:{:02}", s / 60, s % 60))
@@ -1828,7 +1855,9 @@ impl App {
                         .primary()
                         .rounded(px(18.))
                         .label("重试")
-                        .on_click(cx.listener(|this, _, _window, cx| this.start_explore(cx))),
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.start_explore(window, cx)),
+                        ),
                 )
                 .into_any_element();
         }
@@ -3743,10 +3772,10 @@ impl Render for App {
                                     .top(px(0.))
                                     .left(px(0.))
                                     .right(px(0.))
-                                    .bottom(px(0.))
+                                    .bottom(px(110.))
                                     .id("main-scroll")
                                     .overflow_y_scroll()
-                                    .pb(px(126.))
+                                    .pb(px(18.))
                                     .child(content),
                             )
                             .when_some(panel, |r, pnl| {
@@ -3793,6 +3822,29 @@ impl Render for App {
                             })
                     ),
             )
+    }
+}
+
+fn clean_subtitle(item: &TrackItem) -> String {
+    if !item.artists.is_empty() {
+        return item.artists.join(" · ");
+    }
+    let raw = item.subtitle_text();
+    let kept: Vec<&str> = raw
+        .split('·')
+        .map(str::trim)
+        .filter(|part| {
+            let is_dur = part.split(':').count() == 2
+                && part
+                    .split(':')
+                    .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+            !is_dur && !part.is_empty()
+        })
+        .collect();
+    if kept.is_empty() {
+        raw
+    } else {
+        kept.join(" · ")
     }
 }
 
@@ -4302,7 +4354,7 @@ fn main() {
         children
     );
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             let prefs = if let Ok(svc) = Services::new(data_dir.clone()) {

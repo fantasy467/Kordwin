@@ -12,7 +12,7 @@ pub mod cookie;
 pub mod store;
 
 pub use auth::{sapisidhash, sapisidhash_at, AuthHeader, SessionState, YTM_ORIGIN};
-pub use cookie::{Cookie, CookieJar};
+pub use cookie::{has_complete_youtube_auth, Cookie, CookieJar};
 pub use store::{default_store, CookieStore, LinuxCookieStore};
 
 #[cfg(windows)]

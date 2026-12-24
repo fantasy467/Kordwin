@@ -125,6 +125,18 @@ impl YtmClient {
         self.session.is_some()
     }
 
+    /// Server-side validation of the attached session. Calls the signed-in
+    /// `account/account_menu` endpoint and only reports `Ok(true)` when the
+    /// response contains a real account object. 401/407 surface as `ApiError::Auth`; 403 as `ApiError::Http(403)`.
+    /// Never logs cookie values or account identifiers.
+    pub async fn validate_session(&self) -> Result<bool, ApiError> {
+        if self.session.is_none() {
+            return Ok(false);
+        }
+        let v = self.post("account/account_menu", json!({})).await?;
+        Ok(account_menu_signed_in(&v))
+    }
+
     pub fn config(&self) -> &ClientConfig {
         &self.cfg
     }
@@ -650,6 +662,51 @@ pub fn visitor_or_fallback(extracted: Option<String>) -> String {
         .unwrap_or_else(generate_visitor_data)
 }
 
+/// Pure parser for the `account/account_menu` InnerTube response. Returns true
+/// only when a non-empty account name/email/handle is present and the payload
+/// does not carry an explicit login-required/unauthenticated error.
+pub fn account_menu_signed_in(v: &Value) -> bool {
+    fn has_error_marker(v: &Value) -> bool {
+        match v {
+            Value::String(s) => {
+                let u = s.to_ascii_uppercase();
+                u == "LOGIN_REQUIRED" || u == "UNAUTHENTICATED" || u == "SIGN_IN_REQUIRED"
+            }
+            Value::Array(a) => a.iter().any(has_error_marker),
+            Value::Object(o) => o.values().any(has_error_marker),
+            _ => false,
+        }
+    }
+    fn non_empty_text(v: &Value) -> bool {
+        match v {
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Array(a) => a.iter().any(non_empty_text),
+            Value::Object(o) => ["simpleText", "content", "text", "runs"]
+                .iter()
+                .any(|k| o.get(*k).map(non_empty_text).unwrap_or(false)),
+            _ => false,
+        }
+    }
+    fn find_account(v: &Value) -> bool {
+        match v {
+            Value::Object(o) => {
+                for key in ["accountName", "email", "channelHandle"] {
+                    if o.get(key).map(non_empty_text).unwrap_or(false) {
+                        return true;
+                    }
+                }
+                o.values().any(find_account)
+            }
+            Value::Array(a) => a.iter().any(find_account),
+            _ => false,
+        }
+    }
+    if has_error_marker(v) {
+        return false;
+    }
+    find_account(v)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -738,5 +795,36 @@ mod tests {
         ] {
             assert!(!f.params().unwrap().is_empty());
         }
+    }
+    #[test]
+    fn account_menu_validation_accepts_real_account_and_rejects_errors() {
+        let ok = serde_json::json!({
+            "response": { "accountMenu": { "accountName": "Test User", "channelHandle": "@test" } }
+        });
+        assert!(account_menu_signed_in(&ok));
+        let nested = serde_json::json!({ "response": { "a": [{ "email": "a@example.invalid" }] } });
+        assert!(account_menu_signed_in(&nested));
+        // Real web_remix shape: accountName is a runs object, not a bare string.
+        let runs_obj = json!({
+            "header": {
+                "activeAccountHeaderRenderer": {
+                    "accountName": {"runs": [{"text": "Demo User"}]},
+                    "channelHandle": {"runs": [{"text": "@demo"}]}
+                }
+            }
+        });
+        assert!(account_menu_signed_in(&runs_obj));
+        let empty_runs = json!({
+            "header": {"activeAccountHeaderRenderer": {"accountName": {"runs": [{"text": ""}]}}}
+        });
+        assert!(!account_menu_signed_in(&empty_runs));
+        let logged_out = serde_json::json!({ "response": { "actions": [] } });
+        assert!(!account_menu_signed_in(&logged_out));
+        let login_required = serde_json::json!({
+            "response": { "accountName": "LooksLikeName", "errors": [{ "reason": "LOGIN_REQUIRED" }] }
+        });
+        assert!(!account_menu_signed_in(&login_required));
+        let empty_name = serde_json::json!({ "response": { "accountName": "   " } });
+        assert!(!account_menu_signed_in(&empty_name));
     }
 }

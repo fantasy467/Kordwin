@@ -214,14 +214,15 @@ fn dpapi_unprotect(blob: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// Construct the default store for the current platform at a given data dir.
-/// On Windows the data dir is ignored in favor of `%LOCALAPPDATA%\Kordwin` per
-/// task spec (portable data dirs still get a Linux-style JSON store only on
-/// non-Windows).
+/// On Windows this is `<data_dir>/auth/cookies.bin` (DPAPI-protected). With the
+/// default data dir that is `%LOCALAPPDATA%\Kordwin\auth\cookies.bin`; honoring
+/// an explicit `KORDWIN_DATA_DIR` keeps tests/portable runs isolated.
 pub fn default_store(data_dir: &Path) -> Result<Box<dyn CookieStore>> {
     #[cfg(windows)]
     {
-        let _ = data_dir;
-        Ok(Box::new(WindowsDpapiStore::new()?))
+        Ok(Box::new(WindowsDpapiStore::with_path(
+            data_dir.join("auth").join("cookies.bin"),
+        )))
     }
     #[cfg(not(windows))]
     {

@@ -50,6 +50,8 @@ enum Cmd {
     Jump(usize),
     ClearQueue,
     ReloadProxy,
+    ReloadSession(audio_config::SessionInfo),
+    Retry,
     Stop,
     Quit,
 }
@@ -127,6 +129,15 @@ impl PlayerEngine {
     pub fn reload_proxy(&self) {
         self.send(Cmd::ReloadProxy);
     }
+    /// Hot-replace the session used by future StreamResolver calls (no restart
+    /// needed). Empty SessionInfo clears credentials (logout / expired login).
+    pub fn reload_session(&self, session: audio_config::SessionInfo) {
+        self.send(Cmd::ReloadSession(session));
+    }
+    /// User-initiated retry after a playable error; never auto-triggers.
+    pub fn retry(&self) {
+        self.send(Cmd::Retry);
+    }
     pub fn snapshot(&self) -> PlaybackSnapshot {
         self.snapshot.lock().map(|g| g.clone()).unwrap_or_default()
     }
@@ -143,9 +154,11 @@ async fn worker_loop(
     let relay_port = relay.addr().port();
     let mut relays = vec![relay];
     let mut egress = build_local_egress(data_dir, relay_port)?;
-    let session = audio_config::load_session(data_dir);
+    // Only server-validated sessions are pushed in via Cmd::ReloadSession.
+    let mut session = audio_config::SessionInfo::default();
     let po_token = audio_config::load_po_token(data_dir);
     let mut gen: u64 = 0;
+    let mut last_manual_retry: Option<Instant> = None;
     let mut queue: Vec<QueueItem> = Vec::new();
     let mut index: usize = 0;
     let mut active_generation: u64 = 0;
@@ -156,6 +169,7 @@ async fn worker_loop(
             Some(c) => c,
             None => break,
         };
+        let mut start_play: Option<(Vec<QueueItem>, usize)> = None;
         match cmd {
             Cmd::Quit => break,
             Cmd::Stop => {
@@ -189,6 +203,7 @@ async fn worker_loop(
                     s.queue.clear();
                     s.index = 0;
                     s.position_secs = 0.0;
+                    s.error = None;
                 }
             }
             Cmd::ReloadProxy => {
@@ -196,38 +211,79 @@ async fn worker_loop(
                     log::warn!("audio proxy reload failed: {e}");
                 }
             }
-            Cmd::TogglePause | Cmd::Jump(_) => {}
-            Cmd::Next | Cmd::Prev | Cmd::Seek(_) => {}
-            Cmd::PlayQueue(mut items, mut start) => {
-                if items.is_empty() {
-                    continue;
+            Cmd::ReloadSession(new_session) => {
+                let usable = new_session.is_usable();
+                session = new_session;
+                log::info!(
+                    "audio session hot-switched usable={} cookies={} engine_updated=true",
+                    usable,
+                    session.cookie_count
+                );
+            }
+            Cmd::Retry => {
+                let throttled = last_manual_retry
+                    .map(|t| t.elapsed() < Duration::from_secs(2))
+                    .unwrap_or(false);
+                if throttled {
+                    log::info!("manual retry throttled cooldown_ms=2000 auto_skip=false");
+                } else if !queue.is_empty() {
+                    last_manual_retry = Some(Instant::now());
+                    start_play = Some((queue.clone(), index.min(queue.len().saturating_sub(1))));
                 }
-                loop {
-                    queue = items;
-                    index = start.min(queue.len().saturating_sub(1));
-                    gen += 1;
-                    active_generation = gen;
-                    match play_from_index(
-                        data_dir,
-                        &mut egress,
-                        &session,
-                        &po_token,
-                        &mut relays,
-                        rx,
-                        &snap,
-                        &queue,
-                        &mut index,
-                        active_generation,
-                        &mut gen,
-                    )
-                    .await
-                    {
-                        Some((next_items, next_start)) => {
-                            items = next_items;
-                            start = next_start;
-                        }
-                        None => break,
+            }
+            Cmd::TogglePause | Cmd::Jump(_) | Cmd::Seek(_) => {}
+            Cmd::Next => {
+                if !queue.is_empty() {
+                    let next = if index + 1 >= queue.len() {
+                        0
+                    } else {
+                        index + 1
+                    };
+                    start_play = Some((queue.clone(), next));
+                }
+            }
+            Cmd::Prev => {
+                if !queue.is_empty() {
+                    let prev = if index == 0 {
+                        queue.len() - 1
+                    } else {
+                        index - 1
+                    };
+                    start_play = Some((queue.clone(), prev));
+                }
+            }
+            Cmd::PlayQueue(items, start) => {
+                if !items.is_empty() {
+                    start_play = Some((items, start));
+                }
+            }
+        }
+        if let Some((mut items, mut start)) = start_play {
+            loop {
+                queue = items;
+                index = start.min(queue.len().saturating_sub(1));
+                gen += 1;
+                active_generation = gen;
+                match play_from_index(
+                    data_dir,
+                    &mut egress,
+                    &mut session,
+                    &po_token,
+                    &mut relays,
+                    rx,
+                    &snap,
+                    &queue,
+                    &mut index,
+                    active_generation,
+                    &mut gen,
+                )
+                .await
+                {
+                    Some((next_items, next_start)) => {
+                        items = next_items;
+                        start = next_start;
                     }
+                    None => break,
                 }
             }
         }
@@ -270,11 +326,46 @@ async fn reload_proxy_now(
     Ok(())
 }
 
+/// Map resolver errors (already redacted by player.rs: client/status/playability
+/// only, no URLs/cookies) to short actionable Chinese messages.
+pub fn classify_play_error(reason: &str) -> String {
+    let low = reason.to_ascii_lowercase();
+    if low.contains("login_required")
+        || low.contains("需要登录")
+        || low.contains("age_check_required")
+        || low.contains("sign in")
+    {
+        return "需要登录：请到设置 → 账号与登录重新登录后重试".into();
+    }
+    if low.contains("http=403") || low.contains("forbidden") || low.contains("403") {
+        return "播放失败：请求被拒绝（HTTP 403），请检查登录状态或网络代理后重试".into();
+    }
+    if low.contains("transport_error") || low.contains("timeout") || low.contains("network") {
+        return "播放失败：网络连接异常，请检查网络或代理后重试".into();
+    }
+    "暂时无法播放这首歌，请检查网络/代理或登录状态后重试".into()
+}
+
+/// Map download-layer errors ("forbidden", "transport timeout", "http_5xx").
+pub fn classify_download_error(err: &str) -> String {
+    let low = err.to_ascii_lowercase();
+    if low.contains("forbidden") || low.contains("403") {
+        return "播放失败：音频流被拒绝（HTTP 403），请检查登录状态或网络代理后重试".into();
+    }
+    if low.contains("transport") || low.contains("timeout") || low.contains("connect") {
+        return "音频加载失败：网络连接异常，请检查网络或代理后重试".into();
+    }
+    if low.contains("range_unsupported") {
+        return "音频加载失败：服务器不支持分段请求，请稍后重试".into();
+    }
+    "音频加载失败，请检查网络或代理后重试".into()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn play_from_index(
     data_dir: &Path,
     egress: &mut Arc<Egress>,
-    session: &audio_config::SessionInfo,
+    session: &mut audio_config::SessionInfo,
     po_token: &Option<String>,
     relays: &mut Vec<relay::LocalRelay>,
     rx: &mut mpsc::UnboundedReceiver<Cmd>,
@@ -326,14 +417,22 @@ async fn play_from_index(
             match resolver.resolve(&item.video_id, 0).await {
                 Ok(s) => s,
                 Err(e) => {
-                    log::warn!("audio resolve failed video={} error={}", item.video_id, e);
+                    let reason = e.to_string();
+                    let safe: String = reason.chars().take(400).collect();
+                    let msg = classify_play_error(&reason);
+                    log::warn!(
+                        "audio resolve failed video={} error={} auto_skip=false retry_mode=manual",
+                        item.video_id,
+                        safe
+                    );
                     if let Ok(mut s) = snap.lock() {
-                        s.error = Some("暂时无法播放这首歌，请稍后重试".into());
+                        s.error = Some(msg);
                         s.playing = false;
                         s.loading = false;
+                        s.paused = false;
+                        s.position_secs = 0.0;
                     }
-                    *index += 1;
-                    continue;
+                    return None;
                 }
             }
         };
@@ -381,16 +480,25 @@ async fn play_from_index(
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
         if shared.error().is_some() || shared.downloaded() == 0 && shared.is_done() {
+            let dl_err = shared.error().unwrap_or_else(|| "empty_stream".into());
+            let msg = classify_download_error(&dl_err);
+            log::warn!(
+                "audio download failed video={} client={} error={} auto_skip=false retry_mode=manual",
+                item.video_id,
+                stream.client,
+                dl_err
+            );
             if let Ok(mut s) = snap.lock() {
-                s.error = Some("音频加载失败，请稍后重试".into());
+                s.error = Some(msg);
                 s.playing = false;
                 s.loading = false;
+                s.paused = false;
+                s.position_secs = 0.0;
             }
             stop_dl.store(true, Ordering::Relaxed);
             shared.cancel();
             let _ = dl_task.await;
-            *index += 1;
-            continue;
+            return None;
         }
         let ctl = Arc::new(PlaybackCtl::default());
         let vol = snap.lock().map(|s| s.volume).unwrap_or(0.8);
@@ -412,14 +520,18 @@ async fn play_from_index(
         let mut stop_all = false;
         let mut clear_queue = false;
         let mut pending_queue: Option<(Vec<QueueItem>, usize)> = None;
+        let mut play_failed = false;
         loop {
             if ctl.finished.load(Ordering::SeqCst) {
                 break;
             }
             if let Some(err) = ctl.error() {
                 if let Ok(mut s) = snap.lock() {
-                    s.error = Some(format!("播放中断：{}", err));
+                    s.error = Some(format!("播放中断：{err}，请点击播放键重试"));
+                    s.playing = false;
+                    s.loading = false;
                 }
+                play_failed = true;
                 break;
             }
             if let Ok(mut s) = snap.lock() {
@@ -460,6 +572,15 @@ async fn play_from_index(
                             log::warn!("audio proxy reload failed: {e}");
                         }
                     }
+                    Some(Cmd::ReloadSession(new_session)) => {
+                        let usable = new_session.is_usable();
+                        *session = new_session;
+                        log::info!(
+                            "audio session hot-switched usable={} cookies={} engine_updated=true",
+                            usable,
+                            session.cookie_count
+                        );
+                    }
                     Some(Cmd::Next) => {
                         *index = if *index + 1 >= queue.len() { 0 } else { *index + 1 };
                         next_track = true;
@@ -470,6 +591,7 @@ async fn play_from_index(
                         next_track = true;
                         break;
                     }
+                    Some(Cmd::Retry) => {}
                     Some(Cmd::Stop) | Some(Cmd::Quit) => { stop_all = true; break; }
                     Some(Cmd::PlayQueue(items, start)) => {
                         pending_queue = Some((items, start));
@@ -478,10 +600,20 @@ async fn play_from_index(
                     None => { stop_all = true; break; }
                 }
             }
-            if shared.error().is_some() {
+            if let Some(dl_err) = shared.error() {
+                let msg = classify_download_error(&dl_err);
+                log::warn!(
+                    "audio stream interrupted video={} client={} error={} auto_skip=false",
+                    item.video_id,
+                    stream.client,
+                    dl_err
+                );
                 if let Ok(mut s) = snap.lock() {
-                    s.error = Some("网络连接中断，已停止播放".into());
+                    s.error = Some(msg);
+                    s.playing = false;
+                    s.loading = false;
                 }
+                play_failed = true;
                 break;
             }
         }
@@ -492,6 +624,14 @@ async fn play_from_index(
         let _ = dl_task.await;
         if let Some((items, start)) = pending_queue {
             return Some((items, start));
+        }
+        if play_failed {
+            if let Ok(mut s) = snap.lock() {
+                s.playing = false;
+                s.loading = false;
+                s.paused = false;
+            }
+            return None;
         }
         if stop_all {
             *gen += 1;
@@ -525,5 +665,32 @@ async fn play_from_index(
             }
             return None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests_p9r4 {
+    use super::*;
+
+    #[test]
+    fn login_required_error_is_actionable_and_manual() {
+        let msg = classify_play_error(
+            "player resolve failed video_id=x attempt=0: client=web_remix playability=LOGIN_REQUIRED reason=请登录，以便我们确认你不是聊天机器人",
+        );
+        assert!(msg.contains("需要登录"));
+        assert!(msg.contains("重新登录"));
+        assert!(!msg.contains("Cookie"));
+        assert!(!msg.contains("http"));
+    }
+
+    #[test]
+    fn forbidden_download_maps_to_403_message() {
+        let msg = classify_download_error("forbidden");
+        assert!(msg.contains("403"));
+        assert!(msg.contains("重试"));
+        let msg2 = classify_play_error("client=tv_samsung http=403 message=bad request");
+        assert!(msg2.contains("403"));
+        let net = classify_download_error("transport timeout");
+        assert!(net.contains("网络"));
     }
 }

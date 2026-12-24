@@ -7,6 +7,12 @@ use std::sync::Mutex;
 const DEFAULT_MAX_BYTES: u64 = 1_000_000;
 const DEFAULT_KEEP: usize = 3;
 
+/// Current GPUI application log file name. Never mixed with legacy `kordwin.log`.
+pub const GPUI_LOG_FILE: &str = "kordwin-gpui.log";
+/// Single-file cap for the GPUI log (2 MiB) with one backup (`kordwin-gpui.log.1`).
+pub const GPUI_MAX_BYTES: u64 = 2 * 1024 * 1024;
+pub const GPUI_KEEP: usize = 1;
+
 /// Small rolling file logger: `<log_dir>/kordwin.log`, rotated by size, keep N backups.
 pub struct RollingLogger {
     log_dir: PathBuf,
@@ -172,6 +178,57 @@ pub fn parse_level_filter(spec: Option<&str>) -> LevelFilter {
     best.unwrap_or(LevelFilter::Info)
 }
 
+/// Rotate the current log to `.1` at startup so each process starts a fresh
+/// current file (keeping exactly `keep` backups). Never touches other legacy logs.
+pub fn rotate_log_on_start(log_dir: &Path, file_name: &str, keep: usize) {
+    let _ = std::fs::create_dir_all(log_dir);
+    let base = log_dir.join(file_name);
+    if !base.exists() {
+        return;
+    }
+    let backup = |i: usize| log_dir.join(format!("{file_name}.{i}"));
+    for i in (1..=keep).rev() {
+        let _ = std::fs::remove_file(backup(i));
+    }
+    for i in (1..keep).rev() {
+        let _ = std::fs::rename(backup(i), backup(i + 1));
+    }
+    let _ = std::fs::rename(&base, backup(1));
+}
+
+/// Initialize the dedicated GPUI application logger (`logs/kordwin-gpui.log`,
+/// <=2 MiB, one backup). Rotates on startup and is idempotent; legacy
+/// `kordwin.log` / bridge / cmp-ui logs are never opened or mixed in.
+pub fn init_gpui(data_dir: &Path) -> std::io::Result<PathBuf> {
+    let log_dir = data_dir.join("logs");
+    let spec = std::env::var("RUST_LOG").ok();
+    let filter = parse_level_filter(spec.as_deref());
+    static INIT: std::sync::Once = std::sync::Once::new();
+    let logger = {
+        let log_dir_init = log_dir.clone();
+        let mut created = None;
+        INIT.call_once(|| {
+            rotate_log_on_start(&log_dir_init, GPUI_LOG_FILE, GPUI_KEEP);
+            if let Ok(logger) = RollingLogger::new(
+                &log_dir_init,
+                GPUI_LOG_FILE,
+                GPUI_MAX_BYTES,
+                GPUI_KEEP,
+                filter,
+            ) {
+                created = Some(logger.quiet_third_party(spec.is_none()));
+            }
+        });
+        created
+    };
+    if let Some(logger) = logger {
+        if log::set_boxed_logger(Box::new(logger)).is_ok() {
+            log::set_max_level(filter);
+        }
+    }
+    Ok(log_dir.join(GPUI_LOG_FILE))
+}
+
 /// Initialize the global logger once (idempotent; second call is a no-op).
 pub fn init_global(data_dir: &Path) -> std::io::Result<PathBuf> {
     let log_dir = data_dir.join("logs");
@@ -304,5 +361,36 @@ mod tests {
     fn timestamp_is_iso_like() {
         assert_eq!(format_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_utc(1_797_625_500), "2026-12-18T20:25:00Z");
+    }
+    #[test]
+    fn gpui_start_rotation_isolates_legacy_logs_and_keeps_one_backup() {
+        let dir = temp_dir("gpuirot");
+        std::fs::write(dir.join("kordwin.log"), "legacy old version line\n").unwrap();
+        std::fs::write(dir.join("bridge.log"), "old bridge line\n").unwrap();
+        std::fs::write(dir.join("kordwin-gpui.log"), "previous gpui run\n").unwrap();
+        std::fs::write(dir.join("kordwin-gpui.log.1"), "older gpui run\n").unwrap();
+        rotate_log_on_start(&dir, GPUI_LOG_FILE, GPUI_KEEP);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("kordwin-gpui.log.1")).unwrap(),
+            "previous gpui run\n"
+        );
+        assert!(!dir.join("kordwin-gpui.log").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("kordwin.log")).unwrap(),
+            "legacy old version line\n"
+        );
+        let logger = RollingLogger::new(
+            &dir,
+            GPUI_LOG_FILE,
+            GPUI_MAX_BYTES,
+            GPUI_KEEP,
+            LevelFilter::Info,
+        )
+        .unwrap();
+        logger.write_line(Level::Info, "kordwin", "fresh gpui line");
+        let text = std::fs::read_to_string(dir.join("kordwin-gpui.log")).unwrap();
+        assert!(text.contains("fresh gpui line"));
+        assert!(!text.contains("legacy old version"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -45,7 +45,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::App as GpuiApp;
 use gpui_kit::*;
-use services::{Services, ThemePref};
+use services::{Services, SessionStatus, ThemePref};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -70,6 +70,7 @@ struct Args {
     query: String,
     force_dark: Option<bool>,
     audio_smoke: bool,
+    diag_smoke: bool,
     panel_open: bool,
     test_scale: Option<f32>,
     window_size: Option<(f32, f32)>,
@@ -96,6 +97,7 @@ fn parse_args() -> Args {
         query: String::new(),
         force_dark: None,
         audio_smoke: false,
+        diag_smoke: false,
         panel_open: false,
         test_scale: None,
         window_size: None,
@@ -148,6 +150,7 @@ fn parse_args() -> Args {
             "--light" => a.force_dark = Some(false),
             "--dark" => a.force_dark = Some(true),
             "--audio-smoke" => a.audio_smoke = true,
+            "--diag-smoke" => a.diag_smoke = true,
             "--panel-open" => a.panel_open = true,
             "--lyrics-fixture" => {
                 i += 1;
@@ -291,7 +294,7 @@ struct App {
     update_auto: bool,
     update_state: update::UpdateUiState,
     update_seq: u64,
-    ui_logged_in: bool,
+    ui_session_status: SessionStatus,
     rules: Vec<kordwin_proxy::Rule>,
     new_rule_pattern: Entity<InputState>,
     new_rule_action: bool,
@@ -324,6 +327,7 @@ impl App {
             }
         };
         let engine = PlayerEngine::new(svc.data_dir.clone());
+        engine.reload_session(svc.active_session());
         let theme_pref = svc.theme_pref();
         let dark = match args.force_dark {
             Some(d) => d,
@@ -348,8 +352,9 @@ impl App {
             cx.new(move |_| SliderState::new().min(0.).max(100.).default_value(vol0));
         let new_rule_pattern =
             cx.new(|cx| InputState::new(window, cx).placeholder("规则，例如 music.youtube.com"));
-        let ui_font = fonts::read_system_ui_font();
-        fonts::log_ui_font_and_dpi(&ui_font, window.scale_factor());
+        let ui_font_res = fonts::read_system_ui_font_resolution();
+        let ui_font = ui_font_res.family.clone();
+        fonts::log_ui_font_and_dpi(&ui_font_res, window.scale_factor());
         log::info!(
             "renderer clear_type_subpixel=true atlas_px=512 buffers=2 dpi_scale={:.2} gpu_backend=d3d11",
             window.scale_factor()
@@ -400,7 +405,7 @@ impl App {
             .unwrap_or(false);
         let update_state = update::UpdateUiState::Idle;
         let lyrics_fixture_path = args.lyrics_fixture.clone();
-        let ui_logged_in = svc.is_logged_in();
+        let ui_session_status = svc.session_status();
         let motion_slow = args.motion_slow_open || args.motion_slow_close;
         let test_scale = args.test_scale;
         let slow_open = args.motion_slow_open;
@@ -518,7 +523,7 @@ impl App {
             update_auto,
             update_state,
             update_seq: 0,
-            ui_logged_in,
+            ui_session_status,
             rules,
             new_rule_pattern,
             new_rule_action: true,
@@ -879,20 +884,45 @@ impl App {
                 .timer(Duration::from_millis(400))
                 .await;
             let res = this.update(cx, |app, cx| {
-                let now = app.svc.is_logged_in();
-                if now != app.ui_logged_in {
-                    app.ui_logged_in = now;
+                let now = app.svc.session_status();
+                if now != app.ui_session_status {
+                    let prev = app.ui_session_status;
+                    app.ui_session_status = now;
                     app.library = None;
                     app.library_error = None;
-                    if now {
-                        log::info!("session state changed logged_in=true; reloading library");
-                        true
-                    } else {
-                        log::info!("session state changed logged_in=false; library cleared");
-                        cx.notify();
-                        false
+                    app.login_msg = app.svc.login_message();
+                    app.engine.reload_session(app.svc.active_session());
+                    match now {
+                        SessionStatus::Authenticated => {
+                            log::info!(
+                                "session state changed prev={prev:?} now=authenticated; engine synced library reloading"
+                            );
+                            true
+                        }
+                        SessionStatus::Expired => {
+                            app.engine.stop();
+                            log::info!("session state changed prev={prev:?} now=expired; library cleared");
+                            cx.notify();
+                            false
+                        }
+                        SessionStatus::LoggingIn => {
+                            log::info!("session state changed prev={prev:?} now=logging_in");
+                            cx.notify();
+                            false
+                        }
+                        SessionStatus::Anonymous => {
+                            log::info!("session state changed prev={prev:?} now=anonymous; library cleared");
+                            cx.notify();
+                            false
+                        }
                     }
                 } else {
+                    if let Some(m) = app.svc.login_message() {
+                        if app.login_msg.as_deref() != Some(m.as_str()) {
+                            app.login_msg = Some(m);
+                            cx.notify();
+                        }
+                    }
                     false
                 }
             });
@@ -900,6 +930,7 @@ impl App {
                 Ok(true) => {
                     let _ = this.update_in(cx, |app, window, cx| {
                         app.start_library(window, cx);
+                        app.start_home(window, cx);
                     });
                 }
                 Ok(false) => {}
@@ -1584,6 +1615,9 @@ impl App {
             Some(window),
             cx,
         );
+        Theme::global_mut(cx).font_family = self.ui_font.clone().into();
+        Theme::sync_base(cx);
+        cx.refresh_windows();
         log::info!(
             "theme changed pref={:?} dark={} transition=spring",
             pref,
@@ -1780,15 +1814,14 @@ impl App {
                                     .text_color(p.muted),
                             )
                             .child(div().text_color(p.muted).text_size(px(12.)).child(
-                                match (self.svc.is_logged_in(), self.test_scale) {
-                                    (true, Some(sc)) => {
-                                        format!("已登录 · 测试缩放 {:.0}%", sc * 100.0)
+                                match (self.svc.session_status(), self.test_scale) {
+                                    (st, Some(sc)) => {
+                                        format!("{} · 测试缩放 {:.0}%", st.label(), sc * 100.0)
                                     }
-                                    (false, Some(sc)) => {
-                                        format!("匿名模式 · 测试缩放 {:.0}%", sc * 100.0)
-                                    }
-                                    (true, None) => "已登录".to_string(),
-                                    (false, None) => "匿名模式".to_string(),
+                                    (SessionStatus::Authenticated, None) => "已登录".to_string(),
+                                    (SessionStatus::LoggingIn, None) => "登录中…".to_string(),
+                                    (SessionStatus::Expired, None) => "登录已过期".to_string(),
+                                    (SessionStatus::Anonymous, None) => "匿名模式".to_string(),
                                 },
                             )),
                     )
@@ -2032,7 +2065,7 @@ impl App {
         v_flex()
             .w(px(184.))
             .flex_shrink_0()
-            .min_h(px(200.))
+            .min_h(px(214.))
             .gap(px(8.))
             .p(px(9.))
             .rounded(px(14.))
@@ -2048,6 +2081,12 @@ impl App {
                 div()
                     .relative()
                     .w_full()
+                    .h(px(144.))
+                    .rounded(px(8.))
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .when_some(cat_visual, |r, v| r.child(v))
                     .when(is_explore_cat && !has_cover_thumb, |r| {
                         r.child(
@@ -2067,7 +2106,13 @@ impl App {
                         )
                     })
                     .when(!is_explore_cat || has_cover_thumb, |r| {
-                        r.child(self.cover_el(p, item, false, 166., 144.))
+                        r.child(
+                            div()
+                                .w_full()
+                                .h(px(144.))
+                                .overflow_hidden()
+                                .child(self.cover_el(p, item, false, 166., 144.)),
+                        )
                     })
                     .when(!is_explore_cat && playing, |r| {
                         r.child(
@@ -2096,9 +2141,11 @@ impl App {
                     .px(px(2.))
                     .child(
                         div()
+                            .w_full()
+                            .h(px(18.))
                             .text_color(if playing { p.accent } else { p.fg })
                             .text_size(px(13.))
-                            .line_height(px(17.))
+                            .line_height(px(18.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .whitespace_nowrap()
                             .overflow_hidden()
@@ -2106,9 +2153,11 @@ impl App {
                     )
                     .child(
                         div()
+                            .w_full()
+                            .h(px(16.))
                             .text_color(p.muted)
                             .text_size(px(11.))
-                            .line_height(px(15.))
+                            .line_height(px(16.))
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .child(sub),
@@ -3143,13 +3192,19 @@ impl App {
                                     .primary()
                                     .rounded(px(18.))
                                     .icon(Icon::new(IconName::LogIn).with_size(px(15.)))
-                                    .label(if self.svc.is_logged_in() { "重新登录" } else { "登录" })
+                                    .label(if self.svc.is_logging_in() {
+                                        "登录中…"
+                                    } else if self.svc.is_logged_in() {
+                                        "重新登录"
+                                    } else {
+                                        "登录"
+                                    })
                                     .on_click(cx.listener(|this, _, _window, cx| {
                                         #[cfg(windows)]
                                         {
                                             match this.svc.start_login_helper() {
                                                 Ok(_) => {
-                                                    this.login_msg = Some("已打开登录窗口，完成登录后关闭窗口即可。".into());
+                                                    this.login_msg = Some("已打开登录窗口，请在窗口内完成登录；未完成登录关闭窗口不会保存。".into());
                                                     log::info!("login helper requested");
                                                 }
                                                 Err(e) => this.login_msg = Some(format!("无法打开登录窗口：{e}")),
@@ -3171,14 +3226,23 @@ impl App {
                                         .label("退出登录")
                                         .on_click(cx.listener(|this, _, _window, cx| {
                                             let _ = this.svc.logout();
-                                            this.login_msg = Some("已退出登录".into());
+                                            this.engine.reload_session(this.svc.active_session());
+                                            this.engine.stop();
+                                            this.engine.clear_queue();
+                                            this.ui_session_status = this.svc.session_status();
+                                            this.library = None;
+                                            this.library_error = None;
+                                            this.snapshot.playing = false;
+                                            this.snapshot.loading = false;
+                                            this.login_msg = Some("已退出登录，本地凭据已清除".into());
+                                            log::info!("logout ui session cleared and engine session reloaded");
                                             cx.notify();
                                         })),
                                 )
                             }),
                     ),
             );
-        if let Some(m) = self.login_msg.clone() {
+        if let Some(m) = self.login_msg.clone().or_else(|| self.svc.login_message()) {
             acct = acct.child(div().text_color(p.muted).text_size(px(12.)).child(m));
         }
         root = root.child(acct);
@@ -3506,6 +3570,7 @@ impl App {
                                             .update(cx, |s, cx| s.set_value("", _window, cx));
                                     }
                                     this.engine.reload_proxy();
+                                    this.engine.reload_session(this.svc.active_session());
                                     this.proxy_msg =
                                         Some("代理设置已保存，浏览与音频取流已热更新".into());
                                     log::info!("proxy saved mode={mode:?} audio_hot_reload=true");
@@ -3595,9 +3660,14 @@ impl App {
                             .rounded(px(18.))
                             .icon(Icon::new(IconName::Download).with_size(px(15.)))
                             .label("导出诊断包")
-                            .on_click(cx.listener(|this, _, _window, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 let target = this.diag_dir.clone();
-                                match this.svc.export_diagnostics_to(target.as_deref()) {
+                                let dpi = window.scale_factor();
+                                match this.svc.export_diagnostics_with_env(
+                                    target.as_deref(),
+                                    Some(&this.ui_font),
+                                    dpi,
+                                ) {
                                     Ok(p) => {
                                         this.diag_path = Some(p.to_string_lossy().to_string());
                                         this.diag_msg = Some("诊断包已导出".into());
@@ -3918,10 +3988,22 @@ impl App {
                                 .with_size(px(19.)),
                             )
                             .on_click(cx.listener(|this, _, _window, cx| {
-                                this.engine.toggle_pause();
+                                if this.snapshot.error.is_some() && !this.snapshot.playing {
+                                    this.engine.retry();
+                                } else {
+                                    this.engine.toggle_pause();
+                                }
                                 cx.notify();
                             })),
                     )
+                    .when(snap.error.is_some() && !playing, |r| {
+                        r.child(Button::new("retry-play").ghost().label("重试").on_click(
+                            cx.listener(|this, _, _window, cx| {
+                                this.engine.retry();
+                                cx.notify();
+                            }),
+                        ))
+                    })
                     .child(
                         Button::new("next")
                             .ghost()
@@ -4720,44 +4802,164 @@ fn shortcut_row(p: &Palette, key: &str, desc: &str) -> impl IntoElement {
         )
 }
 
-fn run_login_helper(test_mode: bool) {
+fn run_diag_smoke(data_dir: &std::path::Path) {
+    log::info!(
+        "diag smoke export env=fixture ui_font_source=window_metrics ui_font_family=Microsoft YaHei UI dpi_scale=1.50"
+    );
+    let out_dir = std::env::var_os("KORDWIN_DIAG_OUT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_dir.join("diag-exports"));
+    let env = services::DiagEnv {
+        ui_font: Some("Microsoft YaHei UI".into()),
+        dpi_scale: 1.5,
+        proxy_mode: "Direct".into(),
+    };
+    match services::export_diagnostics_bundle(data_dir, Some(&out_dir), &env) {
+        Ok(p) => {
+            let name = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("kordwin-diag.zip");
+            println!(
+                "KORDWIN_DIAG_SMOKE ok=true file={name} stage={} version={}",
+                env!("APP_STAGE"),
+                env!("CARGO_PKG_VERSION")
+            );
+        }
+        Err(e) => {
+            eprintln!("KORDWIN_DIAG_SMOKE ok=false error={e}");
+            std::process::exit(4);
+        }
+    }
+}
+
+fn run_login_helper(test_mode: bool) -> i32 {
     #[cfg(windows)]
     {
         let data_dir = kordwin_core::paths::data_dir();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let res: anyhow::Result<()> = rt.block_on(async {
-            let doc = audio_config::read_proxy_doc(&data_dir);
-            let upstream = audio_config::resolve_upstream(&data_dir, &doc)?;
-            let rel = relay::start(upstream).await?;
-            let store: std::sync::Arc<dyn kordwin_ytm_auth::CookieStore> =
-                std::sync::Arc::from(kordwin_ytm_auth::default_store(&data_dir)?);
-            let opts = kordwin_ytm_auth::login_window::LoginOptions {
-                title: "Kordwin 登录".into(),
-                start_url: if test_mode {
-                    "about:blank".into()
-                } else {
-                    kordwin_ytm_auth::login_window::REAL_LOGIN_URL.into()
-                },
-                profile_dir: kordwin_ytm_auth::login_window::webview_profile_dir(&data_dir),
-                proxy_addr: Some(rel.addr()),
-                auto_close_secs: if test_mode { 2 } else { 300 },
-                show_window: !test_mode,
-            };
-            let out = kordwin_ytm_auth::login_window::run_login_window(store, opts)?;
-            log::info!("login helper outcome={out:?} test_mode={test_mode}");
-            println!("LOGIN_HELPER_DONE test_mode={test_mode} outcome={out:?}");
-            Ok(())
-        });
-        if let Err(e) = res {
-            eprintln!("LOGIN_HELPER_ERROR {e:#}");
+        let profile_dir = kordwin_ytm_auth::login_window::fresh_login_profile_dir(&data_dir);
+        let start_url = if test_mode {
+            std::env::var("KORDWIN_LOGIN_TEST_URL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "about:blank".into())
+        } else {
+            kordwin_ytm_auth::login_window::REAL_LOGIN_URL.into()
+        };
+        let allow_local_fixture = test_mode
+            && (start_url.starts_with("http://127.0.0.1")
+                || start_url.starts_with("http://localhost"));
+        let auto_close_secs = if test_mode {
+            std::env::var("KORDWIN_LOGIN_TEST_AUTOCLOSE_SECS")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(6)
+        } else {
+            300
+        };
+        let test_cancel_after_ms = if test_mode {
+            std::env::var("KORDWIN_LOGIN_TEST_CANCEL_MS")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+        } else {
+            None
+        };
+        let res: anyhow::Result<kordwin_ytm_auth::login_window::LoginOutcome> = (|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(async {
+                let doc = audio_config::read_proxy_doc(&data_dir);
+                let upstream = audio_config::resolve_upstream(&data_dir, &doc)?;
+                let rel = relay::start(upstream).await?;
+                let store: std::sync::Arc<dyn kordwin_ytm_auth::CookieStore> =
+                    std::sync::Arc::from(kordwin_ytm_auth::default_store(&data_dir)?);
+                let opts = kordwin_ytm_auth::login_window::LoginOptions {
+                    title: "Kordwin 登录".into(),
+                    start_url,
+                    profile_dir: profile_dir.clone(),
+                    proxy_addr: Some(rel.addr()),
+                    auto_close_secs,
+                    // Show the window in test mode too so WebView2 never suspends
+                    // navigation/rendering for a hidden controller in CI.
+                    show_window: true,
+                    allow_local_fixture,
+                    test_cancel_after_ms,
+                };
+                kordwin_ytm_auth::login_window::run_login_window(store, opts)
+            })
+        })();
+        // Always remove the isolated temporary profile (success, cancel, timeout, error).
+        // WebView2 child processes may take a moment to release file handles.
+        let mut cleaned = false;
+        for _ in 0..16 {
+            if !profile_dir.exists() {
+                cleaned = true;
+                break;
+            }
+            let _ = std::fs::remove_dir_all(&profile_dir);
+            if !profile_dir.exists() {
+                cleaned = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        if let Some(parent) = profile_dir.parent() {
+            for _ in 0..4 {
+                let _ = std::fs::remove_dir(parent);
+                let empty = !parent.exists()
+                    || std::fs::read_dir(parent)
+                        .map(|mut d| d.next().is_none())
+                        .unwrap_or(false);
+                if empty {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        }
+        match res {
+            Ok(outcome) => {
+                let code = match &outcome {
+                    kordwin_ytm_auth::login_window::LoginOutcome::Saved { .. } => 0,
+                    kordwin_ytm_auth::login_window::LoginOutcome::Cancelled => 2,
+                    kordwin_ytm_auth::login_window::LoginOutcome::TimedOut => 3,
+                    kordwin_ytm_auth::login_window::LoginOutcome::Unavailable(_) => 4,
+                };
+                let saved = matches!(
+                    &outcome,
+                    kordwin_ytm_auth::login_window::LoginOutcome::Saved { .. }
+                );
+                match &outcome {
+                    kordwin_ytm_auth::login_window::LoginOutcome::Saved { cookie_count } => {
+                        log::info!(
+                            "login helper outcome=saved cookie_count={cookie_count} test_mode={test_mode} fresh_profile=true profile_cleaned={cleaned} saved=true"
+                        );
+                    }
+                    other => {
+                        log::info!(
+                            "login helper outcome={other:?} test_mode={test_mode} fresh_profile=true profile_cleaned={cleaned} saved=false"
+                        );
+                    }
+                }
+                println!(
+                    "LOGIN_HELPER_DONE test_mode={test_mode} outcome={outcome:?} fresh_profile=true profile_cleaned={cleaned} saved={saved} code={code}"
+                );
+                code
+            }
+            Err(e) => {
+                let safe = services::redact_user_paths(&format!("{e:#}"));
+                let safe: String = safe.chars().take(240).collect();
+                log::warn!("login helper failed saved=false error={safe}");
+                eprintln!("LOGIN_HELPER_ERROR {safe}");
+                4
+            }
         }
     }
     #[cfg(not(windows))]
     {
         eprintln!("LOGIN_HELPER_UNAVAILABLE non-windows");
+        4
     }
 }
 
@@ -5387,10 +5589,10 @@ fn main() {
     }
     let data_dir = kordwin_core::paths::data_dir();
     let _ = std::fs::create_dir_all(&data_dir);
-    let _ = kordwin_core::logging::init_global(&data_dir);
+    let _ = kordwin_core::logging::init_gpui(&data_dir);
     if args.login_helper {
-        run_login_helper(args.login_helper_test);
-        return;
+        let code = run_login_helper(args.login_helper_test);
+        std::process::exit(code);
     }
     if let Some(mode) = args.persist_mode.as_deref() {
         run_persist_smoke(&data_dir, mode);
@@ -5408,6 +5610,10 @@ fn main() {
         run_audio_smoke(&data_dir);
         return;
     }
+    if args.diag_smoke {
+        run_diag_smoke(&data_dir);
+        return;
+    }
     let lock = kordwin_core::instance::acquire(&data_dir);
     if matches!(lock, Ok(None)) {
         // Single instance: ask the running window to show itself, then exit.
@@ -5421,11 +5627,13 @@ fn main() {
         return;
     }
     log_mem("startup");
-    let ui_font = fonts::read_system_ui_font();
+    let ui_font_res = fonts::read_system_ui_font_resolution();
+    let ui_font = ui_font_res.family.clone();
     let (children, zero_wv2) = proc_stats();
     log::info!(
-        "app start stage={} ui_font_family={} zero_webview2={} child_processes={}",
+        "app start stage={} ui_font_source={} ui_font_family={} zero_webview2={} child_processes={}",
         env!("APP_STAGE"),
+        ui_font_res.source,
         ui_font,
         zero_wv2,
         children
@@ -5466,6 +5674,10 @@ fn main() {
                 cx,
             );
             Theme::global_mut(cx).font_family = ui_font.clone().into();
+            // Push the resolved family into the Base layer / text defaults so
+            // every official component uses it (not just gpui-component widgets).
+            Theme::sync_base(cx);
+            cx.refresh_windows();
             let args2 = args.clone();
             // Clamp persisted logical geometry into the primary display's usable area.
             let (x, y, w, h) = if let Some(display) = cx.primary_display() {

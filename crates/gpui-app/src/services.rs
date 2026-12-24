@@ -9,6 +9,7 @@ use kordwin_proxy::system_proxy::SystemProxySnapshot;
 use kordwin_proxy::Egress;
 use kordwin_store::Store;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use ytm_api::image_cache::{ImageCache, ThumbSize};
 use ytm_api::{
@@ -48,6 +49,47 @@ pub struct WindowPrefs {
     pub maximized: bool,
 }
 
+/// Session state machine. Only `Authenticated` (server-validated) is shown as
+/// logged in. `LoggingIn` covers either an open login helper or pending server
+/// validation after fresh cookies were saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionStatus {
+    Anonymous,
+    LoggingIn,
+    Authenticated,
+    Expired,
+}
+
+impl SessionStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Anonymous => "未登录（匿名模式）",
+            Self::LoggingIn => "登录中…",
+            Self::Authenticated => "已登录",
+            Self::Expired => "登录已过期，请重新登录",
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SessionRuntime {
+    /// Credentials loaded from disk for a pending/active login attempt.
+    candidate: SessionInfo,
+    /// Server-validated credentials; the only ones exposed to API/audio engine.
+    active: SessionInfo,
+    status: SessionStatus,
+    error: Option<String>,
+    /// State to restore if the user cancels or times out a re-login.
+    pre_login: Option<(SessionStatus, SessionInfo)>,
+    busy: bool,
+}
+
+enum ValidationOutcome {
+    Valid,
+    Invalid,
+    Indeterminate,
+}
+
 pub struct Services {
     pub data_dir: PathBuf,
     pub store: Arc<Store>,
@@ -56,7 +98,8 @@ pub struct Services {
     egress: Arc<tokio::sync::Mutex<Arc<Egress>>>,
     pub image_cache: ImageCache,
     pub proxy_doc: Mutex<ProxyConfigDoc>,
-    pub session: Mutex<SessionInfo>,
+    session: Mutex<SessionRuntime>,
+    session_epoch: AtomicU64,
     cover_dir: PathBuf,
     pub login_helper_child: Mutex<Option<std::process::Child>>,
 }
@@ -94,7 +137,11 @@ impl Services {
     }
 
     pub fn new(data_dir: PathBuf) -> Result<Arc<Self>> {
-        let _ = kordwin_core::logging::init_global(&data_dir);
+        Self::new_with_bootstrap(data_dir, true)
+    }
+
+    fn new_with_bootstrap(data_dir: PathBuf, spawn_bootstrap: bool) -> Result<Arc<Self>> {
+        let _ = kordwin_core::logging::init_gpui(&data_dir);
         let store = Arc::new(Store::open(&data_dir.join("kordwin.db"))?);
         let proxy_doc = read_proxy_doc(&data_dir, &store);
         let creds = kordwin_platform_win::default_cred_store(&data_dir);
@@ -123,12 +170,27 @@ impl Services {
                 ..Default::default()
             },
         );
-        if !session.cookie_header.is_empty() && session.sapisid.is_some() {
+        if session.is_usable() {
             client.set_session(ytm_api::client::Session {
                 cookie_header: session.cookie_header.clone(),
                 sapisid: session.sapisid.clone().unwrap_or_default(),
             });
+        } else {
+            client.clear_session();
         }
+        let initial_status = if session.is_usable() {
+            SessionStatus::LoggingIn
+        } else {
+            SessionStatus::Anonymous
+        };
+        let session_runtime = SessionRuntime {
+            candidate: session,
+            active: SessionInfo::default(),
+            status: initial_status,
+            error: None,
+            pre_login: None,
+            busy: false,
+        };
         let cover_dir = data_dir.join("cache").join("covers_ui");
         std::fs::create_dir_all(&cover_dir).ok();
         let image_cache = ImageCache::new(
@@ -149,16 +211,20 @@ impl Services {
             egress: Arc::new(tokio::sync::Mutex::new(egress)),
             image_cache,
             proxy_doc: Mutex::new(proxy_doc),
-            session: Mutex::new(session),
+            session: Mutex::new(session_runtime),
+            session_epoch: AtomicU64::new(0),
             cover_dir,
             login_helper_child: Mutex::new(None),
         });
-        svc.bootstrap_async();
+        if spawn_bootstrap {
+            svc.bootstrap_async();
+        }
         Ok(svc)
     }
 
     fn bootstrap_async(self: &Arc<Self>) {
         let svc = self.clone();
+        let epoch = self.session_epoch.load(Ordering::SeqCst);
         self.rt().spawn(async move {
             let mut c = svc.client.lock().await;
             if c.visitor_data().is_none() {
@@ -167,6 +233,13 @@ impl Services {
                     log::info!("visitor bootstrap ok");
                 }
             }
+            let usable = svc.session.lock().unwrap().candidate.is_usable();
+            if !usable {
+                return;
+            }
+            let outcome = validate_with_timeout(&c, "startup").await;
+            drop(c);
+            svc.apply_validation_outcome(outcome, epoch, "startup");
         });
     }
 
@@ -179,7 +252,6 @@ impl Services {
             SystemProxySnapshot::from_env(),
             2,
         )?);
-        let session = load_session(&self.data_dir);
         let mut client = YtmClient::new(
             egress.clone(),
             ClientConfig {
@@ -187,13 +259,24 @@ impl Services {
                 ..Default::default()
             },
         );
-        if !session.cookie_header.is_empty() && session.sapisid.is_some() {
+        let active = {
+            let rt = self.session.lock().unwrap();
+            if rt.active.is_usable() {
+                rt.active.clone()
+            } else if rt.status == SessionStatus::LoggingIn {
+                rt.candidate.clone()
+            } else {
+                SessionInfo::default()
+            }
+        };
+        if active.is_usable() {
             client.set_session(ytm_api::client::Session {
-                cookie_header: session.cookie_header.clone(),
-                sapisid: session.sapisid.clone().unwrap_or_default(),
+                cookie_header: active.cookie_header.clone(),
+                sapisid: active.sapisid.clone().unwrap_or_default(),
             });
+        } else {
+            client.clear_session();
         }
-        *self.session.lock().unwrap() = session;
         // If a background bootstrap is holding the client lock, queue the swap so
         // saving proxy settings never fails with a transient "busy" error.
         match self.client.try_lock() {
@@ -261,59 +344,282 @@ impl Services {
         let _ = self.store.set("window.geometry", &v.to_string());
     }
 
-    pub fn is_logged_in(&self) -> bool {
-        let s = self.session.lock().unwrap();
-        !s.cookie_header.is_empty() && s.sapisid.is_some()
-    }
-    pub fn session_summary(&self) -> String {
-        if self.is_logged_in() {
-            "已登录".into()
-        } else {
-            "未登录（匿名模式）".into()
-        }
-    }
-    pub fn refresh_session(&self) {
-        let s = load_session(&self.data_dir);
-        *self.session.lock().unwrap() = s.clone();
-        if !s.cookie_header.is_empty() && s.sapisid.is_some() {
-            let client = self.client.clone();
-            self.rt().block_on(async {
-                let mut c = client.lock().await;
-                c.set_session(ytm_api::client::Session {
-                    cookie_header: s.cookie_header.clone(),
-                    sapisid: s.sapisid.clone().unwrap_or_default(),
-                });
-            });
-        }
+    pub fn session_status(&self) -> SessionStatus {
+        self.session
+            .lock()
+            .map(|r| r.status)
+            .unwrap_or(SessionStatus::Anonymous)
     }
 
-    pub fn logout(&self) -> Result<()> {
+    pub fn is_logged_in(&self) -> bool {
+        self.session_status() == SessionStatus::Authenticated
+    }
+
+    pub fn is_logging_in(&self) -> bool {
+        self.session_status() == SessionStatus::LoggingIn
+    }
+
+    pub fn login_message(&self) -> Option<String> {
+        self.session.lock().ok().and_then(|r| r.error.clone())
+    }
+
+    pub fn session_summary(&self) -> String {
+        self.session
+            .lock()
+            .map(|r| r.status.label().to_string())
+            .unwrap_or_else(|_| "未登录（匿名模式）".into())
+    }
+
+    /// Only server-validated credentials are exposed to the audio engine.
+    pub fn active_session(&self) -> SessionInfo {
+        self.session
+            .lock()
+            .map(|r| r.active.clone())
+            .unwrap_or_default()
+    }
+
+    fn apply_client_session(&self, s: &SessionInfo) {
+        let client = self.client.clone();
+        let sess = if s.is_usable() {
+            Some(ytm_api::client::Session {
+                cookie_header: s.cookie_header.clone(),
+                sapisid: s.sapisid.clone().unwrap_or_default(),
+            })
+        } else {
+            None
+        };
+        self.rt().block_on(async {
+            let mut c = client.lock().await;
+            match sess {
+                Some(sess) => c.set_session(sess),
+                None => c.clear_session(),
+            }
+        });
+    }
+
+    /// Reload cookies from disk and always synchronize the API client (empty
+    /// session clears stale client credentials). Does not mark the session
+    /// authenticated; server validation is separate.
+    pub fn refresh_session(&self) {
+        let s = load_session(&self.data_dir);
+        self.apply_client_session(&s);
+        let mut rt = self.session.lock().unwrap();
+        rt.candidate = s;
+    }
+
+    fn clear_cookie_store(&self) {
         if let Ok(store) = kordwin_ytm_auth::default_store(&self.data_dir) {
             let _ = store.clear();
         }
         let _ = std::fs::remove_file(self.data_dir.join("auth").join("cookies.json"));
-        self.refresh_session();
-        log::info!("logout complete");
+    }
+
+    fn expire_session(&self, message: &str, clear_store: bool, context: &str) {
+        if clear_store {
+            self.clear_cookie_store();
+        }
+        self.apply_client_session(&SessionInfo::default());
+        let mut rt = self.session.lock().unwrap();
+        if clear_store {
+            rt.candidate = SessionInfo::default();
+        }
+        rt.active = SessionInfo::default();
+        rt.status = SessionStatus::Expired;
+        rt.error = Some(message.to_string());
+        rt.pre_login = None;
+        drop(rt);
+        log::info!(
+            "session state=expired context={} cleared={} redacted=true",
+            context,
+            clear_store
+        );
+    }
+
+    fn apply_validation_outcome(&self, outcome: ValidationOutcome, epoch: u64, context: &str) {
+        if self.session_epoch.load(Ordering::SeqCst) != epoch {
+            log::info!("session validation ignored stale epoch context={context}");
+            return;
+        }
+        match outcome {
+            ValidationOutcome::Valid => {
+                let mut rt = self.session.lock().unwrap();
+                if rt.status != SessionStatus::LoggingIn {
+                    return;
+                }
+                rt.active = rt.candidate.clone();
+                rt.status = SessionStatus::Authenticated;
+                rt.error = None;
+                rt.pre_login = None;
+                rt.busy = false;
+                drop(rt);
+                log::info!(
+                    "session validated context={} valid=true status=authenticated",
+                    context
+                );
+            }
+            ValidationOutcome::Invalid => {
+                self.expire_session(
+                    "登录未完成或登录已过期，请重试",
+                    true,
+                    &format!("{context}_invalid"),
+                );
+            }
+            ValidationOutcome::Indeterminate => {
+                self.expire_session(
+                    "无法验证登录状态，请检查网络或代理后重试",
+                    false,
+                    &format!("{context}_indeterminate"),
+                );
+            }
+        }
+    }
+
+    fn restore_after_aborted_login(&self, message: &str, code_label: &str) {
+        let mut rt = self.session.lock().unwrap();
+        let pre = rt.pre_login.take();
+        rt.busy = false;
+        if let Some((status, active)) = pre {
+            // A pending startup validation is invalidated by the new login epoch;
+            // never fall back to an indefinite LoggingIn state.
+            let restored = match status {
+                SessionStatus::Authenticated => SessionStatus::Authenticated,
+                SessionStatus::Expired => SessionStatus::Expired,
+                SessionStatus::Anonymous | SessionStatus::LoggingIn => SessionStatus::Anonymous,
+            };
+            let active = if restored == SessionStatus::Authenticated {
+                active
+            } else {
+                SessionInfo::default()
+            };
+            rt.status = restored;
+            rt.active = active.clone();
+            drop(rt);
+            self.apply_client_session(&active);
+        } else {
+            rt.status = SessionStatus::Anonymous;
+            rt.active = SessionInfo::default();
+            drop(rt);
+            self.apply_client_session(&SessionInfo::default());
+        }
+        let mut rt = self.session.lock().unwrap();
+        rt.error = Some(message.to_string());
+        log::info!(
+            "login helper aborted result={} saved=false restored_previous={}",
+            code_label,
+            rt.status == SessionStatus::Authenticated
+        );
+    }
+
+    pub fn logout(&self) -> Result<()> {
+        self.session_epoch.fetch_add(1, Ordering::SeqCst);
+        self.clear_cookie_store();
+        self.apply_client_session(&SessionInfo::default());
+        let mut rt = self.session.lock().unwrap();
+        rt.candidate = SessionInfo::default();
+        rt.active = SessionInfo::default();
+        rt.status = SessionStatus::Anonymous;
+        rt.error = None;
+        rt.pre_login = None;
+        rt.busy = false;
+        drop(rt);
+        log::info!("logout complete session_cleared=true client_cleared=true");
         Ok(())
     }
 
     pub fn start_login_helper(self: &Arc<Self>) -> Result<()> {
-        let exe = std::env::current_exe()?;
-        let mut child = std::process::Command::new(exe)
+        {
+            let mut rt = self.session.lock().unwrap();
+            if rt.busy {
+                anyhow::bail!("登录窗口已打开，请完成登录或关闭窗口");
+            }
+            rt.busy = true;
+            rt.pre_login = Some((rt.status, rt.active.clone()));
+            rt.status = SessionStatus::LoggingIn;
+            rt.error = Some("已打开登录窗口，完成登录后关闭窗口即可。".into());
+        }
+        let epoch = self.session_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        let exe = match std::env::current_exe() {
+            Ok(e) => e,
+            Err(e) => {
+                self.restore_after_aborted_login("无法启动登录窗口，请重试", "spawn_failed");
+                return Err(e).context("定位登录组件失败");
+            }
+        };
+        let mut child = match std::process::Command::new(exe)
             .arg("--login-helper")
             .env("KORDWIN_DATA_DIR", &self.data_dir)
             .spawn()
-            .context("启动登录组件失败")?;
+        {
+            Ok(c) => c,
+            Err(e) => {
+                self.restore_after_aborted_login(
+                    "无法打开登录窗口，请检查网络或代理后重试",
+                    "spawn_failed",
+                );
+                return Err(e).context("启动登录组件失败");
+            }
+        };
         let pid = child.id();
         log::info!("login helper started pid={pid}");
-        // Reap on a side thread; parent never keeps WebView2 in-process.
         let svc = self.clone();
+        let profiles_root = self.data_dir.join("login-profiles");
         std::thread::spawn(move || {
-            let _ = child.wait();
-            svc.refresh_session();
-            log::info!("login helper exited; session refreshed");
+            let status = child.wait();
+            let code = status.ok().and_then(|s| s.code()).unwrap_or(4);
+            // Sweep any temporary profiles left behind by the exited helper/WebView2.
+            for _ in 0..10 {
+                if !profiles_root.exists() {
+                    break;
+                }
+                let _ = std::fs::remove_dir_all(&profiles_root);
+                if !profiles_root.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            svc.complete_login_helper(code, epoch);
         });
         Ok(())
+    }
+
+    fn complete_login_helper(self: &Arc<Self>, code: i32, epoch: u64) {
+        if self.session_epoch.load(Ordering::SeqCst) != epoch {
+            log::info!("login helper result ignored stale epoch code={code}");
+            return;
+        }
+        log::info!("login helper exited code={code}; validating fresh session");
+        if code != 0 {
+            let (msg, label) = match code {
+                2 => ("登录已取消，未保存新的登录状态", "cancelled"),
+                3 => ("登录超时，请重新尝试登录", "timeout"),
+                _ => ("无法完成登录，请检查网络或代理后重试", "helper_error"),
+            };
+            self.restore_after_aborted_login(msg, label);
+            return;
+        }
+        let cand = load_session(&self.data_dir);
+        self.apply_client_session(&cand);
+        {
+            let mut rt = self.session.lock().unwrap();
+            rt.candidate = cand.clone();
+            rt.busy = false;
+            if !cand.is_usable() {
+                rt.status = SessionStatus::LoggingIn;
+                rt.error = Some("登录未完成，请重试".into());
+            } else {
+                rt.status = SessionStatus::LoggingIn;
+                rt.error = Some("正在验证登录状态…".into());
+            }
+        }
+        if !cand.is_usable() {
+            self.expire_session("登录未完成，请重试", true, "helper_incomplete");
+            return;
+        }
+        let outcome = self.rt().block_on(async {
+            let c = self.client.lock().await;
+            validate_with_timeout(&c, "helper").await
+        });
+        self.apply_validation_outcome(outcome, epoch, "helper");
     }
 
     pub fn load_home(&self) -> Result<HomePage, String> {
@@ -542,59 +848,269 @@ impl Services {
     }
 
     pub fn export_diagnostics_to(&self, target_dir: Option<&Path>) -> Result<PathBuf> {
-        let dir = match target_dir {
-            Some(d) => d.to_path_buf(),
-            None => self.data_dir.join("diag-exports"),
+        self.export_diagnostics_with_env(target_dir, None, 0.0)
+    }
+
+    pub fn export_diagnostics_with_env(
+        &self,
+        target_dir: Option<&Path>,
+        ui_font: Option<&str>,
+        dpi_scale: f32,
+    ) -> Result<PathBuf> {
+        let proxy_mode = format!("{:?}", self.proxy_doc.lock().unwrap().proxy.mode);
+        let env = DiagEnv {
+            ui_font: ui_font.map(str::to_string),
+            dpi_scale,
+            proxy_mode,
         };
-        std::fs::create_dir_all(&dir)?;
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let path = dir.join(format!("kordwin-diag-{ts}.zip"));
-        let mut zip = kordwin_core::zip::ZipWriter::new(ts);
-        let logs_dir = self.data_dir.join("logs");
-        if let Ok(rd) = std::fs::read_dir(&logs_dir) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.extension().and_then(|x| x.to_str()) == Some("log") {
-                    if let Ok(bytes) = std::fs::read(&p) {
-                        let safe = sanitize_log_bytes(&bytes);
-                        zip.add_file(&format!("logs/{}", e.file_name().to_string_lossy()), &safe);
-                    }
-                }
-            }
-        }
-        let meta = format!(
-            "app=kordwin\nstage={}\nversion={}\n",
-            env!("APP_STAGE"),
-            env!("CARGO_PKG_VERSION")
-        );
-        zip.add_file("meta.txt", meta.as_bytes());
-        std::fs::write(&path, zip.finish())?;
-        log::info!("diagnostics exported path={}", path.display());
-        Ok(path)
+        export_diagnostics_bundle(&self.data_dir, target_dir, &env)
     }
 }
 
-fn sanitize_log_bytes(b: &[u8]) -> Vec<u8> {
-    // Whitelist only: strip anything that looks like query strings or cookies defensively.
-    let s = String::from_utf8_lossy(b);
-    let mut out = String::new();
-    for line in s.lines() {
-        let low = line.to_lowercase();
-        if low.contains("cookie=")
-            || low.contains("sapisid")
-            || low.contains("authorization:")
-            || low.contains("proxy=")
+async fn validate_with_timeout(c: &YtmClient, context: &str) -> ValidationOutcome {
+    let res = tokio::time::timeout(std::time::Duration::from_secs(20), c.validate_session()).await;
+    match res {
+        Ok(Ok(true)) => ValidationOutcome::Valid,
+        Ok(Ok(false)) => {
+            log::warn!("session validation context={context} signed_in=false");
+            ValidationOutcome::Invalid
+        }
+        Ok(Err(ytm_api::error::ApiError::Auth))
+        | Ok(Err(ytm_api::error::ApiError::SessionExpired)) => {
+            log::warn!("session validation context={context} auth_error=true");
+            ValidationOutcome::Invalid
+        }
+        Ok(Err(ytm_api::error::ApiError::Http(code @ (401 | 403)))) => {
+            log::warn!("session validation context={context} http_status={code}");
+            ValidationOutcome::Invalid
+        }
+        Ok(Err(e)) => {
+            log::warn!(
+                "session validation context={context} indeterminate=true error_kind={}",
+                match e {
+                    ytm_api::error::ApiError::Network(_) => "network",
+                    ytm_api::error::ApiError::Http(_) => "http",
+                    ytm_api::error::ApiError::Parse(_) => "parse",
+                    _ => "other",
+                }
+            );
+            ValidationOutcome::Indeterminate
+        }
+        Err(_) => {
+            log::warn!("session validation context={context} indeterminate=true timeout=true");
+            ValidationOutcome::Indeterminate
+        }
+    }
+}
+
+/// Non-sensitive environment summary included in diagnostics `meta.txt`.
+#[derive(Clone, Debug, Default)]
+pub struct DiagEnv {
+    pub ui_font: Option<String>,
+    pub dpi_scale: f32,
+    pub proxy_mode: String,
+}
+
+pub const DIAG_MAX_BUNDLE_BYTES: usize = 5 * 1024 * 1024;
+const DIAG_LOG_MAX_LINE_CHARS: usize = 2000;
+
+/// Sanitize one log line: strip control characters, redact personal user
+/// profile paths and truncate overly long lines.
+pub fn sanitize_log_line(line: &str) -> String {
+    let cleaned: String = line
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\t')
+        .collect();
+    let redacted = redact_user_paths(&cleaned);
+    if redacted.chars().count() > DIAG_LOG_MAX_LINE_CHARS {
+        let cut: String = redacted
+            .chars()
+            .take(DIAG_LOG_MAX_LINE_CHARS - 12)
+            .collect();
+        format!("{cut} [truncated]")
+    } else {
+        redacted
+    }
+}
+
+fn is_sensitive_log_line(low: &str) -> bool {
+    const PATTERNS: &[&str] = &[
+        "cookie=",
+        "cookie:",
+        "set-cookie",
+        "sapisid",
+        "authorization:",
+        "proxy=",
+        "password=",
+        "passwd=",
+        "secret=",
+        "token=",
+        "search_query=",
+        "bearer ",
+        "hsid=",
+        "sid=",
+        "__secure-",
+    ];
+    PATTERNS.iter().any(|p| low.contains(p))
+}
+
+/// Replace `C:\Users\<name>` and slash/JSON-escaped variants with
+/// `C:\Users\<redacted>` while preserving the surrounding separator style.
+pub fn redact_user_paths(s: &str) -> String {
+    let lower = s.to_ascii_lowercase();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < s.len() {
+        let Some(rel) = lower[i..].find("users") else {
+            out.push_str(&s[i..]);
+            break;
+        };
+        let pos = i + rel;
+        let prefix = &lower[..pos];
+        let is_user_path = prefix.ends_with("c:/")
+            || prefix.ends_with("c:\\")
+            || prefix.ends_with("c:\\\\")
+            || prefix.ends_with("/c:/")
+            || prefix.ends_with("/c:/".trim_end_matches('/'));
+        if !is_user_path {
+            let keep = pos + 5;
+            out.push_str(&s[i..keep]);
+            i = keep;
+            continue;
+        }
+        let after = pos + 5;
+        let mut sep_end = after;
+        while sep_end < bytes.len() && (bytes[sep_end] == b'/' || bytes[sep_end] == b'\\') {
+            sep_end += 1;
+        }
+        if sep_end == after {
+            let keep = pos + 5;
+            out.push_str(&s[i..keep]);
+            i = keep;
+            continue;
+        }
+        let mut user_end = sep_end;
+        while user_end < bytes.len()
+            && !matches!(
+                bytes[user_end],
+                b'/' | b'\\'
+                    | b'"'
+                    | b'\''
+                    | b' '
+                    | b'\t'
+                    | b'\r'
+                    | b'\n'
+                    | b'<'
+                    | b'>'
+                    | b')'
+                    | b']'
+                    | b','
+                    | b';'
+            )
         {
+            user_end += 1;
+        }
+        out.push_str(&s[i..sep_end]);
+        if user_end > sep_end {
+            out.push_str("<redacted>");
+        }
+        i = user_end.max(sep_end);
+    }
+    out
+}
+
+/// Whitelist sanitizer for a whitelisted current GPUI log file.
+pub fn sanitize_log_bytes(b: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(b);
+    let mut out = String::new();
+    for line in text.lines() {
+        let low = line.to_ascii_lowercase();
+        if is_sensitive_log_line(&low) {
             out.push_str("[redacted line]\n");
         } else {
-            out.push_str(line);
+            out.push_str(&sanitize_log_line(line));
             out.push('\n');
         }
     }
     out.into_bytes()
+}
+
+/// Build a diagnostics zip containing ONLY the current GPUI logger files
+/// (whitelist: `kordwin-gpui.log` + `.1`), `meta.txt` and a redacted env
+/// summary. Never walks `logs/`, never includes legacy bridge/cmp/sidecar logs,
+/// DB, cookies, credentials, proxy addresses or URL queries.
+pub fn export_diagnostics_bundle(
+    data_dir: &Path,
+    target_dir: Option<&Path>,
+    env: &DiagEnv,
+) -> Result<PathBuf> {
+    let dir = match target_dir {
+        Some(d) => d.to_path_buf(),
+        None => data_dir.join("diag-exports"),
+    };
+    std::fs::create_dir_all(&dir)?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let path = dir.join(format!("kordwin-diag-{ts}.zip"));
+    let mut zip = kordwin_core::zip::ZipWriter::new(ts);
+    let logs_dir = data_dir.join("logs");
+    let whitelist = [
+        ("logs/kordwin-gpui.log", "kordwin-gpui.log"),
+        ("logs/kordwin-gpui.log.1", "kordwin-gpui.log.1"),
+    ];
+    let mut total = 0usize;
+    for (zip_name, file_name) in whitelist {
+        let p = logs_dir.join(file_name);
+        if !p.is_file() {
+            continue;
+        }
+        let raw = match std::fs::read(&p) {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        let mut safe = sanitize_log_bytes(&raw);
+        let remaining = DIAG_MAX_BUNDLE_BYTES.saturating_sub(total + 4096);
+        if safe.len() > remaining {
+            // Keep the newest tail within the 5 MiB total bundle budget.
+            let start = safe.len().saturating_sub(remaining);
+            safe = safe[start..].to_vec();
+        }
+        total += safe.len();
+        zip.add_file(zip_name, &safe);
+    }
+    let safe_font: String = env
+        .ui_font
+        .as_deref()
+        .unwrap_or("unknown")
+        .chars()
+        .filter(|c| !c.is_control() && *c != '\n' && *c != '\r')
+        .take(80)
+        .collect();
+    let proxy_mode: String = env
+        .proxy_mode
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic())
+        .take(16)
+        .collect();
+    let meta = format!(
+        "app=kordwin\nstage={}\nversion={}\ncreated_unix={ts}\nos={}\narch={}\nui_font_family={safe_font}\ndpi_scale={:.2}\nproxy_mode={}\nlog_whitelist=kordwin-gpui.log,kordwin-gpui.log.1\n",
+        env!("APP_STAGE"),
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        env.dpi_scale,
+        if proxy_mode.is_empty() { "Unknown" } else { &proxy_mode }
+    );
+    zip.add_file("meta.txt", meta.as_bytes());
+    std::fs::write(&path, zip.finish())?;
+    log::info!(
+        "diagnostics exported files_whitelisted=2 bundle_bytes={} redacted=true",
+        total
+    );
+    Ok(path)
 }
 
 fn read_proxy_doc(data_dir: &Path, store: &Store) -> ProxyConfigDoc {
@@ -705,4 +1221,270 @@ pub fn queue_items_preview(items: &[TrackItem], limit: usize) -> Vec<QueueItem> 
             thumbnail_url: it.best_thumbnail().map(|t| t.url.clone()),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod diagnostics_tests_p9r4 {
+    use super::*;
+
+    #[test]
+    fn redacts_windows_user_paths_in_all_separator_forms() {
+        let a = redact_user_paths(r"D:\a\C:\Users\alice\AppData\Local\Kordwin\logs\x.log ok");
+        assert!(!a.contains("alice"));
+        assert!(a.contains(r"C:\Users\<redacted>\AppData"));
+        let b = redact_user_paths("file:///C:/Users/bob/Data/file.txt");
+        assert!(!b.contains("bob"));
+        assert!(b.contains("C:/Users/<redacted>/Data"));
+        let c = redact_user_paths(r#"{"p":"C:\\Users\\carol\\AppData\\Roaming"}"#);
+        assert!(!c.contains("carol"));
+        assert!(c.contains("<redacted>"));
+    }
+
+    #[test]
+    fn sanitizes_sensitive_lines_controls_and_long_lines() {
+        let raw = b"2026 INFO normal line\nCookie: SAPISID=supersecret\nAuthorization: SAPISIDHASH 1_abc\nquery https://x/?search_query=private\nlong ";
+        let mut input = raw.to_vec();
+        input.extend(std::iter::repeat_n(b'x', 5000));
+        input.push(b'\n');
+        let out = String::from_utf8(sanitize_log_bytes(&input)).unwrap();
+        assert!(out.contains("normal line"));
+        assert!(!out.contains("supersecret"));
+        assert!(!out.contains("SAPISIDHASH"));
+        assert!(!out.contains("private"));
+        assert_eq!(out.matches("[redacted line]").count(), 3);
+        assert!(out.contains("[truncated]"));
+    }
+
+    #[test]
+    fn diagnostics_bundle_is_whitelist_only_and_redacted() {
+        let base = std::env::temp_dir().join(format!(
+            "kordwin-diag-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let logs = base.join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        // Legacy logs must never be included.
+        std::fs::write(logs.join("bridge.log"), "old bridge log\n").unwrap();
+        std::fs::write(logs.join("cmp-ui.log"), "old cmp log\n").unwrap();
+        std::fs::write(logs.join("sidecar-stderr.log"), "old sidecar\n").unwrap();
+        std::fs::write(
+            logs.join("kordwin.log"),
+            "legacy line C:\\Users\\alice\\secret.txt Cookie: SAPISID=leak\n",
+        )
+        .unwrap();
+        std::fs::write(
+            logs.join("kordwin-gpui.log"),
+            "2026 INFO kordwin app start stage=P9-R4\npath=C:\\Users\\alice\\AppData\\Local\\Kordwin\nCookie: SAPISID=leak\n",
+        )
+        .unwrap();
+        std::fs::write(
+            logs.join("kordwin-gpui.log.1"),
+            "2026 INFO previous run path=C:/Users/alice/AppData\n",
+        )
+        .unwrap();
+        // Seed unrelated files that must not be bundled.
+        std::fs::write(base.join("kordwin.db"), "not-a-db").unwrap();
+        std::fs::write(base.join("proxy.config"), "{\"secret\":\"leak\"}").unwrap();
+        let out_dir = base.join("out");
+        let env = DiagEnv {
+            ui_font: Some("Microsoft YaHei UI".into()),
+            dpi_scale: 1.5,
+            proxy_mode: "Manual".into(),
+        };
+        let path = export_diagnostics_bundle(&base, Some(&out_dir), &env).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.len() <= DIAG_MAX_BUNDLE_BYTES + 64 * 1024);
+        let entries = kordwin_core::zip::read_entries(&bytes).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"logs/kordwin-gpui.log"));
+        assert!(names.contains(&"logs/kordwin-gpui.log.1"));
+        assert!(names.contains(&"meta.txt"));
+        for forbidden in [
+            "bridge.log",
+            "cmp-ui.log",
+            "sidecar-stderr.log",
+            "logs/kordwin.log",
+            "kordwin.db",
+            "proxy.config",
+        ] {
+            assert!(
+                !names.iter().any(|n| n.contains(forbidden)),
+                "forbidden entry present: {forbidden}"
+            );
+        }
+        let meta_entry = entries.iter().find(|e| e.name == "meta.txt").unwrap();
+        let meta_text = String::from_utf8_lossy(&meta_entry.data);
+        assert!(meta_text.contains("app=kordwin"));
+        assert!(meta_text.contains(&format!("stage={}", env!("APP_STAGE"))));
+        assert!(meta_text.contains(&format!("version={}", env!("CARGO_PKG_VERSION"))));
+        assert!(meta_text.contains("ui_font_family=Microsoft YaHei UI"));
+        assert!(meta_text.contains("proxy_mode=Manual"));
+        let cur = entries
+            .iter()
+            .find(|e| e.name == "logs/kordwin-gpui.log")
+            .unwrap();
+        let cur_text = String::from_utf8_lossy(&cur.data);
+        assert!(cur_text.contains("app start stage="));
+        assert!(cur_text.contains("<redacted>"));
+        assert!(!cur_text.contains("alice"));
+        assert!(!cur_text.contains("leak"));
+        let prev = entries
+            .iter()
+            .find(|e| e.name == "logs/kordwin-gpui.log.1")
+            .unwrap();
+        let prev_text = String::from_utf8_lossy(&prev.data);
+        assert!(!prev_text.contains("alice"));
+        assert!(prev_text.contains("<redacted>"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod session_tests_p9r4 {
+    use super::*;
+    use kordwin_ytm_auth::{Cookie, CookieJar};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "kordwin-session-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|t| t.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn seed_valid_cookies(dir: &Path) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|t| t.as_secs() as i64)
+            .unwrap_or(0);
+        let mut jar = CookieJar::new();
+        for (name, value) in [
+            ("SAPISID", "fresh_sap"),
+            ("SID", "fresh_sid"),
+            ("HSID", "h"),
+        ] {
+            jar.insert(Cookie {
+                name: name.into(),
+                value: value.into(),
+                domain: "music.youtube.com".into(),
+                path: "/".into(),
+                expires: Some(now + 3600),
+                secure: true,
+                http_only: true,
+            });
+        }
+        kordwin_ytm_auth::default_store(dir)
+            .unwrap()
+            .save(&jar)
+            .unwrap();
+    }
+
+    #[test]
+    fn valid_validation_exposes_active_session_and_logout_clears_client_and_store() {
+        let dir = temp_dir("logout");
+        seed_valid_cookies(&dir);
+        let svc = Services::new_with_bootstrap(dir.clone(), false).unwrap();
+        // Unvalidated cookies: LoggingIn, never exposed as active/authenticated.
+        assert_eq!(svc.session_status(), SessionStatus::LoggingIn);
+        assert!(!svc.is_logged_in());
+        assert!(!svc.active_session().is_usable());
+        let epoch = svc.session_epoch.load(Ordering::SeqCst);
+        svc.apply_validation_outcome(ValidationOutcome::Valid, epoch, "test");
+        assert_eq!(svc.session_status(), SessionStatus::Authenticated);
+        assert!(svc.is_logged_in());
+        assert!(svc.active_session().is_usable());
+        svc.logout().unwrap();
+        assert_eq!(svc.session_status(), SessionStatus::Anonymous);
+        assert!(!svc.is_logged_in());
+        assert!(!svc.active_session().is_usable());
+        let has_client = svc
+            .rt()
+            .block_on(async { svc.client.lock().await.has_session() });
+        assert!(!has_client, "logout must clear API client session");
+        let stored = kordwin_ytm_auth::default_store(&dir)
+            .unwrap()
+            .load()
+            .unwrap();
+        assert!(
+            stored.is_empty(),
+            "logout must clear persisted cookie store"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_validation_clears_invalid_login_and_marks_expired() {
+        let dir = temp_dir("invalid");
+        seed_valid_cookies(&dir);
+        let svc = Services::new_with_bootstrap(dir.clone(), false).unwrap();
+        let epoch = svc.session_epoch.load(Ordering::SeqCst);
+        svc.apply_validation_outcome(ValidationOutcome::Invalid, epoch, "test");
+        assert_eq!(svc.session_status(), SessionStatus::Expired);
+        assert!(!svc.is_logged_in());
+        assert!(!svc.active_session().is_usable());
+        assert!(svc.login_message().unwrap().contains("登录"));
+        let has_client = svc
+            .rt()
+            .block_on(async { svc.client.lock().await.has_session() });
+        assert!(!has_client);
+        let stored = kordwin_ytm_auth::default_store(&dir)
+            .unwrap()
+            .load()
+            .unwrap();
+        assert!(stored.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aborting_login_during_startup_validation_never_sticks_logging_in() {
+        let dir = temp_dir("abort");
+        let svc = Services::new_with_bootstrap(dir.clone(), false).unwrap();
+        {
+            let mut rt = svc.session.lock().unwrap();
+            rt.status = SessionStatus::LoggingIn;
+            rt.pre_login = Some((SessionStatus::LoggingIn, SessionInfo::default()));
+            rt.busy = true;
+        }
+        svc.restore_after_aborted_login("登录已取消，未保存新的登录状态", "cancelled");
+        assert_eq!(svc.session_status(), SessionStatus::Anonymous);
+        assert!(!svc.is_logged_in());
+        assert!(!svc.active_session().is_usable());
+        assert!(svc.login_message().unwrap().contains("取消"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_session_clears_stale_client_session_when_store_empty() {
+        let dir = temp_dir("refresh");
+        let svc = Services::new_with_bootstrap(dir.clone(), false).unwrap();
+        svc.rt().block_on(async {
+            svc.client
+                .lock()
+                .await
+                .set_session(ytm_api::client::Session {
+                    cookie_header: "SAPISID=stale; SID=stale".into(),
+                    sapisid: "stale".into(),
+                });
+        });
+        svc.refresh_session();
+        let has_client = svc
+            .rt()
+            .block_on(async { svc.client.lock().await.has_session() });
+        assert!(
+            !has_client,
+            "refresh_session must clear client when no usable cookies"
+        );
+        assert!(!svc.is_logged_in());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

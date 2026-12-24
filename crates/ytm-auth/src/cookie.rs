@@ -204,8 +204,86 @@ impl CookieJar {
 
     /// Remove cookies whose expiry has passed.
     pub fn prune_expired(&mut self) {
-        let now = now_secs();
+        self.remove_expired(now_secs());
+    }
+
+    /// Remove cookies whose expiry is at or before `now` (unix seconds).
+    pub fn remove_expired(&mut self, now: i64) {
         self.cookies.retain(|_, c| is_alive(c, now));
+    }
+}
+
+/// A usable signed-in YouTube Music session needs a non-empty, unexpired
+/// `SAPISID` plus at least one companion session cookie (`SID`,
+/// `__Secure-3PSID`, `__Secure-1PSID` or `HSID`). Callers should prune expired
+/// cookies first; this helper still checks expiry defensively.
+pub fn has_complete_youtube_auth(jar: &CookieJar) -> bool {
+    let now = now_secs();
+    let alive_nonempty = |name: &str| -> bool {
+        jar.get_any("music.youtube.com", name)
+            .map(|c| !c.value.trim().is_empty() && is_alive(c, now))
+            .unwrap_or(false)
+    };
+    if !alive_nonempty("SAPISID") {
+        return false;
+    }
+    ["SID", "__Secure-3PSID", "__Secure-1PSID", "HSID"]
+        .iter()
+        .any(|n| alive_nonempty(n))
+}
+
+#[cfg(test)]
+mod auth_tests_p9r4 {
+    use super::*;
+
+    fn jar_with(cookies: &[(&str, &str, Option<i64>)]) -> CookieJar {
+        let mut jar = CookieJar::new();
+        let now = now_secs();
+        for (name, value, expires) in cookies {
+            jar.insert(Cookie {
+                name: (*name).into(),
+                value: (*value).into(),
+                domain: "music.youtube.com".into(),
+                path: "/".into(),
+                expires: expires.map(|d| now + d),
+                secure: true,
+                http_only: true,
+            });
+        }
+        jar
+    }
+
+    #[test]
+    fn expired_cookies_are_pruned_and_not_complete_auth() {
+        let mut jar = jar_with(&[
+            ("SAPISID", "old", Some(-60)),
+            ("SID", "old", Some(-60)),
+            ("HSID", "old", Some(-3600)),
+        ]);
+        jar.remove_expired(now_secs());
+        assert!(jar.is_empty());
+        assert!(!has_complete_youtube_auth(&jar));
+    }
+
+    #[test]
+    fn sapisid_alone_or_zero_expiry_is_not_complete_auth() {
+        let only_sap = jar_with(&[("SAPISID", "abc", Some(3600))]);
+        assert!(!has_complete_youtube_auth(&only_sap));
+        let expired = jar_with(&[("SAPISID", "abc", Some(-5)), ("SID", "s", Some(3600))]);
+        assert!(!has_complete_youtube_auth(&expired));
+        let empty_sid = jar_with(&[("SAPISID", "abc", Some(3600)), ("SID", "  ", Some(3600))]);
+        assert!(!has_complete_youtube_auth(&empty_sid));
+    }
+
+    #[test]
+    fn fresh_sapisid_with_companion_is_complete_auth() {
+        let jar = jar_with(&[
+            ("SAPISID", "abc", Some(3600)),
+            ("__Secure-3PSID", "psid", Some(3600)),
+        ]);
+        assert!(has_complete_youtube_auth(&jar));
+        let session_cookie = jar_with(&[("SAPISID", "abc", None), ("HSID", "h", None)]);
+        assert!(has_complete_youtube_auth(&session_cookie));
     }
 }
 

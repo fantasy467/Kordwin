@@ -20,6 +20,19 @@ pub struct SessionInfo {
     pub source: &'static str,
 }
 
+impl SessionInfo {
+    /// Credentials are structurally usable for a signed request. This does NOT
+    /// mean they have been server-validated (Services owns that state machine).
+    pub fn is_usable(&self) -> bool {
+        !self.cookie_header.is_empty()
+            && self
+                .sapisid
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+    }
+}
+
 impl std::fmt::Debug for SessionInfo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SessionInfo")
@@ -125,10 +138,26 @@ pub fn load_session(data_dir: &Path) -> SessionInfo {
         }
     }
 
-    let cookie_header = jar.export_for_domain("music.youtube.com");
-    let sapisid = jar
-        .value("music.youtube.com", "SAPISID")
-        .map(|s| s.to_string());
+    // P9-R4: expired cookies never count as a login, and a lone SAPISID
+    // without a companion session cookie is treated as incomplete/unsigned.
+    jar.remove_expired(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0),
+    );
+    let complete = kordwin_ytm_auth::has_complete_youtube_auth(&jar);
+    let cookie_header = if complete {
+        jar.export_for_domain("music.youtube.com")
+    } else {
+        String::new()
+    };
+    let sapisid = if complete {
+        jar.value("music.youtube.com", "SAPISID")
+            .map(|s| s.to_string())
+    } else {
+        None
+    };
     SessionInfo {
         cookie_header,
         sapisid,
@@ -312,12 +341,23 @@ mod tests {
             secure: true,
             http_only: true,
         });
+        jar.insert(kordwin_ytm_auth::Cookie {
+            name: "SID".into(),
+            value: "sid_marker_secret".into(),
+            domain: "music.youtube.com".into(),
+            path: "/".into(),
+            expires: None,
+            secure: true,
+            http_only: true,
+        });
         let mut f = std::fs::File::create(dir.join("auth/cookies.json")).unwrap();
         f.write_all(jar.to_json().unwrap().as_bytes()).unwrap();
         let info = load_session(&dir);
-        assert_eq!(info.cookie_count, 2);
+        assert_eq!(info.cookie_count, 3);
         assert_eq!(info.sapisid.as_deref(), Some("sapisid_marker_secret"));
         assert!(info.cookie_header.contains("HSID="));
+        assert!(info.cookie_header.contains("SID="));
+        assert!(info.is_usable());
         let dbg = format!("{info:?}");
         assert!(!dbg.contains("sapisid_marker_secret"));
         assert!(!dbg.contains("hsid_marker_secret"));
@@ -332,6 +372,58 @@ mod tests {
         let info = load_session(&dir);
         assert_eq!(info.cookie_count, 0);
         assert!(info.cookie_header.is_empty());
+    }
+
+    #[test]
+    fn expired_or_incomplete_cookies_are_not_a_session() {
+        let dir = temp_plain("expired");
+        std::fs::create_dir_all(dir.join("auth")).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let mut jar = kordwin_ytm_auth::CookieJar::new();
+        jar.insert(kordwin_ytm_auth::Cookie {
+            name: "SAPISID".into(),
+            value: "expired_sapisid_marker".into(),
+            domain: "music.youtube.com".into(),
+            path: "/".into(),
+            expires: Some(now - 120),
+            secure: true,
+            http_only: true,
+        });
+        jar.insert(kordwin_ytm_auth::Cookie {
+            name: "SID".into(),
+            value: "expired_sid_marker".into(),
+            domain: "music.youtube.com".into(),
+            path: "/".into(),
+            expires: Some(now - 120),
+            secure: true,
+            http_only: true,
+        });
+        std::fs::write(dir.join("auth/cookies.json"), jar.to_json().unwrap()).unwrap();
+        let info = load_session(&dir);
+        assert_eq!(info.cookie_count, 0);
+        assert!(info.cookie_header.is_empty());
+        assert!(info.sapisid.is_none());
+        assert!(!info.is_usable());
+
+        // Fresh SAPISID alone (no SID / __Secure-3PSID / HSID) is incomplete.
+        let mut partial = kordwin_ytm_auth::CookieJar::new();
+        partial.insert(kordwin_ytm_auth::Cookie {
+            name: "SAPISID".into(),
+            value: "lonely_sapisid_marker".into(),
+            domain: "music.youtube.com".into(),
+            path: "/".into(),
+            expires: Some(now + 3600),
+            secure: true,
+            http_only: true,
+        });
+        std::fs::write(dir.join("auth/cookies.json"), partial.to_json().unwrap()).unwrap();
+        let info = load_session(&dir);
+        assert!(!info.is_usable());
+        assert!(info.cookie_header.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn temp_plain(tag: &str) -> std::path::PathBuf {

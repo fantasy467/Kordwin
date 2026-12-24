@@ -61,7 +61,7 @@ mod win {
     fn protect_dpapi(data: &[u8]) -> Result<Vec<u8>> {
         use windows_sys::Win32::Foundation::LocalFree;
         use windows_sys::Win32::Security::Cryptography::{CryptProtectData, CRYPT_INTEGER_BLOB};
-        let mut input = CRYPT_INTEGER_BLOB {
+        let input = CRYPT_INTEGER_BLOB {
             cbData: data.len() as u32,
             pbData: data.as_ptr() as *mut u8,
         };
@@ -84,14 +84,14 @@ mod win {
             return Err(last_err("CryptProtectData"));
         }
         let bytes = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec() };
-        unsafe { LocalFree(out.pbData as *mut core::ffi::c_void) };
+        let _ = unsafe { LocalFree(out.pbData as *mut core::ffi::c_void) };
         Ok(bytes)
     }
 
     fn unprotect_dpapi(data: &[u8]) -> Result<Vec<u8>> {
         use windows_sys::Win32::Foundation::LocalFree;
         use windows_sys::Win32::Security::Cryptography::{CryptUnprotectData, CRYPT_INTEGER_BLOB};
-        let mut input = CRYPT_INTEGER_BLOB {
+        let input = CRYPT_INTEGER_BLOB {
             cbData: data.len() as u32,
             pbData: data.as_ptr() as *mut u8,
         };
@@ -114,7 +114,7 @@ mod win {
             return Err(last_err("CryptUnprotectData"));
         }
         let bytes = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec() };
-        unsafe { LocalFree(out.pbData as *mut core::ffi::c_void) };
+        let _ = unsafe { LocalFree(out.pbData as *mut core::ffi::c_void) };
         Ok(bytes)
     }
 

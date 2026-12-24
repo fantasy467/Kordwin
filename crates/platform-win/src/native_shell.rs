@@ -119,7 +119,7 @@ mod win {
             vk::VK_MEDIA_PREV_TRACK,
             vk::VK_MEDIA_NEXT_TRACK,
         ] {
-            let ok = unsafe { RegisterHotKey(hwnd, vk as i32, 0, vk as u32) };
+            let ok = unsafe { RegisterHotKey(hwnd, vk as i32, 0, vk) };
             if ok == 0 {
                 return Err(anyhow!("RegisterHotKey vk={vk:#x} failed"));
             }

@@ -104,8 +104,10 @@ mod imp {
             return None;
         }
         let w: Vec<u16> = buf
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         let s = from_wide(w.as_ptr());
         Some(s.trim().to_string()).filter(|s| !s.is_empty())

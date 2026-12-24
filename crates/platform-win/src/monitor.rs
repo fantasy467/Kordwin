@@ -139,7 +139,7 @@ mod win_impl {
         let device = String::from_utf16_lossy(&mi.szDevice[..len]);
         let primary = (mi.monitorInfo.dwFlags & 1) != 0; // MONITORINFOF_PRIMARY
         Some(MonitorInfo {
-            id: id,
+            id,
             rect: mk(&mi.monitorInfo.rcMonitor),
             work: mk(&mi.monitorInfo.rcWork),
             dpi: dx,

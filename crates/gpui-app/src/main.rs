@@ -277,7 +277,11 @@ impl App {
             let b = window.bounds();
             let w: f32 = b.size.width.into();
             let h: f32 = b.size.height.into();
+            let x: f32 = b.origin.x.into();
+            let y: f32 = b.origin.y.into();
             this.svc.save_window_prefs(services::WindowPrefs {
+                x,
+                y,
                 width: w,
                 height: h,
                 maximized: window.is_maximized(),
@@ -1325,9 +1329,112 @@ impl App {
                     .child("这个列表里暂时没有可播放的歌曲"),
             );
         } else {
-            for (ix, it) in d.tracks.iter().take(100).enumerate() {
-                root = root.child(self.render_track_row(p, ix, it, &d.tracks, cx));
-            }
+            // Official GPUI virtualized list: only the visible range is laid out.
+            let tracks = d.tracks.clone();
+            let current_vid = self.snapshot.current.as_ref().map(|q| q.video_id.clone());
+            let rows: Vec<(TrackItem, Option<PathBuf>, bool)> = tracks
+                .iter()
+                .map(|it| {
+                    let url = it.best_thumbnail().map(|t| t.url.clone());
+                    let path = url
+                        .as_ref()
+                        .and_then(|u| self.covers.get(&format!("r:{u}")).cloned());
+                    let playing = current_vid
+                        .as_ref()
+                        .map(|v| it.video_id.as_deref() == Some(v.as_str()))
+                        .unwrap_or(false);
+                    (it.clone(), path, playing)
+                })
+                .collect();
+            let palette_copy = *p;
+            let weak = cx.entity().downgrade();
+            let list = uniform_list("detail-tracks", rows.len(), move |range, _window, cx| {
+                range
+                    .filter_map(|ix| {
+                        let (item, cover_path, playing) = rows.get(ix)?.clone();
+                        let title = item.title.clone();
+                        let sub = item.subtitle_text();
+                        let dur = item
+                            .duration_secs
+                            .map(|s| format!("{:02}:{:02}", s / 60, s % 60))
+                            .unwrap_or_default();
+                        let vid = item.video_id.clone();
+                        let list_owned = rows.iter().map(|(t, _, _)| t.clone()).collect::<Vec<_>>();
+                        let cover: AnyElement = if let Some(path) = cover_path {
+                            img(path)
+                                .w(px(38.))
+                                .h(px(38.))
+                                .rounded(px(8.))
+                                .object_fit(ObjectFit::Cover)
+                                .into_any_element()
+                        } else {
+                            div()
+                                .w(px(38.))
+                                .h(px(38.))
+                                .rounded(px(8.))
+                                .bg(palette_copy.hover)
+                                .border_1()
+                                .border_color(palette_copy.border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(palette_copy.muted)
+                                .text_size(px(11.))
+                                .child("封面")
+                                .into_any_element()
+                        };
+                        let p = palette_copy;
+                        let weak = weak.clone();
+                        Some(
+                            h_flex()
+                                .id(("detail-track", ix))
+                                .w_full()
+                                .h(px(52.))
+                                .px(px(8.))
+                                .gap(px(12.))
+                                .items_center()
+                                .rounded(px(8.))
+                                .when(playing, |r| r.bg(p.hover))
+                                .hover(|s| s.bg(p.hover))
+                                .cursor_pointer()
+                                .child(cover)
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .text_color(if playing { p.accent } else { p.fg })
+                                                .text_size(px(13.))
+                                                .font_weight(if playing {
+                                                    FontWeight::BOLD
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div().text_color(p.muted).text_size(px(11.)).child(sub),
+                                        ),
+                                )
+                                .child(div().text_color(p.muted).text_size(px(11.)).child(dur))
+                                .on_click(move |_, _window, cx| {
+                                    if let Some(v) = vid.as_ref() {
+                                        let _ = weak.update(cx, |this, cx| {
+                                            this.play_item_list(&list_owned, v);
+                                            cx.notify();
+                                        });
+                                    }
+                                }),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .w_full()
+            .h(px(520.));
+            let _ = cx;
+            root = root.child(list);
         }
         root.into_any_element()
     }
@@ -1747,7 +1854,15 @@ impl App {
         } else {
             0.0
         };
-        let _ = (pct, window);
+        let cur_pct = match self.progress_slider.read(cx).value() {
+            SliderValue::Single(v) => v,
+            SliderValue::Range(a, _) => a,
+        };
+        if (cur_pct - pct).abs() > 0.4 && dur > 0.0 {
+            self.progress_slider.update(cx, |st, cx| {
+                st.set_value(pct, window, cx);
+            });
+        }
         h_flex()
             .h(px(96.))
             .w_full()
@@ -2019,7 +2134,8 @@ fn run_login_helper() {
             let doc = audio_config::read_proxy_doc(&data_dir);
             let upstream = audio_config::resolve_upstream(&data_dir, &doc)?;
             let rel = relay::start(upstream).await?;
-            let store = kordwin_ytm_auth::store::default_store(&data_dir)?;
+            let store: std::sync::Arc<dyn kordwin_ytm_auth::CookieStore> =
+                std::sync::Arc::from(kordwin_ytm_auth::default_store(&data_dir)?);
             let opts = kordwin_ytm_auth::login_window::LoginOptions {
                 title: "Kordwin 登录".into(),
                 start_url: kordwin_ytm_auth::login_window::REAL_LOGIN_URL.into(),
@@ -2313,6 +2429,8 @@ fn main() {
                 svc.window_prefs()
             } else {
                 services::WindowPrefs {
+                    x: 0.0,
+                    y: 0.0,
                     width: 1280.0,
                     height: 800.0,
                     maximized: false,
@@ -2340,14 +2458,33 @@ fn main() {
             );
             Theme::global_mut(cx).font_family = ui_font.clone().into();
             let args2 = args.clone();
-            let w = prefs.width.clamp(960.0, 1600.0);
-            let h = prefs.height.clamp(640.0, 1200.0);
+            // Clamp persisted logical geometry into the primary display's usable area.
+            let (mut w, mut h, mut x, mut y) = (prefs.width, prefs.height, prefs.x, prefs.y);
+            if let Some(display) = cx.primary_display() {
+                let b = display.visible_bounds();
+                let dx: f32 = b.origin.x.into();
+                let dy: f32 = b.origin.y.into();
+                let dw: f32 = b.size.width.into();
+                let dh: f32 = b.size.height.into();
+                if dw > 0.0 && dh > 0.0 {
+                    w = w.clamp(960.0_f32.min(dw), dw.max(960.0));
+                    h = h.clamp(640.0_f32.min(dh), dh.max(640.0));
+                    x = x.clamp(dx, (dx + dw - w).max(dx));
+                    y = y.clamp(dy, (dy + dh - h).max(dy));
+                }
+            }
+            let bounds = Bounds {
+                origin: point(px(x), px(y)),
+                size: size(px(w), px(h)),
+            };
+            let wb = if prefs.maximized {
+                WindowBounds::Maximized(bounds)
+            } else {
+                WindowBounds::Windowed(bounds)
+            };
             let window = gpui_kit::open_window(
                 WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: point(px(0.), px(0.)),
-                        size: size(px(w), px(h)),
-                    })),
+                    window_bounds: Some(wb),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Kordwin".into()),
                         ..Default::default()

@@ -41,6 +41,8 @@ impl ThemePref {
 
 #[derive(Clone, Debug)]
 pub struct WindowPrefs {
+    pub x: f32,
+    pub y: f32,
     pub width: f32,
     pub height: f32,
     pub maximized: bool,
@@ -231,13 +233,15 @@ impl Services {
             .unwrap_or_default();
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
         WindowPrefs {
+            x: v["x"].as_f64().unwrap_or(0.0) as f32,
+            y: v["y"].as_f64().unwrap_or(0.0) as f32,
             width: v["width"].as_f64().unwrap_or(1280.0) as f32,
             height: v["height"].as_f64().unwrap_or(800.0) as f32,
             maximized: v["maximized"].as_bool().unwrap_or(false),
         }
     }
     pub fn save_window_prefs(&self, w: WindowPrefs) {
-        let v = serde_json::json!({"width": w.width, "height": w.height, "maximized": w.maximized});
+        let v = serde_json::json!({"x": w.x, "y": w.y, "width": w.width, "height": w.height, "maximized": w.maximized});
         let _ = self.store.set("window.geometry", &v.to_string());
     }
 
@@ -277,7 +281,7 @@ impl Services {
         Ok(())
     }
 
-    pub fn start_login_helper(&self) -> Result<()> {
+    pub fn start_login_helper(self: &Arc<Self>) -> Result<()> {
         let exe = std::env::current_exe()?;
         let mut child = std::process::Command::new(exe)
             .arg("--login-helper")
@@ -287,8 +291,11 @@ impl Services {
         let pid = child.id();
         log::info!("login helper started pid={pid}");
         // Reap on a side thread; parent never keeps WebView2 in-process.
+        let svc = self.clone();
         std::thread::spawn(move || {
             let _ = child.wait();
+            svc.refresh_session();
+            log::info!("login helper exited; session refreshed");
         });
         Ok(())
     }

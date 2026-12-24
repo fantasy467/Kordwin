@@ -398,6 +398,8 @@ pub async fn download_stream(
         let status = resp.status().as_u16();
         if status == 403 || status == 410 {
             shared.stats.http_403.fetch_add(1, Ordering::Relaxed);
+            shared.fail("forbidden");
+            log::warn!("stream http status host={host} offset={offset} status={status}");
             return Err(DownloadError::Forbidden(status));
         }
         if status == 416 {
@@ -410,6 +412,7 @@ pub async fn download_stream(
         }
         if status != 206 && status != 200 {
             shared.fail(format!("http_{status}"));
+            log::warn!("stream http status host={host} offset={offset} status={status}");
             return Err(DownloadError::Http(status));
         }
         let bytes = match resp.bytes().await {

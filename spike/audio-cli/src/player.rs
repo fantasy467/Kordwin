@@ -2,7 +2,7 @@
 //! Supports WEB_REMIX / WEB / ANDROID / IOS fallback; never logs URLs, cookies or tokens.
 
 use crate::config::SessionInfo;
-use crate::js_solver::PlayerJsSolver;
+use crate::js_solver::{extract_js_url_from_player_json, PlayerJsSolver};
 use crate::stream::{
     choose_decodable_format, decode_signature_cipher, format_candidates_summary, get_query_param,
     has_n_param, parse_player_response, rewrite_n_param, rewrite_url_param, sanitize_reason,
@@ -214,18 +214,71 @@ impl StreamResolver {
     /// Resolve one video id to a decodable AAC stream. `attempt` > 0 means 403 re-sign.
     pub async fn resolve(&mut self, video_id: &str, attempt: u32) -> Result<ResolvedStream> {
         let refresh = attempt > 0;
-        let (visitor, sts) = self.ensure_visitor_and_sts(refresh).await;
+        // Load (or on 403 refresh) the matching player JS first so its signatureTimestamp
+        // is sent to the player endpoint and signatures match the JS that solves n.
+        let preload_ok = match self
+            .js_solver
+            .ensure_loaded(&self.egress, video_id, refresh, None)
+            .await
+        {
+            Ok(meta) => {
+                log::info!(
+                    "player_js preload ok source={} player_id={} refresh={}",
+                    meta.source,
+                    meta.player_id,
+                    refresh
+                );
+                true
+            }
+            Err(e) => {
+                log::warn!(
+                    "player_js preload_failed attempt={} error={} fallback=html_sts",
+                    attempt,
+                    sanitize_reason(&e.to_string())
+                );
+                false
+            }
+        };
+        let (visitor, html_sts) = self.ensure_visitor_and_sts(refresh).await;
+        let solver_sts = self.js_solver.sts();
+        let sts = solver_sts.or(html_sts);
         log::info!(
-            "player resolve video_id={video_id} attempt={} visitor_source={} visitor_len={} sts_present={} session={}",
+            "player resolve video_id={video_id} attempt={} visitor_source={} visitor_len={} sts_source={} sts_present={} homepage_sts_present={} player_js_sts_present={} session={}",
             attempt,
             self.visitor_source,
             visitor.len(),
+            if solver_sts.is_some() { "player_js" } else if html_sts.is_some() { "youtube_html" } else { "none" },
             sts.is_some(),
+            html_sts.is_some(),
+            solver_sts.is_some(),
             self.session_summary()
         );
-        let profiles = profiles_for_choice(&self.choice);
+        let mut profiles = profiles_for_choice(&self.choice);
+        let auto = matches!(self.choice.as_str(), "auto");
+        if !auto && !profiles.iter().any(|p| p.key == "web_remix") {
+            // Explicit web/android/ios: if YouTube returns SABR-only formats with no URL,
+            // fall back to the WEB_REMIX profile (recorded in logs/report).
+            profiles.push(WEB_REMIX_PROFILE);
+        }
+        log::info!(
+            "player client_plan requested={} profiles=[{}] fallback_web_remix={}",
+            self.choice,
+            profiles.iter().map(|p| p.key).collect::<Vec<_>>().join(","),
+            !auto && profiles.iter().any(|p| p.key == "web_remix") && self.choice != "web_remix"
+        );
         let mut last_error = String::new();
         for profile in profiles {
+            if profile.key == "web_remix"
+                && self.choice != "auto"
+                && self.choice != "web_remix"
+                && !last_error.is_empty()
+            {
+                log::warn!(
+                    "client fallback requested={} fallback=web_remix reason={}",
+                    self.choice,
+                    sanitize_reason(&last_error)
+                );
+            }
             self.profiles_tried.push(profile.key);
             let endpoint_host = if profile.key == "web_remix" {
                 "music.youtube.com"
@@ -310,6 +363,7 @@ impl StreamResolver {
                     continue;
                 }
             };
+            let js_hint = extract_js_url_from_player_json(&v);
             let parsed = parse_player_response(&v);
             log::info!("player parsed client={} {}", profile.key, parsed.summary());
             log::info!(
@@ -372,10 +426,10 @@ impl StreamResolver {
             let mut n_solved = false;
             if original_has_n {
                 let raw_n = get_query_param(&raw_url, "n").unwrap_or_default();
-                let refresh_solver = attempt > 0;
+                let refresh_solver = attempt > 0 && !preload_ok;
                 match self
                     .js_solver
-                    .ensure_loaded(&self.egress, video_id, refresh_solver)
+                    .ensure_loaded(&self.egress, video_id, refresh_solver, js_hint.as_deref())
                     .await
                 {
                     Ok(meta) => match self.js_solver.solve_n(&raw_n) {

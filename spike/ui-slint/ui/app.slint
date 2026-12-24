@@ -327,7 +327,7 @@ export component KordwinWindow inherits Window {
                             width: 100%;
                             content-y <=> root.track-scroll-y;
                             vertical-stretch: 1;
-                            min-height: 220px;
+                            min-height: 0px;
                             for t in root.tracks : Rectangle {
                                 property <float> row-op: root.list-entered ? 1.0 : 0.0;
                                 animate row-op { duration: 240ms; delay: (t.index - 1) * 12ms; easing: ease-out; }

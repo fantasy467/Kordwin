@@ -27,7 +27,9 @@ pub struct PlayerJsMeta {
 pub struct PlayerJsSolver {
     cache_dir: PathBuf,
     code: Option<String>,
+    preprocessed: Option<String>,
     meta: Option<PlayerJsMeta>,
+    sts: Option<u64>,
 }
 
 impl PlayerJsSolver {
@@ -35,16 +37,22 @@ impl PlayerJsSolver {
         Self {
             cache_dir,
             code: None,
+            preprocessed: None,
             meta: None,
+            sts: None,
         }
     }
 
-    pub fn meta(&self) -> Option<&PlayerJsMeta> {
-        self.meta.as_ref()
+    pub fn sts(&self) -> Option<u64> {
+        self.sts
     }
 
     fn latest_js(&self) -> PathBuf {
         self.cache_dir.join("player_js_latest.js")
+    }
+
+    fn latest_preprocessed(&self) -> PathBuf {
+        self.cache_dir.join("player_js_latest.preprocessed.js")
     }
 
     fn latest_meta(&self) -> PathBuf {
@@ -57,8 +65,20 @@ impl PlayerJsSolver {
         egress: &Egress,
         video_id: &str,
         refresh: bool,
+        js_url_hint: Option<&str>,
     ) -> Result<PlayerJsMeta> {
         if !refresh {
+            if let (Some(code), Some(meta)) = (self.code.as_ref(), self.meta.as_ref()) {
+                if code.len() >= 50_000 {
+                    log::info!(
+                        "player_js cache=hit source=memory player_id={} bytes={} sts={} refresh=false",
+                        meta.player_id,
+                        meta.bytes,
+                        self.sts.map(|v| v.to_string()).unwrap_or_else(|| "none".into())
+                    );
+                    return Ok(meta.clone());
+                }
+            }
             if let (Ok(code), Ok(meta_raw)) = (
                 std::fs::read_to_string(self.latest_js()),
                 std::fs::read_to_string(self.latest_meta()),
@@ -66,12 +86,18 @@ impl PlayerJsSolver {
                 if code.len() >= 50_000 {
                     if let Ok(meta) = serde_json::from_str::<PlayerJsMeta>(&meta_raw) {
                         if meta.bytes == code.len() {
+                            self.sts = extract_sts_from_player_js(&code);
+                            self.preprocessed = std::fs::read_to_string(self.latest_preprocessed())
+                                .ok()
+                                .filter(|p| p.len() > 1_000);
                             self.code = Some(code);
                             self.meta = Some(meta.clone());
                             log::info!(
-                                "player_js cache=hit source=disk player_id={} bytes={} refresh=false",
+                                "player_js cache=hit source=disk player_id={} bytes={} sts={} preprocessed_cache={} refresh=false",
                                 meta.player_id,
-                                meta.bytes
+                                meta.bytes,
+                                self.sts.map(|v| v.to_string()).unwrap_or_else(|| "none".into()),
+                                self.preprocessed.as_ref().map(|p| p.len().to_string()).unwrap_or_else(|| "none".into())
                             );
                             return Ok(meta);
                         }
@@ -80,7 +106,7 @@ impl PlayerJsSolver {
             }
         }
 
-        let fetched = fetch_player_js(egress, video_id).await?;
+        let fetched = fetch_player_js(egress, video_id, js_url_hint).await?;
         let bytes = fetched.code.len();
         if bytes < 50_000 {
             return Err(anyhow!("player_js_too_small bytes={bytes}"));
@@ -96,6 +122,9 @@ impl PlayerJsSolver {
             source: fetched.source.to_string(),
         };
         let _ = std::fs::create_dir_all(&self.cache_dir);
+        let _ = std::fs::remove_file(self.latest_preprocessed());
+        self.preprocessed = None;
+        self.sts = extract_sts_from_player_js(&fetched.code);
         let mut wrote_cache = false;
         if std::fs::write(self.latest_js(), &fetched.code).is_ok() {
             if let Ok(meta_json) = serde_json::to_string(&meta) {
@@ -103,10 +132,11 @@ impl PlayerJsSolver {
             }
         }
         log::info!(
-            "player_js cache=miss source={} player_id={} bytes={} refresh={} cached_to_disk={}",
+            "player_js cache=miss source={} player_id={} bytes={} sts={} refresh={} cached_to_disk={}",
             fetched.source,
             meta.player_id,
             bytes,
+            self.sts.map(|v| v.to_string()).unwrap_or_else(|| "none".into()),
             refresh,
             wrote_cache
         );
@@ -115,20 +145,69 @@ impl PlayerJsSolver {
         Ok(meta)
     }
 
-    /// Solve one n challenge using the loaded player JS. Values are never logged.
+    /// Solve one n challenge using the loaded player JS (raw or cached preprocessed).
     pub fn solve_n(&mut self, raw_n: &str) -> Result<String> {
-        let Some(code) = self.code.as_deref() else {
+        if self.code.is_none() {
             return Err(anyhow!("player_js_not_loaded"));
-        };
+        }
         if raw_n.is_empty() {
             return Err(anyhow!("n_challenge_empty"));
         }
-        let input = json!({
-            "type": "player",
-            "player": code,
-            "requests": [{"type": "n", "challenges": [raw_n]}],
-            "output_preprocessed": false,
-        });
+        let cached_pre = self.preprocessed.clone();
+        let used_pre = cached_pre.is_some();
+        let (solved, new_pre) = match self.solve_once(raw_n, cached_pre.as_deref()) {
+            Ok(v) => v,
+            Err(e) if cached_pre.is_some() => {
+                log::warn!(
+                    "player_js preprocessed_failed error={} retry=raw",
+                    summarize_js_error(&e.to_string())
+                );
+                let _ = std::fs::remove_file(self.latest_preprocessed());
+                self.preprocessed = None;
+                let (solved, new_pre) = self.solve_once(raw_n, None)?;
+                (solved, new_pre)
+            }
+            Err(e) => return Err(e),
+        };
+        if let Some(pre) = new_pre {
+            if pre.len() > 1_000 {
+                let _ = std::fs::write(self.latest_preprocessed(), &pre);
+                self.preprocessed = Some(pre);
+            }
+        }
+        if solved.is_empty() {
+            return Err(anyhow!("solver_empty_result"));
+        }
+        if solved.starts_with("enhanced_except_") || solved.ends_with(raw_n) {
+            return Err(anyhow!("solver_rejected_result"));
+        }
+        log::info!(
+            "n_param solved=true input_len={} output_len={} preprocessed_cache={}",
+            raw_n.len(),
+            solved.len(),
+            if used_pre { "hit" } else { "miss" }
+        );
+        Ok(solved)
+    }
+
+    fn solve_once(&self, raw_n: &str, preprocessed: Option<&str>) -> Result<(String, Option<String>)> {
+        let Some(code) = self.code.as_deref() else {
+            return Err(anyhow!("player_js_not_loaded"));
+        };
+        let input = if let Some(pre) = preprocessed {
+            json!({
+                "type": "preprocessed",
+                "preprocessed_player": pre,
+                "requests": [{"type": "n", "challenges": [raw_n]}],
+            })
+        } else {
+            json!({
+                "type": "player",
+                "player": code,
+                "requests": [{"type": "n", "challenges": [raw_n]}],
+                "output_preprocessed": true,
+            })
+        };
         let input_json = serde_json::to_string(&input)?;
         let script = format!(
             "{SOLVER_LIB}\n\
@@ -192,20 +271,47 @@ JSON.stringify((() => {{\n  try {{ return {{ ok: true, data: jsc.default({input_
             .get("data")
             .and_then(|d| d.get(raw_n))
             .and_then(|x| x.as_str())
-            .ok_or_else(|| anyhow!("solver_missing_result"))?;
-        if solved.is_empty() {
-            return Err(anyhow!("solver_empty_result"));
-        }
-        if solved.starts_with("enhanced_except_") || solved.ends_with(raw_n) {
-            return Err(anyhow!("solver_rejected_result"));
-        }
-        log::info!(
-            "n_param solved=true input_len={} output_len={}",
-            raw_n.len(),
-            solved.len()
-        );
-        Ok(solved.to_string())
+            .ok_or_else(|| anyhow!("solver_missing_result"))?
+            .to_string();
+        let preprocessed = value
+            .get("preprocessed_player")
+            .and_then(|x| x.as_str())
+            .map(str::to_string);
+        Ok((solved, preprocessed))
     }
+}
+
+/// Extract the player JS `signatureTimestamp` (STS) so the player request matches the JS version.
+pub fn extract_sts_from_player_js(code: &str) -> Option<u64> {
+    for needle in ["signatureTimestamp", "sts"] {
+        let mut rest = code;
+        while let Some(pos) = rest.find(needle) {
+            let after = &rest[pos + needle.len()..];
+            let bytes = after.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b':' {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() && i - start < 8 {
+                    i += 1;
+                }
+                let digits = &after[start..i];
+                if (5..=8).contains(&digits.len()) {
+                    if let Ok(v) = digits.parse::<u64>() {
+                        return Some(v);
+                    }
+                }
+            }
+            rest = after;
+        }
+    }
+    None
 }
 
 fn summarize_js_error(raw: &str) -> String {
@@ -229,8 +335,30 @@ struct FetchedPlayerJs {
     source: &'static str,
 }
 
-async fn fetch_player_js(egress: &Egress, video_id: &str) -> Result<FetchedPlayerJs> {
+async fn fetch_player_js(
+    egress: &Egress,
+    video_id: &str,
+    js_url_hint: Option<&str>,
+) -> Result<FetchedPlayerJs> {
     let mut errors: Vec<String> = Vec::new();
+
+    // 0) Current player response may expose the JS player URL directly.
+    if let Some(raw_url) = js_url_hint {
+        if let Some((player_id, url)) = normalize_player_js_url(raw_url) {
+            match download_player_js(egress, &url).await {
+                Ok(code) => {
+                    return Ok(FetchedPlayerJs {
+                        player_id,
+                        code,
+                        source: "player_response_jsUrl",
+                    });
+                }
+                Err(e) => errors.push(format!("player_response_js_download={e}")),
+            }
+        } else {
+            errors.push("player_response_js_url_rejected".into());
+        }
+    }
 
     // 1) /iframe_api is static, small, and gives the current player hash.
     match egress.get_text("https://www.youtube.com/iframe_api").await {
@@ -408,6 +536,38 @@ fn extract_player_id_from_path(path: &str) -> Option<String> {
     }
 }
 
+/// Find a player JS URL in a player JSON response without logging it.
+pub fn extract_js_url_from_player_json(v: &Value) -> Option<String> {
+    fn walk(v: &Value, depth: usize) -> Option<String> {
+        if depth > 14 {
+            return None;
+        }
+        match v {
+            Value::Object(map) => {
+                for (k, val) in map {
+                    if let Some(s) = val.as_str() {
+                        let looks_like_js = s.contains("base.js") || s.contains("/s/player/");
+                        if looks_like_js
+                            && matches!(k.as_str(), "jsUrl" | "PLAYER_JS_URL" | "js" | "playerJsUrl")
+                        {
+                            return Some(s.to_string());
+                        }
+                    }
+                }
+                for val in map.values() {
+                    if let Some(found) = walk(val, depth + 1) {
+                        return Some(found);
+                    }
+                }
+                None
+            }
+            Value::Array(arr) => arr.iter().find_map(|x| walk(x, depth + 1)),
+            _ => None,
+        }
+    }
+    walk(v, 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -468,5 +628,16 @@ mod tests {
         assert!(norm.starts_with("https://www.youtube.com/s/player/0123abcd/"));
         assert!(normalize_player_js_url("https://evil.test/s/player/abcd1234/base.js").is_none());
         assert!(normalize_player_js_url("javascript:alert(1)").is_none());
+        let player_json = serde_json::json!({
+            "streamingData": {"adaptiveFormats": []},
+            "assets": {"js": "/s/player/cafebabe/player_ias.vflset/en_US/base.js"}
+        });
+        assert_eq!(
+            extract_js_url_from_player_json(&player_json).as_deref(),
+            Some("/s/player/cafebabe/player_ias.vflset/en_US/base.js")
+        );
+        assert_eq!(extract_sts_from_player_js("x={signatureTimestamp: 20518};"), Some(20518));
+        assert_eq!(extract_sts_from_player_js("a=b;sts: 20391, c=1"), Some(20391));
+        assert_eq!(extract_sts_from_player_js("sts: notanumber; status: 12345"), None);
     }
 }

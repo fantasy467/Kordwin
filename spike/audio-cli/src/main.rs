@@ -196,11 +196,9 @@ async fn run(args: Args) -> Result<()> {
         ..Default::default()
     };
     let mut quit = false;
-    let deadline = if args.duration_secs > 0.0 {
-        Some(Instant::now() + Duration::from_secs_f64(args.duration_secs))
-    } else {
-        None
-    };
+    // Playback duration budget starts once a stream is resolved/selected, so
+    // JS player fetching/solving time does not consume the decode window.
+    let mut deadline: Option<Instant> = None;
     let mut idx = 0usize;
     while idx < ids.len() && !quit {
         let video_id = &ids[idx];
@@ -214,12 +212,6 @@ async fn run(args: Args) -> Result<()> {
         let mut last_itag = 0u64;
 
         'track: loop {
-            if let Some(dl) = deadline {
-                if Instant::now() >= dl {
-                    quit = true;
-                    break 'track;
-                }
-            }
             let stream = match resolver.resolve(video_id, attempt).await {
                 Ok(s) => s,
                 Err(e) => {
@@ -349,6 +341,9 @@ async fn run(args: Args) -> Result<()> {
                 break 'track;
             }
 
+            if args.duration_secs > 0.0 && deadline.is_none() {
+                deadline = Some(Instant::now() + Duration::from_secs_f64(args.duration_secs));
+            }
             let ctl = Arc::new(PlaybackCtl::default());
             last_ctl = Some(ctl.clone());
             let reader = StreamReader::new(shared.clone(), bps);
@@ -438,6 +433,9 @@ async fn run(args: Args) -> Result<()> {
             break 'track;
         }
 
+        if !track_ok && track_err.is_none() {
+            track_err = Some(if quit { "duration_deadline_before_playback".into() } else { "unknown_track_failure".into() });
+        }
         let decoded_frames = last_ctl
             .as_ref()
             .map(|c| c.decoded_frames.load(Ordering::Relaxed))

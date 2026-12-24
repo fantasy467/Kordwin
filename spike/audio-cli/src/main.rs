@@ -355,8 +355,12 @@ async fn run(args: Args) -> Result<()> {
                 break 'track;
             }
 
-            if args.duration_secs > 0.0 && deadline.is_none() {
-                deadline = Some(Instant::now() + Duration::from_secs_f64(args.duration_secs));
+            // Before the decoder reports started (container probe may wait for the full
+            // MP4 tail/moov download), allow a 30s pre-start grace; the requested decode
+            // duration clock starts at PlaybackCtl.started so "decode 5s" is full 5s.
+            let mut decode_deadline_armed = false;
+            if args.duration_secs > 0.0 {
+                deadline = Some(Instant::now() + Duration::from_secs_f64(args.duration_secs + 30.0));
             }
             let ctl = Arc::new(PlaybackCtl::default());
             last_ctl = Some(ctl.clone());
@@ -366,6 +370,12 @@ async fn run(args: Args) -> Result<()> {
 
             let mut this_track_quit = false;
             loop {
+                if args.duration_secs > 0.0 && !decode_deadline_armed {
+                    if let Some(started) = *ctl.started.lock().unwrap() {
+                        deadline = Some(started + Duration::from_secs_f64(args.duration_secs));
+                        decode_deadline_armed = true;
+                    }
+                }
                 if ctl.finished.load(Ordering::SeqCst) {
                     break;
                 }

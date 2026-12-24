@@ -493,6 +493,36 @@ impl Services {
         })
     }
 
+    pub fn update_egress(&self) -> Arc<Egress> {
+        self.rt()
+            .block_on(async { self.egress.lock().await.clone() })
+    }
+
+    pub fn check_update(
+        &self,
+        feed_url: &str,
+        pubkey_hex: &str,
+    ) -> std::result::Result<crate::update::UpdateCheckOutcome, crate::update::UpdateFailure> {
+        let eg = self.update_egress();
+        self.rt()
+            .block_on(crate::update::check_update_feed_with_key(
+                &eg,
+                feed_url,
+                pubkey_hex,
+                env!("CARGO_PKG_VERSION"),
+            ))
+    }
+
+    pub fn download_update(
+        &self,
+        manifest: &kordwin_core::update::UpdateManifest,
+    ) -> std::result::Result<PathBuf, crate::update::UpdateFailure> {
+        let eg = self.update_egress();
+        let out = self.data_dir.join("updates");
+        self.rt()
+            .block_on(crate::update::download_update_to(&eg, manifest, &out))
+    }
+
     pub fn test_connection(&self) -> String {
         let egress = self.egress.clone();
         self.rt().block_on(async {

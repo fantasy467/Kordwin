@@ -965,6 +965,26 @@ impl PlatformWindow for WindowsWindow {
         unsafe { ShowWindowAsync(self.inner.hwnd, SW_MINIMIZE).ok().log_err() };
     }
 
+    fn hide_window(&self) {
+        unsafe { ShowWindowAsync(self.inner.hwnd, SW_HIDE).ok().log_err() };
+    }
+
+    fn show_window(&self) {
+        unsafe { ShowWindowAsync(self.inner.hwnd, SW_SHOW).ok().log_err() };
+        self.activate();
+    }
+
+    fn is_window_visible(&self) -> bool {
+        unsafe { IsWindowVisible(self.inner.hwnd).as_bool() }
+    }
+
+    fn set_test_scale_override(&self, scale: f32) {
+        let scale = scale.clamp(1.0, 3.0);
+        let logical = self.state.logical_size.get();
+        self.state.scale_factor.set(scale);
+        self.resize(logical);
+    }
+
     fn zoom(&self) {
         unsafe {
             if IsWindowVisible(self.inner.hwnd).as_bool() {

@@ -1,0 +1,14 @@
+Kordwin License and Third-Party Notices
+========================================
+
+Kordwin application code is licensed under the MIT License.
+
+Third-party components included in or linked into kordwin.exe:
+- GPUI / GPUI Kit / GPUI Component (Zed Industries and contributors): Apache License 2.0
+- QuickJS via rquickjs (Fabrice Bellard / contributors; rquickjs contributors): MIT License
+- yt-dlp-ejs solver bundle (yt-dlp contributors): Unlicense / MIT / ISC; see yt_solver_NOTICE.txt and yt_solver_UNLICENSE.txt
+- Symphonia audio decoding (Symphonia contributors): MPL-2.0 / Apache-2.0 / MIT
+- AccessKit accessibility (AccessKit contributors): MIT / Apache-2.0
+- Rust crates in dependency tree: Apache-2.0 / MIT / BSD-style licenses only; no GPL/AGPL components are included.
+
+This is an unofficial third-party desktop client and is not affiliated with or endorsed by YouTube or Google.

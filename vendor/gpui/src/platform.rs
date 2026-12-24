@@ -1345,6 +1345,14 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_title(&mut self, title: &str);
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance);
     fn minimize(&self);
+    /// Kordwin P9-R3 patch: hide/show the native window for close-to-tray.
+    fn hide_window(&self) {}
+    fn show_window(&self) {}
+    fn is_window_visible(&self) -> bool {
+        true
+    }
+    /// Kordwin P9-R3 test-only DPI scale override (keeps logical viewport).
+    fn set_test_scale_override(&self, _scale: f32) {}
     fn zoom(&self);
     fn toggle_fullscreen(&self);
     fn is_fullscreen(&self) -> bool;

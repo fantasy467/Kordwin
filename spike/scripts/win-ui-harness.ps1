@@ -171,7 +171,8 @@ function Capture-AppScreenshot {
         [Parameter(Mandatory=$true)][string]$ArgumentLine,
         [Parameter(Mandatory=$true)][string]$OutPath,
         [int]$WaitWindowMs = 15000,
-        [int]$SettleMs = 2500
+        [int]$SettleMs = 2500,
+        [switch]$SkipResize
     )
     $outDir = [System.IO.Path]::GetDirectoryName($OutPath)
     $outStem = [System.IO.Path]::GetFileNameWithoutExtension($OutPath)
@@ -202,9 +203,11 @@ function Capture-AppScreenshot {
     }
     $lines += "CAPTURE_WINDOW found_ms=$($sw.ElapsedMilliseconds) handle=$h visible=$([WinShot]::IsWindowVisible($h))"
     Start-Sleep -Milliseconds 1200
-    [WinShot]::ShowWindow($h, 5) | Out-Null
-    [WinShot]::SetWindowPos($h, [IntPtr]::Zero, 0, 0, 1280, 800, 0x0040) | Out-Null
-    [WinShot]::SetForegroundWindow($h) | Out-Null
+    if (-not $SkipResize) {
+        [WinShot]::ShowWindow($h, 5) | Out-Null
+        [WinShot]::SetWindowPos($h, [IntPtr]::Zero, 0, 0, 1280, 800, 0x0040) | Out-Null
+        [WinShot]::SetForegroundWindow($h) | Out-Null
+    }
     Start-Sleep -Milliseconds $SettleMs
     $rect = New-Object -TypeName "WinShot+RECT"
     [WinShot]::GetWindowRect($h, [ref]$rect) | Out-Null

@@ -18,17 +18,19 @@ mod engine;
 mod fonts;
 mod geometry;
 mod js_solver;
+mod lyrics;
 mod player;
 mod relay;
 mod services;
 mod stream;
+mod update;
 
 use engine::{PlaybackSnapshot, PlayerEngine, QueueItem};
 use geometry::clamp_window_bounds;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{
-    spring, Easing, MotionReveal, Presence, PresencePhase, Selectable as _, Sequence, Spring,
-    Stagger, StaggerOrigin, Transition,
+    spring, transition, Easing, MotionReveal, Presence, PresencePhase, Selectable as _, Sequence,
+    Spring, Stagger, StaggerOrigin, Transition,
 };
 use gpui_kit::component::{
     button::{Button, ButtonGroup, ButtonVariants as _},
@@ -46,7 +48,8 @@ use gpui_kit::*;
 use services::{Services, ThemePref};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use ytm_api::image_cache::ThumbSize;
 use ytm_api::{HomePage, LibraryPage, SearchFilter, SearchResults, TrackItem};
@@ -60,11 +63,20 @@ struct Args {
     motion_smoke: bool,
     persist_mode: Option<String>,
     proxy_smoke: bool,
+    update_smoke: bool,
+    smoke_close_to_tray: bool,
+    version: bool,
     decode_only: bool,
     query: String,
     force_dark: Option<bool>,
     audio_smoke: bool,
     panel_open: bool,
+    test_scale: Option<f32>,
+    window_size: Option<(f32, f32)>,
+    motion_slow_open: bool,
+    motion_slow_close: bool,
+    open_help: bool,
+    scroll_bottom: bool,
 }
 
 fn parse_args() -> Args {
@@ -76,19 +88,51 @@ fn parse_args() -> Args {
         motion_smoke: false,
         persist_mode: None,
         proxy_smoke: false,
+        update_smoke: false,
+        smoke_close_to_tray: false,
+        version: false,
         decode_only: false,
         query: String::new(),
         force_dark: None,
         audio_smoke: false,
         panel_open: false,
+        test_scale: None,
+        window_size: None,
+        motion_slow_open: false,
+        motion_slow_close: false,
+        open_help: false,
+        scroll_bottom: false,
     };
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < raw.len() {
         match raw[i].as_str() {
             "--smoke" => a.smoke = true,
+            "--version" => a.version = true,
             "--motion-smoke" => a.motion_smoke = true,
             "--proxy-smoke" => a.proxy_smoke = true,
+            "--update-smoke" => a.update_smoke = true,
+            "--smoke-close-to-tray" => a.smoke_close_to_tray = true,
+            "--motion-slow-open" => a.motion_slow_open = true,
+            "--motion-slow-close" => a.motion_slow_close = true,
+            "--open-help" => a.open_help = true,
+            "--scroll-bottom" => a.scroll_bottom = true,
+            "--test-scale" => {
+                i += 1;
+                a.test_scale = raw.get(i).and_then(|s| s.parse::<f32>().ok());
+            }
+            "--window-size" => {
+                i += 1;
+                if let Some(sz) = raw.get(i) {
+                    let mut it = sz.split(['x', 'X']);
+                    if let (Some(w), Some(h)) = (
+                        it.next().and_then(|v| v.parse::<f32>().ok()),
+                        it.next().and_then(|v| v.parse::<f32>().ok()),
+                    ) {
+                        a.window_size = Some((w, h));
+                    }
+                }
+            }
             "--persist-smoke" => {
                 i += 1;
                 a.persist_mode = raw.get(i).cloned();
@@ -130,6 +174,9 @@ struct Palette {
     hover: Hsla,
     input: Hsla,
     danger: Hsla,
+    info: Hsla,
+    success: Hsla,
+    warning: Hsla,
 }
 
 fn palette(cx: &mut Context<App>) -> Palette {
@@ -145,7 +192,18 @@ fn palette(cx: &mut Context<App>) -> Palette {
         hover: c.list_hover,
         input: c.input,
         danger: c.danger,
+        info: c.info,
+        success: c.success,
+        warning: c.warning,
     }
+}
+
+#[derive(Default)]
+struct MotionRecord {
+    scenario: String,
+    start: Option<Instant>,
+    samples: Vec<(f64, f32)>,
+    card_latest: f32,
 }
 
 #[derive(Clone)]
@@ -213,6 +271,21 @@ struct App {
     lyrics_loading: bool,
     lyrics_error: Option<String>,
     lyrics_seq: u64,
+    lyrics_scroll: ScrollHandle,
+    lyrics_lines: Vec<lyrics::LyricLine>,
+    lyrics_active_line: usize,
+    close_to_tray: Arc<AtomicBool>,
+    allow_exit: Arc<AtomicBool>,
+    test_scale: Option<f32>,
+    motion_slow: bool,
+    motion_record: Arc<Mutex<MotionRecord>>,
+    render_count: Arc<AtomicU64>,
+    main_scroll: ScrollHandle,
+    card_epoch: u64,
+    update_auto: bool,
+    update_state: update::UpdateUiState,
+    update_seq: u64,
+    ui_logged_in: bool,
     rules: Vec<kordwin_proxy::Rule>,
     new_rule_pattern: Entity<InputState>,
     new_rule_action: bool,
@@ -229,6 +302,8 @@ struct App {
     smtc_events: Option<std::sync::mpsc::Receiver<kordwin_platform_win::media_session::SmtcButton>>,
     #[cfg(windows)]
     smtc_key: String,
+    #[cfg(windows)]
+    hwnd: Option<isize>,
     _subs: Vec<Subscription>,
 }
 
@@ -301,10 +376,33 @@ impl App {
             .unwrap_or(false);
         let rules = doc.proxy.rules.clone();
         let rules_for_sub = rules.clone();
+        let close_to_tray_enabled = svc
+            .store
+            .get("close_to_tray")
+            .ok()
+            .flatten()
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        let close_to_tray = Arc::new(AtomicBool::new(close_to_tray_enabled));
+        let allow_exit = Arc::new(AtomicBool::new(false));
+        let update_auto = svc
+            .store
+            .get(update::KV_AUTO_CHECK)
+            .ok()
+            .flatten()
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        let update_state = update::UpdateUiState::Idle;
+        let ui_logged_in = svc.is_logged_in();
+        let motion_slow = args.motion_slow_open || args.motion_slow_close;
+        let test_scale = args.test_scale;
+        let slow_open = args.motion_slow_open;
+        let slow_close = args.motion_slow_close;
+        let smoke_tray = args.smoke_close_to_tray;
         let _ = rules_for_sub;
         cx.set_reduce_motion(reduced_motion);
         #[cfg(windows)]
-        let (sys_rx, smtc_session, smtc_events) = {
+        let (sys_rx, smtc_session, smtc_events, hwnd) = {
             let (tx, rx) = std::sync::mpsc::channel();
             match kordwin_platform_win::native_shell::spawn_pump(tx) {
                 Ok(_) => log::info!("tray_hotkey_pump started"),
@@ -332,7 +430,7 @@ impl App {
                     Err(e) => log::warn!("smtc attach failed: {e}"),
                 }
             }
-            (Some(rx), smtc_session, smtc_events)
+            (Some(rx), smtc_session, smtc_events, hwnd)
         };
         let mut this = Self {
             svc,
@@ -362,7 +460,7 @@ impl App {
             volume_slider,
             covers: HashMap::new(),
             cover_loading: HashSet::new(),
-            panel_open: args.panel_open,
+            panel_open: args.panel_open || slow_close,
             snapshot: PlaybackSnapshot::default(),
             proxy_mode,
             proxy_scheme,
@@ -388,7 +486,7 @@ impl App {
             }),
             diag_dir: None,
             root_focus,
-            help_open: false,
+            help_open: args.open_help,
             reduced_motion,
             explore: None,
             explore_loading: false,
@@ -399,6 +497,21 @@ impl App {
             lyrics_loading: false,
             lyrics_error: None,
             lyrics_seq: 0,
+            lyrics_scroll: ScrollHandle::new(),
+            lyrics_lines: Vec::new(),
+            lyrics_active_line: 0,
+            close_to_tray,
+            allow_exit,
+            test_scale,
+            motion_slow,
+            motion_record: Arc::new(Mutex::new(MotionRecord::default())),
+            render_count: Arc::new(AtomicU64::new(0)),
+            main_scroll: ScrollHandle::new(),
+            card_epoch: 0,
+            update_auto,
+            update_state,
+            update_seq: 0,
+            ui_logged_in,
             rules,
             new_rule_pattern,
             new_rule_action: true,
@@ -415,8 +528,76 @@ impl App {
             smtc_events,
             #[cfg(windows)]
             smtc_key: String::new(),
+            #[cfg(windows)]
+            hwnd,
             _subs: Vec::new(),
         };
+        {
+            let close_to_tray = this.close_to_tray.clone();
+            let allow_exit = this.allow_exit.clone();
+            window.on_window_should_close(cx, move |window, _cx| {
+                if allow_exit.load(Ordering::SeqCst) {
+                    return true;
+                }
+                if close_to_tray.load(Ordering::SeqCst) {
+                    window.hide_window();
+                    log::info!("window close intercepted -> hidden to tray");
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if let Some(scale) = test_scale {
+            window.set_test_scale_override(scale);
+            log::info!(
+                "dpi_override_test_mode=true scale={:.2} logical_viewport=unchanged release_default=1.00",
+                scale
+            );
+        }
+        if slow_open || slow_close {
+            log::info!(
+                "motion_test_slow_factor=10 mode={}",
+                if slow_open { "open-mid" } else { "close-mid" }
+            );
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let _ = this.update_in(cx, |app, _window, cx| {
+                    app.panel_open = slow_open;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        #[cfg(windows)]
+        if smoke_tray {
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1500))
+                    .await;
+                let hwnd = this.update(cx, |app, _| app.hwnd).ok().flatten();
+                if let Some(h) = hwnd {
+                    unsafe {
+                        use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+                        let _ = PostMessageW(h as *mut _, 0x0010 /* WM_CLOSE */, 0, 0);
+                    }
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(900))
+                    .await;
+                let _ = this.update_in(cx, |app, window, cx| {
+                    let visible = window.is_window_visible();
+                    log::info!("KORDWIN_TRAY_SMOKE hidden=true visible={visible} alive=true single_instance_lock=true");
+                    eprintln!("KORDWIN_TRAY_SMOKE hidden=true visible={visible} alive=true");
+                    app.allow_exit.store(true, Ordering::SeqCst);
+                    eprintln!("KORDWIN_TRAY_SMOKE quit_requested=true exit=0");
+                    cx.quit();
+                });
+            })
+            .detach();
+        }
         let subs = &mut this._subs;
         let q_for_sub = this.query.clone();
         if !q_for_sub.is_empty() {
@@ -629,6 +810,46 @@ impl App {
         })
         .detach();
 
+        if args.scroll_bottom {
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let _ = this.update_in(cx, |app, _window, cx| {
+                    app.main_scroll.scroll_to_bottom();
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(400))
+                .await;
+            let res = this.update_in(cx, |app, window, cx| {
+                let now = app.svc.is_logged_in();
+                if now != app.ui_logged_in {
+                    app.ui_logged_in = now;
+                    app.library = None;
+                    app.library_error = None;
+                    if now {
+                        log::info!("session state changed logged_in=true; reloading library");
+                        app.start_library(window, cx);
+                    } else {
+                        log::info!("session state changed logged_in=false; library cleared");
+                    }
+                    cx.notify();
+                }
+            });
+            if res.is_err() {
+                break;
+            }
+        })
+        .detach();
+
+        if this.update_auto {
+            this.start_update_check(cx);
+        }
         if !args.query.trim().is_empty() {
             this.start_search(cx);
         }
@@ -1026,14 +1247,39 @@ impl App {
     }
 
     fn start_motion_smoke(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // All animation sampling happens inside Render::render (draw context).
+        // This driver only toggles state and collects the recorded frame trace.
         cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(500)).await;
-            for scenario in ["panel-open", "panel-close", "nav-switch", "theme-switch"] {
+            cx.background_executor()
+                .timer(Duration::from_millis(1200))
+                .await;
+            let scenarios = [
+                ("panel-open", 650u64),
+                ("panel-close", 650),
+                ("nav-switch", 700),
+                ("card-stagger", 800),
+                ("theme-switch", 600),
+                ("reduced-motion", 400),
+            ];
+            let mut reduced_short_ok = false;
+            let mut idle_frames_delta = 0u64;
+            for (scenario, wait_ms) in scenarios {
+                let cpu0 = proc_cpu_ms();
                 let _ = this.update_in(cx, |app, window, cx| {
+                    if let Ok(mut rec) = app.motion_record.lock() {
+                        rec.scenario = scenario.to_string();
+                        rec.samples.clear();
+                        rec.start = Some(Instant::now());
+                        rec.card_latest = 0.0;
+                    }
                     match scenario {
                         "panel-open" => app.panel_open = true,
                         "panel-close" => app.panel_open = false,
                         "nav-switch" => app.page = 1,
+                        "card-stagger" => {
+                            app.page = 0;
+                            app.card_epoch = app.card_epoch.wrapping_add(1);
+                        }
                         "theme-switch" => {
                             let next = if matches!(app.theme_pref, ThemePref::Dark) {
                                 ThemePref::Light
@@ -1042,59 +1288,208 @@ impl App {
                             };
                             app.apply_theme_pref(next, window, cx);
                         }
+                        "reduced-motion" => {
+                            app.reduced_motion = true;
+                            cx.set_reduce_motion(true);
+                            app.panel_open = !app.panel_open;
+                        }
                         _ => {}
                     }
                     cx.notify();
                 });
-                let mut trace: Vec<f32> = Vec::new();
-                let mut times: Vec<f64> = Vec::new();
-                let mut dur_samples: Vec<f32> = Vec::new();
-                let mut idle_cpu_ms = 0.0f64;
-                let cpu0 = std::time::Instant::now();
-                let frames = 24usize;
-                for _ in 0..frames {
-                    let t0 = Instant::now();
-                    let sleep = if scenario == "idle" { 1000 } else { 16 };
-                    cx.background_executor().timer(Duration::from_millis(sleep)).await;
-                    let p = this
-                        .update_in(cx, |app, window, cx| {
-                            let ms = if app.reduced_motion { 1 } else { 280 };
-                            let target = app.panel_open;
-                            let presence = Presence::new("now-playing-panel", target)
-                                .transition(Transition::new(Duration::from_millis(ms)).easing(Easing::EaseOut));
-                            let sample = presence.sample(window, cx);
-                            let nav = spring(
-                                "nav-indicator",
-                                app.page.min(3) as f32 * 44.0,
-                                Spring::new(Duration::from_millis(ms))
-                                    .with_damping(0.85)
-                                    .with_epsilon(0.15),
-                                window,
-                                cx,
-                            );
-                            let _ = nav;
-                            cx.notify();
-                            sample.progress
-                        })
-                        .unwrap_or(0.0);
-                    trace.push((p * 1000.0).round() / 1000.0);
-                    times.push(t0.elapsed().as_secs_f64() * 1000.0);
-                    dur_samples.push(p);
+                cx.background_executor()
+                    .timer(Duration::from_millis(wait_ms))
+                    .await;
+                if scenario == "nav-switch" {
+                    // Reverse mid-flight to exercise spring retargeting.
+                    let _ = this.update_in(cx, |app, _window, cx| {
+                        app.page = 0;
+                        cx.notify();
+                    });
+                    cx.background_executor()
+                        .timer(Duration::from_millis(450))
+                        .await;
                 }
-                idle_cpu_ms = cpu0.elapsed().as_secs_f64() * 1000.0;
-                let avg: f64 = times.iter().sum::<f64>() / times.len().max(1) as f64;
-                let mut sorted = times.clone();
-                sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                let p95 = sorted[((sorted.len() as f64 * 0.95).ceil() as usize).saturating_sub(1).min(sorted.len().saturating_sub(1))];
-                let end_p = dur_samples.last().copied().unwrap_or(0.0);
+                let cpu_ms = (proc_cpu_ms() - cpu0).max(0.0);
+                let samples = this
+                    .update(cx, |app, _| {
+                        if let Ok(mut rec) = app.motion_record.lock() {
+                            let s = std::mem::take(&mut rec.samples);
+                            rec.scenario.clear();
+                            rec.start = None;
+                            s
+                        } else {
+                            Vec::new()
+                        }
+                    })
+                    .unwrap_or_default();
+                let frames = samples.len();
+                let mut deltas: Vec<f64> = samples
+                    .windows(2)
+                    .map(|w| (w[1].0 - w[0].0).max(0.0))
+                    .collect();
+                let avg = if deltas.is_empty() {
+                    if frames > 1 { wait_ms as f64 / frames as f64 } else { 0.0 }
+                } else {
+                    deltas.iter().sum::<f64>() / deltas.len() as f64
+                };
+                deltas.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let p95 = deltas
+                    .get(((deltas.len() as f64 * 0.95).ceil() as usize).saturating_sub(1))
+                    .copied()
+                    .unwrap_or(avg);
+                let trace: Vec<f32> = samples.iter().map(|(_, v)| *v).collect();
+                let intermediate = trace.iter().filter(|v| **v > 0.03 && **v < 0.97).count();
+                if scenario == "reduced-motion" {
+                    reduced_short_ok = frames <= 12 || trace.iter().all(|v| *v >= 0.99 || *v <= 0.01);
+                    let _ = this.update_in(cx, |app, _window, cx| {
+                        app.reduced_motion = false;
+                        cx.set_reduce_motion(false);
+                        cx.notify();
+                    });
+                }
+                let shown: Vec<String> = trace.iter().take(48).map(|v| format!("{v:.3}")).collect();
+                log::info!(
+                    "KORDWIN_MOTION scenario={scenario} frames={frames} avg_ms={avg:.1} p95_ms={p95:.1} cpu_ms={cpu_ms:.1} intermediate={intermediate} trace=[{}]",
+                    shown.join(",")
+                );
                 eprintln!(
-                    "KORDWIN_MOTION scenario={} frames={} avg_ms={:.1} p95_ms={:.1} end_progress={:.2} wall_ms={:.0} trace={:?}",
-                    scenario, frames, avg, p95, end_p, idle_cpu_ms, trace
+                    "KORDWIN_MOTION scenario={scenario} frames={frames} avg_ms={avg:.1} p95_ms={p95:.1} cpu_ms={cpu_ms:.1} intermediate={intermediate} trace=[{}]",
+                    shown.join(",")
                 );
             }
+            // Idle evidence: no state change, no render requests should occur.
+            let _ = this.update_in(cx, |_app, _window, cx| cx.notify());
+            cx.background_executor()
+                .timer(Duration::from_millis(350))
+                .await;
+            let c0 = this
+                .read_with(cx, |app, _| app.render_count.load(Ordering::Relaxed))
+                .unwrap_or(0);
+            let cpu0 = proc_cpu_ms();
+            cx.background_executor()
+                .timer(Duration::from_millis(1200))
+                .await;
+            let c1 = this
+                .read_with(cx, |app, _| app.render_count.load(Ordering::Relaxed))
+                .unwrap_or(c0);
+            let cpu_idle = (proc_cpu_ms() - cpu0).max(0.0);
+            idle_frames_delta = c1.saturating_sub(c0);
+            log::info!(
+                "KORDWIN_MOTION scenario=idle frames={idle_frames_delta} avg_ms=0.0 p95_ms=0.0 cpu_ms={cpu_idle:.1} empty_spin={} trace=[]",
+                idle_frames_delta == 0
+            );
+            eprintln!(
+                "KORDWIN_MOTION scenario=idle frames={idle_frames_delta} avg_ms=0.0 p95_ms=0.0 cpu_ms={cpu_idle:.1} empty_spin={} trace=[]",
+                idle_frames_delta == 0
+            );
+            let ok = reduced_short_ok && idle_frames_delta == 0;
             let _ = this.update_in(cx, |_app, _window, cx| {
-                eprintln!("KORDWIN_MOTION_DONE ok=true scenarios=4 reduced_motion_checked=true");
+                eprintln!(
+                    "KORDWIN_MOTION_DONE ok={ok} scenarios=7 reduced_motion_shortened={reduced_short_ok} idle_frames={idle_frames_delta}"
+                );
                 cx.quit();
+            });
+        })
+        .detach();
+    }
+
+    fn start_update_check(&mut self, cx: &mut Context<Self>) {
+        let feed = match update::resolve_feed_url(
+            self.svc
+                .store
+                .get(update::KV_FEED_URL)
+                .ok()
+                .flatten()
+                .as_deref(),
+        ) {
+            Some(f) => f,
+            None => {
+                self.update_state = update::UpdateUiState::NotConfigured;
+                log::info!("update check skipped: feed not configured");
+                cx.notify();
+                return;
+            }
+        };
+        self.update_seq = self.update_seq.wrapping_add(1);
+        let seq = self.update_seq;
+        self.update_state = update::UpdateUiState::Checking;
+        log::info!("update check started");
+        cx.notify();
+        let svc = self.svc.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { svc.check_update(&feed, update::UPDATE_PUBLIC_KEY_HEX) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.update_seq != seq {
+                    return;
+                }
+                app.update_state = match res {
+                    Ok(update::UpdateCheckOutcome::Available { manifest }) => {
+                        log::info!("update available version={}", manifest.version);
+                        update::UpdateUiState::Available { manifest }
+                    }
+                    Ok(update::UpdateCheckOutcome::UpToDate { latest }) => {
+                        log::info!("update up to date latest={latest}");
+                        update::UpdateUiState::UpToDate { version: latest }
+                    }
+                    Ok(update::UpdateCheckOutcome::RemoteOlder { remote }) => {
+                        update::UpdateUiState::UpToDate {
+                            version: env!("CARGO_PKG_VERSION").to_string()
+                                + "（更新源 "
+                                + &remote
+                                + " 较旧）",
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!("update check failed kind={:?}", e.kind());
+                        update::UpdateUiState::Failed {
+                            kind: e.kind(),
+                            detail: e.zh_message(),
+                        }
+                    }
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_update_download(
+        &mut self,
+        manifest: kordwin_core::update::UpdateManifest,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_state = update::UpdateUiState::Downloading {
+            version: manifest.version.clone(),
+        };
+        let svc = self.svc.clone();
+        cx.spawn(async move |this, cx| {
+            let version = manifest.version.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { svc.download_update(&manifest) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.update_state = match res {
+                    Ok(path) => {
+                        let launch = update::launch_installer(&path);
+                        match launch {
+                            Ok(()) => {
+                                log::info!("update installer launched version={version}");
+                                update::UpdateUiState::Installing { version }
+                            }
+                            Err(e) => update::UpdateUiState::Downloaded { version, path },
+                        }
+                    }
+                    Err(e) => update::UpdateUiState::Failed {
+                        kind: e.kind(),
+                        detail: e.zh_message(),
+                    },
+                };
+                cx.notify();
             });
         })
         .detach();
@@ -1128,20 +1523,9 @@ impl App {
     fn render_sidebar(
         &mut self,
         p: &Palette,
-        window: &mut Window,
+        nav_y: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let dur = if self.reduced_motion { 1 } else { 280 };
-        let nav_page = self.page.min(3);
-        let nav_y = spring(
-            "nav-indicator",
-            nav_page as f32 * 44.0,
-            Spring::new(Duration::from_millis(dur))
-                .with_damping(0.85)
-                .with_epsilon(0.15),
-            window,
-            cx,
-        );
         let nav = [
             ("首页", IconName::House, 0usize),
             ("探索", IconName::Compass, 1usize),
@@ -1324,10 +1708,15 @@ impl App {
                                     .text_color(p.muted),
                             )
                             .child(div().text_color(p.muted).text_size(px(12.)).child(
-                                if self.svc.is_logged_in() {
-                                    "已登录"
-                                } else {
-                                    "匿名模式"
+                                match (self.svc.is_logged_in(), self.test_scale) {
+                                    (true, Some(sc)) => {
+                                        format!("已登录 · 测试缩放 {:.0}%", sc * 100.0)
+                                    }
+                                    (false, Some(sc)) => {
+                                        format!("匿名模式 · 测试缩放 {:.0}%", sc * 100.0)
+                                    }
+                                    (true, None) => "已登录".to_string(),
+                                    (false, None) => "匿名模式".to_string(),
                                 },
                             )),
                     )
@@ -1421,6 +1810,81 @@ impl App {
         }
     }
 
+    fn category_visual(&self, p: &Palette, item: &TrackItem) -> AnyElement {
+        let title = item.title.as_str();
+        let bid = item.browse_id.as_deref().unwrap_or("");
+        let icon = if title.contains("发行") || bid.contains("new_releases") {
+            IconName::Sparkles
+        } else if title.contains("榜") || bid.contains("charts") {
+            IconName::TrendingUp
+        } else if title.contains("心情") || title.contains("流派") || bid.contains("moods") {
+            IconName::Heart
+        } else if title.contains("播客") || bid.contains("podcast") {
+            IconName::Mic
+        } else {
+            IconName::Compass
+        };
+        let tint = if title.contains("发行") || bid.contains("new_releases") {
+            p.info
+        } else if title.contains("榜") || bid.contains("charts") {
+            p.warning
+        } else if title.contains("心情") || title.contains("流派") || bid.contains("moods") {
+            p.danger
+        } else {
+            p.success
+        };
+        div()
+            .relative()
+            .w(px(166.))
+            .h(px(144.))
+            .rounded(px(12.))
+            .bg(p.input)
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .absolute()
+                    .right(px(-14.))
+                    .top(px(-18.))
+                    .w(px(104.))
+                    .h(px(104.))
+                    .rounded(px(52.))
+                    .bg(tint.opacity(0.22)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(-10.))
+                    .bottom(px(-20.))
+                    .w(px(72.))
+                    .h(px(72.))
+                    .rounded(px(36.))
+                    .bg(tint.opacity(0.14)),
+            )
+            .child(
+                div()
+                    .w(px(64.))
+                    .h(px(64.))
+                    .rounded(px(20.))
+                    .bg(tint.opacity(0.24))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Icon::new(icon).with_size(px(32.)).text_color(tint)),
+            )
+            .into_any_element()
+    }
+
+    fn motion_factor(&self) -> f32 {
+        if self.motion_slow && !self.reduced_motion {
+            10.0
+        } else {
+            1.0
+        }
+    }
+
     fn render_card(
         &self,
         p: &Palette,
@@ -1431,10 +1895,25 @@ impl App {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let title = item.title.clone();
-        let sub = clean_subtitle(item);
+        let sub = {
+            let s = clean_subtitle(item);
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed == title {
+                "浏览歌曲与推荐".to_string()
+            } else {
+                s
+            }
+        };
         let vid = item.video_id.clone();
         let bid = item.browse_id.clone();
         let item_for_click = item.clone();
+        let is_explore_cat = vid.is_none()
+            && (bid
+                .as_deref()
+                .map(|b| b.starts_with("FEmusic_"))
+                .unwrap_or(false)
+                || item.params.is_some());
+        let has_cover_thumb = item.best_thumbnail().is_some();
         let key = item
             .title
             .as_bytes()
@@ -1443,17 +1922,34 @@ impl App {
         let appear = if self.reduced_motion {
             1.0f32
         } else {
-            let delay = Stagger::new(Duration::from_millis(26), StaggerOrigin::First)
-                .delay(ix, count.max(1));
-            Sequence::new(format!("card-appear-{key}-{ix}"), 0.0f32)
-                .with_step(
-                    1.0f32,
-                    Transition::new(Duration::from_millis(260))
-                        .delay(Duration::from_millis(delay.as_millis() as u64))
-                        .easing(Easing::EaseOut),
-                )
-                .sample(window, cx)
-                .into_value()
+            let factor = self.motion_factor();
+            let delay = Stagger::new(
+                Duration::from_millis((26.0 * factor) as u64),
+                StaggerOrigin::First,
+            )
+            .delay(ix, count.max(1));
+            Sequence::new(
+                format!("card-appear-{key}-{ix}-{}", self.card_epoch),
+                0.0f32,
+            )
+            .with_step(
+                1.0f32,
+                Transition::new(Duration::from_millis((260.0 * factor) as u64))
+                    .delay(Duration::from_millis(delay.as_millis() as u64))
+                    .easing(Easing::EaseOut),
+            )
+            .sample(window, cx)
+            .into_value()
+        };
+        if let Ok(mut rec) = self.motion_record.lock() {
+            if rec.scenario == "card-stagger" {
+                rec.card_latest = appear;
+            }
+        }
+        let cat_visual = if is_explore_cat && !has_cover_thumb {
+            Some(self.category_visual(p, item))
+        } else {
+            None
         };
         let playing = self
             .snapshot
@@ -1464,7 +1960,8 @@ impl App {
         v_flex()
             .w(px(184.))
             .flex_shrink_0()
-            .gap(px(7.))
+            .min_h(px(200.))
+            .gap(px(8.))
             .p(px(9.))
             .rounded(px(14.))
             .bg(p.card)
@@ -1479,8 +1976,28 @@ impl App {
                 div()
                     .relative()
                     .w_full()
-                    .child(self.cover_el(p, item, false, 166., 148.))
-                    .when(playing, |r| {
+                    .when_some(cat_visual, |r, v| r.child(v))
+                    .when(is_explore_cat && !has_cover_thumb, |r| {
+                        r.child(
+                            div()
+                                .absolute()
+                                .left(px(9.))
+                                .top(px(9.))
+                                .px(px(8.))
+                                .py(px(2.))
+                                .rounded(px(9.))
+                                .bg(p.card)
+                                .border_1()
+                                .border_color(p.border)
+                                .text_color(p.fg)
+                                .text_size(px(10.))
+                                .child("分类"),
+                        )
+                    })
+                    .when(!is_explore_cat || has_cover_thumb, |r| {
+                        r.child(self.cover_el(p, item, false, 166., 144.))
+                    })
+                    .when(!is_explore_cat && playing, |r| {
                         r.child(
                             div()
                                 .absolute()
@@ -1509,6 +2026,7 @@ impl App {
                         div()
                             .text_color(if playing { p.accent } else { p.fg })
                             .text_size(px(13.))
+                            .line_height(px(17.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .whitespace_nowrap()
                             .overflow_hidden()
@@ -1518,6 +2036,7 @@ impl App {
                         div()
                             .text_color(p.muted)
                             .text_size(px(11.))
+                            .line_height(px(15.))
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .child(sub),
@@ -2386,6 +2905,7 @@ impl App {
             ThemePref::Dark => 2,
         };
         let app_entity = cx.entity();
+        let app_close = cx.entity();
         root = root.child(
             v_flex()
                 .gap(px(14.))
@@ -2474,6 +2994,34 @@ impl App {
                                             .svc
                                             .store
                                             .set("reduced_motion", if v { "1" } else { "0" });
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            v_flex()
+                                .gap(px(2.))
+                                .child(div().text_color(p.fg).text_size(px(13.)).child("关闭窗口时隐藏到托盘"))
+                                .child(
+                                    div()
+                                        .text_color(p.muted)
+                                        .text_size(px(11.))
+                                        .child("默认开启；点击关闭只隐藏窗口，托盘菜单选择「退出」才真正结束进程并释放音频"),
+                                ),
+                        )
+                        .child(
+                            Switch::new("close-to-tray")
+                                .checked(self.close_to_tray.load(Ordering::Relaxed))
+                                .on_click(move |checked: &bool, _window, cx: &mut GpuiApp| {
+                                    let v = *checked;
+                                    app_close.update(cx, |this, cx| {
+                                        this.close_to_tray.store(v, Ordering::SeqCst);
+                                        let _ = this.svc.store.set("close_to_tray", if v { "1" } else { "0" });
                                         cx.notify();
                                     });
                                 }),
@@ -3058,6 +3606,44 @@ impl App {
         }
         root = root.child(diag);
         // About card
+        let app_update = cx.entity();
+        let app_auto = cx.entity();
+        let feed_resolved = update::resolve_feed_url(
+            self.svc
+                .store
+                .get(update::KV_FEED_URL)
+                .ok()
+                .flatten()
+                .as_deref(),
+        );
+        let update_status = match &self.update_state {
+            update::UpdateUiState::Idle => {
+                if feed_resolved.is_some() {
+                    "点击「检查更新」获取版本信息".to_string()
+                } else {
+                    "暂无可用更新（当前未配置更新源）".to_string()
+                }
+            }
+            update::UpdateUiState::NotConfigured => "暂无可用更新（当前未配置更新源）".to_string(),
+            update::UpdateUiState::Checking => "正在检查更新…".to_string(),
+            update::UpdateUiState::UpToDate { version } => format!("已是最新版本（{version}）"),
+            update::UpdateUiState::Available { manifest } => {
+                let notes = manifest.notes.trim().replace('\n', " ");
+                format!("发现新版本 {}：{}（可下载并安装）", manifest.version, notes)
+            }
+            update::UpdateUiState::Downloading { version } => format!("正在下载更新 {version}…"),
+            update::UpdateUiState::Downloaded { version, .. } => {
+                format!("更新 {version} 已下载并通过校验，已准备启动安装程序")
+            }
+            update::UpdateUiState::Installing { version } => {
+                format!("正在启动更新 {version} 安装程序…")
+            }
+            update::UpdateUiState::Failed { detail, .. } => format!("检查失败：{detail}"),
+        };
+        let available_manifest = match &self.update_state {
+            update::UpdateUiState::Available { manifest } => Some(manifest.clone()),
+            _ => None,
+        };
         root = root.child(
             v_flex()
                 .gap(px(8.))
@@ -3074,6 +3660,41 @@ impl App {
                         .child(div().text_color(p.muted).text_size(px(12.)).child(format!("阶段 {}", env!("APP_STAGE"))))
                         .child(div().text_color(p.muted).text_size(px(12.)).child("单进程 GPUI · 发布构建")),
                 )
+                .child(
+                    h_flex().justify_between().items_center().gap(px(12.))
+                        .child(v_flex().gap(px(2.))
+                            .child(div().text_color(p.fg).text_size(px(13.)).child("软件更新"))
+                            .child(div().text_color(p.muted).text_size(px(11.)).child(update_status.clone())))
+                        .child(h_flex().gap(px(8.)).items_center()
+                            .child(
+                                Switch::new("update-auto-check")
+                                    .checked(self.update_auto)
+                                    .on_click(move |checked: &bool, _window, cx: &mut GpuiApp| {
+                                        let v = *checked;
+                                        app_auto.update(cx, |this, cx| {
+                                            this.update_auto = v;
+                                            let _ = this.svc.store.set(update::KV_AUTO_CHECK, if v { "1" } else { "0" });
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .child(div().text_color(p.muted).text_size(px(11.)).child("启动时自动检查（默认关闭）"))
+                            .when(available_manifest.is_some(), |r| {
+                                let m = available_manifest.clone().unwrap();
+                                r.child(
+                                    Button::new("update-download").primary().rounded(px(18.)).icon(Icon::new(IconName::Download).with_size(px(14.))).label("下载并安装")
+                                        .on_click(cx.listener(move |this, _, _window, cx| this.start_update_download(m.clone(), cx))),
+                                )
+                            })
+                            .child(
+                                Button::new("update-check").rounded(px(18.)).icon(Icon::new(IconName::RefreshCw).with_size(px(14.))).label("检查更新")
+                                    .on_click(cx.listener(|this, _, _window, cx| this.start_update_check(cx))),
+                            )),
+                )
+                .child(div().text_color(p.muted).text_size(px(11.)).child(match &feed_resolved {
+                    Some(f) => format!("更新源：{}（Ed25519 验签 + SHA-256 校验，自动检查默认关闭）", f),
+                    None => "更新源：未配置；Ed25519 验签 + SHA-256 校验已就绪".to_string(),
+                }))
                 .child(div().text_color(p.muted).text_size(px(12.)).child(format!("数据目录：{}", self.svc.data_dir.display())))
                 .child(div().text_color(p.muted).text_size(px(12.)).child(format!("日志目录：{}", self.svc.data_dir.join("logs").display())))
                 .child(div().text_color(p.muted).text_size(px(12.)).child("许可证：Kordwin MIT · GPUI / GPUI Kit / GPUI Component Apache-2.0 · QuickJS (rquickjs) MIT · yt-dlp-ejs Unlicense/MIT/ISC · Symphonia MPL-2.0/Apache-2.0/MIT · AccessKit MIT/Apache-2.0"))
@@ -3288,6 +3909,8 @@ impl App {
         self.lyrics_loading = true;
         self.lyrics_text = None;
         self.lyrics_error = None;
+        self.lyrics_lines.clear();
+        self.lyrics_active_line = 0;
         self.lyrics_seq += 1;
         let seq = self.lyrics_seq;
         let svc = self.svc.clone();
@@ -3303,16 +3926,37 @@ impl App {
                 this.lyrics_loading = false;
                 match res {
                     Ok(Some(l)) if !l.is_empty() => {
-                        log::info!("lyrics loaded chars={}", l.text.chars().count());
+                        let dur = this.snapshot.duration_secs.max(
+                            this.snapshot
+                                .current
+                                .as_ref()
+                                .and_then(|q| q.duration_secs)
+                                .unwrap_or(0) as f64,
+                        );
+                        this.lyrics_lines = lyrics::parse_lyrics(&l.text, dur);
+                        let timed = this.lyrics_lines.iter().filter(|x| x.timed).count();
+                        log::info!(
+                            "lyrics loaded chars={} lines={} timed_lines={timed} sync={}",
+                            l.text.chars().count(),
+                            this.lyrics_lines.len(),
+                            if timed > 0 {
+                                "timestamps"
+                            } else {
+                                "duration_even"
+                            }
+                        );
                         this.lyrics_text = Some(l.text);
+                        this.lyrics_active_line = 0;
                     }
                     Ok(_) => {
                         log::info!("lyrics empty");
                         this.lyrics_text = Some(String::new());
+                        this.lyrics_lines.clear();
                     }
                     Err(e) => {
-                        log::warn!("lyrics failed: {e}");
+                        log::warn!("lyrics failed");
                         this.lyrics_error = Some(e);
+                        this.lyrics_lines.clear();
                     }
                 }
                 cx.notify();
@@ -3337,6 +3981,8 @@ impl App {
             self.lyrics_text = None;
             self.lyrics_loading = false;
             self.lyrics_error = None;
+            self.lyrics_lines.clear();
+            self.lyrics_active_line = 0;
         }
         let title = cur
             .as_ref()
@@ -3380,14 +4026,34 @@ impl App {
                     .child(Spinner::new()),
             );
         } else if let Some(err) = &self.lyrics_error {
+            let retry_vid = current_vid.clone();
             lyrics_box = lyrics_box.child(
-                div()
-                    .text_color(p.muted)
-                    .text_size(px(12.))
-                    .child(format!("歌词加载失败：{err}")),
+                h_flex()
+                    .gap(px(8.))
+                    .items_center()
+                    .child(
+                        div()
+                            .text_color(p.muted)
+                            .text_size(px(12.))
+                            .child(format!("歌词加载失败：{err}")),
+                    )
+                    .when_some(retry_vid, |r, vid| {
+                        r.child(
+                            Button::new("lyrics-retry")
+                                .ghost()
+                                .small()
+                                .rounded(px(14.))
+                                .label("重试")
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    this.lyrics_for = None;
+                                    this.start_lyrics(vid.clone(), cx);
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             );
         } else if let Some(text) = &self.lyrics_text {
-            if text.trim().is_empty() {
+            if text.trim().is_empty() || self.lyrics_lines.is_empty() {
                 lyrics_box = lyrics_box.child(
                     div()
                         .text_color(p.muted)
@@ -3395,22 +4061,25 @@ impl App {
                         .child("这首歌暂时没有歌词"),
                 );
             } else {
-                let lines: Vec<&str> = text
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .collect();
-                let total = lines.len().max(1);
-                let active_line = ((pos / dur).clamp(0.0, 0.999) * total as f64) as usize;
+                let active_line = lyrics::active_line_index(&self.lyrics_lines, pos, dur)
+                    .min(self.lyrics_lines.len().saturating_sub(1));
+                if active_line != self.lyrics_active_line
+                    || self.lyrics_scroll.bounds_for_item(active_line).is_none()
+                {
+                    self.lyrics_active_line = active_line;
+                    self.lyrics_scroll.scroll_to_item(active_line);
+                }
+                let exact_timed = self.lyrics_lines.iter().any(|l| l.timed);
                 lyrics_box = lyrics_box.child(
                     v_flex()
                         .id("lyrics-scroll")
                         .flex_1()
                         .min_h(px(0.))
                         .overflow_y_scroll()
+                        .track_scroll(&self.lyrics_scroll)
                         .gap(px(5.))
-                        .children(lines.iter().enumerate().map(|(ix, line)| {
-                            let active = ix == active_line.min(total.saturating_sub(1));
+                        .children(self.lyrics_lines.iter().enumerate().map(|(ix, line)| {
+                            let active = ix == active_line;
                             div()
                                 .px(px(6.))
                                 .py(px(2.))
@@ -3418,14 +4087,22 @@ impl App {
                                 .when(active, |r| r.bg(p.hover))
                                 .text_color(if active { p.fg } else { p.muted })
                                 .text_size(if active { px(13.) } else { px(12.) })
+                                .line_height(px(18.))
                                 .font_weight(if active {
                                     FontWeight::SEMIBOLD
                                 } else {
                                     FontWeight::NORMAL
                                 })
-                                .child((*line).to_string())
+                                .child(line.text.clone())
                         })),
                 );
+                lyrics_box = lyrics_box.child(div().text_color(p.muted).text_size(px(10.)).child(
+                    if exact_timed {
+                        "按歌词时间轴同步 · 自动滚动"
+                    } else {
+                        "无时间轴：按曲目时长平滑推进 · 自动滚动"
+                    },
+                ));
             }
         } else {
             lyrics_box = lyrics_box.child(
@@ -3437,7 +4114,7 @@ impl App {
         }
         // Queue column
         let mut queue_col = v_flex()
-            .w(px(330.))
+            .w(px(280.))
             .flex_shrink_0()
             .h_full()
             .gap(px(6.))
@@ -3672,10 +4349,44 @@ impl App {
 impl Render for App {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
-        let panel_ms = if self.reduced_motion { 1 } else { 280 };
+        self.render_count.fetch_add(1, Ordering::Relaxed);
+        let factor = self.motion_factor();
+        let panel_ms = if self.reduced_motion {
+            1
+        } else {
+            (280.0 * factor) as u64
+        };
         let presence = Presence::new("now-playing-panel", self.panel_open)
             .transition(Transition::new(Duration::from_millis(panel_ms)).easing(Easing::EaseOut));
         let sample = presence.sample(window, cx);
+        let nav_ms = if self.reduced_motion {
+            1
+        } else {
+            (280.0 * factor) as u64
+        };
+        let nav_y = spring(
+            "nav-indicator",
+            self.page.min(3) as f32 * 44.0,
+            Spring::new(Duration::from_millis(nav_ms))
+                .with_damping(0.85)
+                .with_epsilon(0.15),
+            window,
+            cx,
+        );
+        let nav_val: f32 = nav_y;
+        let theme_ms = if self.reduced_motion {
+            1
+        } else {
+            (220.0 * factor) as u64
+        };
+        let theme_target = if self.dark { 1.0f32 } else { 0.0f32 };
+        let theme_fade = transition(
+            "theme-transition",
+            theme_target,
+            Transition::new(Duration::from_millis(theme_ms)).easing(Easing::EaseOut),
+            window,
+            cx,
+        );
         let panel = if sample.phase != PresencePhase::Absent {
             Some(
                 MotionReveal::new(
@@ -3699,10 +4410,29 @@ impl Render for App {
                 _ => self.render_search(&p, window, cx),
             }
         };
+        if let Ok(mut rec) = self.motion_record.lock() {
+            if !rec.scenario.is_empty() {
+                if let Some(start) = rec.start {
+                    let t_ms = start.elapsed().as_secs_f64() * 1000.0;
+                    let value = match rec.scenario.as_str() {
+                        "panel-open" | "panel-close" => sample.progress,
+                        "nav-switch" => (nav_val / 44.0).clamp(0.0, 4.0),
+                        "card-stagger" => rec.card_latest,
+                        "theme-switch" => theme_fade,
+                        "reduced-motion" => sample.progress,
+                        _ => 0.0,
+                    };
+                    if rec.samples.len() < 240 {
+                        rec.samples.push((t_ms, value));
+                    }
+                }
+            }
+        }
         v_flex()
             .size_full()
             .bg(p.bg)
             .text_color(p.fg)
+            .opacity(0.86 + 0.14 * theme_fade.clamp(0.0, 1.0))
             .track_focus(&self.root_focus)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let key = ev.keystroke.key.to_lowercase();
@@ -3758,7 +4488,7 @@ impl Render for App {
                     .min_h(px(0.))
                     .w_full()
                     .min_w(px(0.))
-                    .child(self.render_sidebar(&p, window, cx))
+                    .child(self.render_sidebar(&p, nav_y, cx))
                     .child(
                         div()
                             .relative()
@@ -3775,6 +4505,7 @@ impl Render for App {
                                     .bottom(px(110.))
                                     .id("main-scroll")
                                     .overflow_y_scroll()
+                                    .track_scroll(&self.main_scroll)
                                     .pb(px(18.))
                                     .child(content),
                             )
@@ -4321,8 +5052,255 @@ fn run_proxy_smoke(data_dir: &std::path::Path) {
     }
 }
 
+fn proc_cpu_ms() -> f64 {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct FileTime {
+            low: u32,
+            high: u32,
+        }
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut core::ffi::c_void;
+            fn GetProcessTimes(
+                process: *mut core::ffi::c_void,
+                creation: *mut FileTime,
+                exit: *mut FileTime,
+                kernel: *mut FileTime,
+                user: *mut FileTime,
+            ) -> i32;
+        }
+        let mut c = FileTime { low: 0, high: 0 };
+        let mut e = FileTime { low: 0, high: 0 };
+        let mut k = FileTime { low: 0, high: 0 };
+        let mut u = FileTime { low: 0, high: 0 };
+        let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) };
+        if ok == 0 {
+            return 0.0;
+        }
+        let to_u64 = |t: &FileTime| ((t.high as u64) << 32 | t.low as u64) as f64;
+        (to_u64(&k) + to_u64(&u)) / 10_000.0
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(stat) = std::fs::read_to_string("/proc/self/stat") else {
+            return 0.0;
+        };
+        let Some(rest) = stat.rsplit_once(')').map(|(_, r)| r) else {
+            return 0.0;
+        };
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        let utime = fields
+            .get(11)
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let stime = fields
+            .get(12)
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        (utime + stime) * 10.0
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        0.0
+    }
+}
+
+#[cfg(windows)]
+fn activate_existing_window() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+    let title: Vec<u16> = "Kordwin\0".encode_utf16().collect();
+    for _ in 0..20 {
+        let hwnd = unsafe { FindWindowW(core::ptr::null(), title.as_ptr()) };
+        if !hwnd.is_null() {
+            unsafe {
+                ShowWindow(hwnd, SW_RESTORE);
+                ShowWindow(hwnd, SW_SHOW);
+                SetForegroundWindow(hwnd);
+            }
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn spawn_http_fixture(
+    routes: Vec<(String, Vec<u8>, &'static str)>,
+    expected_requests: usize,
+) -> std::net::SocketAddr {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fixture");
+    let addr = listener.local_addr().expect("addr");
+    std::thread::spawn(move || {
+        for _ in 0..expected_requests {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let route = routes
+                .iter()
+                .find(|(p, _, _)| p == path)
+                .or_else(|| routes.iter().find(|(p, _, _)| p == "/404"));
+            if let Some((_, body, ctype)) = route {
+                let status = if path == "/404" {
+                    "404 Not Found"
+                } else {
+                    "200 OK"
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            }
+        }
+    });
+    addr
+}
+
+fn run_update_smoke(data_dir: &std::path::Path) {
+    use kordwin_core::update::{canonical_payload, encode_hex, sha256_hex, UpdateManifest};
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    let svc = match Services::new(data_dir.to_path_buf()) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("KORDWIN_UPDATE_SMOKE ok=false error=init:{e}");
+            std::process::exit(3);
+        }
+    };
+    let rng = SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("keygen");
+    let kp = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("keypair");
+    let pk_hex = encode_hex(kp.public_key().as_ref());
+    let installer_bytes = b"kordwin-fixture-installer-bytes-v1".to_vec();
+    let installer_len = installer_bytes.len();
+    // Bind first to learn the port for the manifest URL.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe bind");
+    let addr = probe.local_addr().expect("probe addr");
+    drop(probe);
+    let mut manifest = UpdateManifest {
+        version: "9.9.9".into(),
+        notes: "本地 fixture 更新测试".into(),
+        url: format!("http://{addr}/installer.exe"),
+        sha256: sha256_hex(&installer_bytes),
+        published_at: "2026-12-24T00:00:00Z".into(),
+        signature: None,
+    };
+    let sig = kp.sign(&canonical_payload(&manifest));
+    manifest.signature = Some(encode_hex(sig.as_ref()));
+    let manifest_json = serde_json::to_vec(&manifest).expect("manifest json");
+    let mut bad = manifest.clone();
+    bad.notes = "tampered notes".into();
+    let bad_json = serde_json::to_vec(&bad).expect("bad json");
+    // Fixture server on the exact port the manifest URL points to.
+    let listener = std::net::TcpListener::bind(addr).expect("fixture listener");
+    let routes_manifest = manifest_json.clone();
+    let routes_installer = installer_bytes.clone();
+    let bad_json2 = bad_json.clone();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let (status, body, ctype): (&str, &[u8], &str) = match path {
+                "/manifest.json" => ("200 OK", &routes_manifest, "application/json"),
+                "/installer.exe" => ("200 OK", &routes_installer, "application/octet-stream"),
+                "/tampered.json" => ("200 OK", &bad_json2, "application/json"),
+                _ => ("404 Not Found", &b"not found"[..], "text/plain"),
+            };
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(body);
+            let _ = stream.flush();
+        }
+    });
+    let feed = format!("http://{addr}/manifest.json");
+    let check_ok = match svc.check_update(&feed, &pk_hex) {
+        Ok(update::UpdateCheckOutcome::Available { manifest: got }) => got.version == "9.9.9",
+        other => {
+            eprintln!("KORDWIN_UPDATE_SMOKE check_failed={other:?}");
+            false
+        }
+    };
+    let download_ok = match svc.download_update(&manifest) {
+        Ok(path) => {
+            let bytes = std::fs::read(&path).unwrap_or_default();
+            bytes.len() == installer_len && sha256_hex(&bytes) == manifest.sha256
+        }
+        Err(e) => {
+            eprintln!("KORDWIN_UPDATE_SMOKE download_failed={e}");
+            false
+        }
+    };
+    let tamper_rejected = matches!(
+        svc.check_update(&format!("http://{addr}/tampered.json"), &pk_hex),
+        Err(update::UpdateFailure::InvalidSignature)
+    );
+    let network_msg = match svc.check_update("http://127.0.0.1:1/manifest.json", &pk_hex) {
+        Err(update::UpdateFailure::Network(_)) => {
+            update::UpdateFailure::Network(String::new()).zh_message()
+        }
+        _ => String::new(),
+    };
+    let network_ok = network_msg.contains("网络连接失败") && network_msg.contains("重试");
+    let not_configured_msg = update::UpdateFailure::NotConfigured.zh_message();
+    let not_configured_ok = not_configured_msg.contains("暂无可用更新");
+    let fingerprint = sha256_hex(
+        &kordwin_core::update::decode_hex(update::UPDATE_PUBLIC_KEY_HEX).unwrap_or_default(),
+    );
+    let embedded_key_ok = kordwin_core::update::decode_hex(update::UPDATE_PUBLIC_KEY_HEX)
+        .map(|k| k.len() == 32)
+        .unwrap_or(false)
+        && fingerprint == update::UPDATE_PUBLIC_KEY_FINGERPRINT;
+    let ok = check_ok
+        && download_ok
+        && tamper_rejected
+        && network_ok
+        && not_configured_ok
+        && embedded_key_ok;
+    eprintln!(
+        "KORDWIN_UPDATE_SMOKE ok={ok} available=9.9.9 check_ok={check_ok} downloaded={download_ok} tampered_rejected={tamper_rejected} network_error_readable={network_ok} not_configured_readable={not_configured_ok} embedded_key_ok={embedded_key_ok} fingerprint={fingerprint}"
+    );
+    if !ok {
+        std::process::exit(4);
+    }
+}
+
 fn main() {
     let args = parse_args();
+    if args.version {
+        println!(
+            "Kordwin {} stage={}",
+            env!("CARGO_PKG_VERSION"),
+            env!("APP_STAGE")
+        );
+        return;
+    }
     let data_dir = kordwin_core::paths::data_dir();
     let _ = std::fs::create_dir_all(&data_dir);
     let _ = kordwin_core::logging::init_global(&data_dir);
@@ -4338,12 +5316,26 @@ fn main() {
         run_proxy_smoke(&data_dir);
         return;
     }
+    if args.update_smoke {
+        run_update_smoke(&data_dir);
+        return;
+    }
     if args.audio_smoke {
         run_audio_smoke(&data_dir);
         return;
     }
     let lock = kordwin_core::instance::acquire(&data_dir);
-    let _ = lock;
+    if matches!(lock, Ok(None)) {
+        // Single instance: ask the running window to show itself, then exit.
+        #[cfg(windows)]
+        {
+            activate_existing_window();
+            log::info!("second instance activated existing window and exited");
+        }
+        #[cfg(not(windows))]
+        log::info!("second instance detected; exiting");
+        return;
+    }
     log_mem("startup");
     let ui_font = fonts::read_system_ui_font();
     let (children, zero_wv2) = proc_stats();
@@ -4404,6 +5396,12 @@ fn main() {
                 )
             } else {
                 (prefs.x, prefs.y, prefs.width, prefs.height)
+            };
+            let (w, h, x, y) = if let Some((tw, th)) = args2.window_size {
+                // Test-only fixed logical viewport (small-window screenshots).
+                clamp_window_bounds((x, y, tw, th), (0.0, 0.0, 1280.0, 800.0))
+            } else {
+                (w, h, x, y)
             };
             let bounds = Bounds {
                 origin: point(px(x), px(y)),

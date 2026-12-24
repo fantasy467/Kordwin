@@ -7671,6 +7671,27 @@ impl Window {
         self.platform_window.minimize();
     }
 
+    /// Kordwin P9-R3 patch: hide the native window (close-to-tray).
+    pub fn hide_window(&self) {
+        self.platform_window.hide_window();
+    }
+
+    /// Kordwin P9-R3 patch: show a hidden native window.
+    pub fn show_window(&self) {
+        self.platform_window.show_window();
+    }
+
+    /// Kordwin P9-R3 patch: native visibility query for tray / smoke assertions.
+    pub fn is_window_visible(&self) -> bool {
+        self.platform_window.is_window_visible()
+    }
+
+    /// Kordwin P9-R3 test-only DPI scale override; release builds never call
+    /// this unless the explicit `--test-scale` CLI flag is supplied.
+    pub fn set_test_scale_override(&self, scale: f32) {
+        self.platform_window.set_test_scale_override(scale);
+    }
+
     /// Toggle full screen status on the current window at the platform level.
     pub fn toggle_fullscreen(&self) {
         self.platform_window.toggle_fullscreen();

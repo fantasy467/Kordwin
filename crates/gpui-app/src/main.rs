@@ -4516,7 +4516,7 @@ impl Render for App {
             .size_full()
             .bg(p.bg)
             .text_color(p.fg)
-            .opacity(0.86 + 0.14 * theme_fade.clamp(0.0, 1.0))
+            .opacity(1.0 - 0.10 * (4.0 * theme_fade * (1.0 - theme_fade)).clamp(0.0, 1.0))
             .track_focus(&self.root_focus)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let key = ev.keystroke.key.to_lowercase();

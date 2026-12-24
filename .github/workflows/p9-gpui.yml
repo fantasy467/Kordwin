@@ -404,7 +404,7 @@ jobs:
           "INSTALLER_SMOKE begin data_dir=default_localappdata" | Out-File -Encoding utf8 $log
           if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
           if (Test-Path $dataDir) { Remove-Item $dataDir -Recurse -Force }
-          $p1 = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$dir" -Wait -PassThru
+          $p1 = Start-Process -FilePath $setup -ArgumentList "/S","/D=$dir" -Wait -PassThru
           $exe = Join-Path $dir "kordwin.exe"
           if ($p1.ExitCode -ne 0 -or -not (Test-Path $exe)) { "INSTALL_FAIL code=$($p1.ExitCode)" | Tee-Object -FilePath $log -Append; exit 1 }
           "INSTALL_OK version_dir=$dir exe_bytes=$((Get-Item $exe).Length)" | Out-File -Append -Encoding utf8 $log
@@ -417,12 +417,12 @@ jobs:
           $up = Start-Process -FilePath $exe -ArgumentList "--persist-smoke","write" -RedirectStandardOutput "out/p9-r3-windows/installed-write.out.log" -RedirectStandardError "out/p9-r3-windows/installed-write.err.log" -Wait -PassThru -NoNewWindow
           if ($up.ExitCode -ne 0 -or -not (Test-Path (Join-Path $dataDir "kordwin.db")) -or -not (Test-Path (Join-Path $dataDir "proxy.config"))) { "USER_DATA_SEED_FAIL code=$($up.ExitCode) data_db=$((Test-Path (Join-Path $dataDir 'kordwin.db'))) data_proxy=$((Test-Path (Join-Path $dataDir 'proxy.config')))" | Tee-Object -FilePath $log -Append; exit 1 }
           "USER_DATA_SEEDED default_localappdata=true db_present=true proxy_present=true" | Out-File -Append -Encoding utf8 $log
-          $p2 = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$dir" -Wait -PassThru
+          $p2 = Start-Process -FilePath $setup -ArgumentList "/S","/D=$dir" -Wait -PassThru
           if ($p2.ExitCode -ne 0 -or -not (Test-Path $exe)) { "UPGRADE_FAIL code=$($p2.ExitCode)" | Tee-Object -FilePath $log -Append; exit 1 }
           if (-not (Test-Path (Join-Path $dataDir "kordwin.db")) -or -not (Test-Path (Join-Path $dataDir "proxy.config"))) { "UPGRADE_DATA_LOST" | Tee-Object -FilePath $log -Append; exit 1 }
           "UPGRADE_OK data_preserved=true" | Out-File -Append -Encoding utf8 $log
           $un = Join-Path $dir "uninstall.exe"
-          $p3 = Start-Process -FilePath $un -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
+          $p3 = Start-Process -FilePath $un -ArgumentList "/S" -Wait -PassThru
           if ($p3.ExitCode -ne 0) { "UNINSTALL_FAIL code=$($p3.ExitCode)" | Tee-Object -FilePath $log -Append; exit 1 }
           for ($wi = 0; $wi -lt 20 -and (Test-Path $exe); $wi++) { Start-Sleep -Milliseconds 500 }
           if ((Test-Path $exe) -or -not (Test-Path (Join-Path $dataDir "kordwin.db")) -or -not (Test-Path (Join-Path $dataDir "proxy.config"))) { "UNINSTALL_ASSERT_FAIL exe_exists=$((Test-Path $exe)) data_dir_exists=$((Test-Path $dataDir))" | Tee-Object -FilePath $log -Append; exit 1 }

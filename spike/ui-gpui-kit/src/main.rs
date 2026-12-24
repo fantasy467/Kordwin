@@ -2,9 +2,6 @@
 //! No JVM / Skia / WebView2; fixture data and generated covers stay in this spike dir.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
 use gpui_kit::base::{
     Easing, MotionReveal, Presence, PresencePhase, Spring, Stagger, StaggerOrigin, Transition,
     TransitionState, spring,

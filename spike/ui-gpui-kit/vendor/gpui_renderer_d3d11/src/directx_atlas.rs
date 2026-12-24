@@ -16,9 +16,13 @@ use gpui::{
     AtlasTextureList, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size,
 };
 
+// P8-N1c memory spike patch: start packed atlases at 512x512 instead of 1024x1024
+// (monochrome R8 0.25 MiB, polychrome BGRA 1 MiB vs 1/4 MiB). When a packed atlas
+// fills, push_texture allocates another atlas texture of the same size, so large
+// glyph sets still work; the shell's glyph/icon set fits comfortably in 512.
 const DEFAULT_ATLAS_SIZE: Size<DevicePixels> = Size {
-    width: DevicePixels(1024),
-    height: DevicePixels(1024),
+    width: DevicePixels(512),
+    height: DevicePixels(512),
 };
 
 const MAX_ATLAS_SIZE: Size<DevicePixels> = Size {

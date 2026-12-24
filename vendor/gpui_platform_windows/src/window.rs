@@ -982,7 +982,27 @@ impl PlatformWindow for WindowsWindow {
         let scale = scale.clamp(1.0, 3.0);
         let logical = self.state.logical_size.get();
         self.state.scale_factor.set(scale);
-        self.resize(logical);
+        let hwnd = self.inner.hwnd;
+        let bounds = gpui::bounds(self.bounds().origin, logical).to_device_pixels(scale);
+        let rect = calculate_window_rect(bounds, &self.state.border_offset);
+        self.inner
+            .executor
+            .spawn(async move {
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        bounds.origin.x.0,
+                        bounds.origin.y.0,
+                        rect.right - rect.left,
+                        rect.bottom - rect.top,
+                        SWP_NOMOVE,
+                    )
+                    .context("unable to set window content size")
+                    .log_err();
+                }
+            })
+            .detach();
     }
 
     fn zoom(&self) {

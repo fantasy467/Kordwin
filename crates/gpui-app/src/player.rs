@@ -13,7 +13,7 @@ use kordwin_proxy::Egress;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy)]
 pub struct ClientProfile {
@@ -191,6 +191,8 @@ impl std::fmt::Debug for ResolvedStream {
     }
 }
 
+pub static JS_WARM_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub struct StreamResolver {
     egress: Arc<Egress>,
     session: SessionInfo,
@@ -306,7 +308,20 @@ impl StreamResolver {
     }
 
     /// Resolve one video id to a decodable AAC stream. `attempt` > 0 means 403 re-sign.
+    /// Background prewarm: load player_js, generate/load EJS preprocessed bundle.
+    pub async fn prewarm_js(&mut self) -> Result<(u64, bool, bool)> {
+        let start = Instant::now();
+        let _guard = JS_WARM_LOCK.lock().await;
+        self.js_solver
+            .ensure_loaded(&self.egress, "dQw4w9WgXcQ", false, None)
+            .await?;
+        self.js_solver.preprocess()?;
+        let ready = self.js_solver.preprocessed_len();
+        Ok((start.elapsed().as_millis() as u64, ready > 0, ready > 0))
+    }
+
     pub async fn resolve(&mut self, video_id: &str, attempt: u32) -> Result<ResolvedStream> {
+        let _warm_guard = JS_WARM_LOCK.lock().await;
         let refresh = attempt > 0;
         // Load the matching player JS first so its signatureTimestamp is sent to the
         // player endpoint and signatures match the JS that solves n. On 403 retries we

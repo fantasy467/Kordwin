@@ -13,6 +13,8 @@ pub struct StreamFormat {
     pub audio_quality: Option<String>,
     pub url: Option<String>,
     pub signature_cipher: Option<String>,
+    pub init_range: Option<(u64, u64)>,
+    pub index_range: Option<(u64, u64)>,
     /// Key names present on this adaptiveFormats entry (for safe diagnostics; values never logged).
     pub field_keys: Vec<String>,
 }
@@ -48,6 +50,23 @@ impl StreamFormat {
     }
     pub fn duration_secs(&self) -> Option<f64> {
         self.duration_ms.map(|ms| ms as f64 / 1000.0)
+    }
+}
+
+fn parse_range_pair(v: Option<&Value>) -> Option<(u64, u64)> {
+    let v = v?;
+    let num = |x: Option<&Value>| -> Option<u64> {
+        x.and_then(|k| {
+            k.as_u64()
+                .or_else(|| k.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        })
+    };
+    let s = num(v.get("start"))?;
+    let e = num(v.get("end"))?;
+    if e >= s {
+        Some((s, e))
+    } else {
+        None
     }
 }
 
@@ -129,6 +148,8 @@ pub fn parse_player_response(v: &Value) -> ParsedPlayer {
                     .or_else(|| f.get("cipher"))
                     .and_then(|x| x.as_str())
                     .map(str::to_string),
+                init_range: parse_range_pair(f.get("initRange")),
+                index_range: parse_range_pair(f.get("indexRange")),
                 field_keys: f
                     .as_object()
                     .map(|o| {

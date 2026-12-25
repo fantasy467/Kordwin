@@ -21,6 +21,7 @@ mod cover_cache;
 mod crash;
 mod engine;
 mod fonts;
+mod frag_mp4;
 mod geometry;
 mod js_solver;
 mod lyrics;
@@ -6208,6 +6209,12 @@ fn log_mem(phase: &str) {
 
 fn run_audio_smoke(data_dir: &std::path::Path) {
     let engine = PlayerEngine::new(data_dir.to_path_buf());
+    let warm_start = Instant::now();
+    let warm_ok = engine.wait_js_warm(Duration::from_secs(30));
+    println!(
+        "KORDWIN_JS_WARM ok={warm_ok} wait_ms={}",
+        warm_start.elapsed().as_millis()
+    );
     engine.play_queue(
         vec![QueueItem {
             video_id: "dQw4w9WgXcQ".into(),

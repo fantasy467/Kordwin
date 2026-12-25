@@ -413,6 +413,221 @@ fn decode_loop(
     Ok(())
 }
 
+/// Spawn a decoder for fragmented MP4 (moov/moof/mdat) reading sequentially from
+/// a SharedStream that is filled in the background. Avoids Symphonia's full-file
+/// MP4 probe scan; decodes AAC access units from each moof sample table directly.
+pub fn spawn_fragmented_decoder(
+    shared: Arc<crate::buffer::SharedStream>,
+    init: crate::frag_mp4::FragInit,
+    decode_only: bool,
+    ctl: Arc<PlaybackCtl>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("kordwin-audio-frag".into())
+        .spawn(move || {
+            let ctl_panic = ctl.clone();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                decode_fragmented_loop(shared, init, decode_only, &ctl)
+            }));
+            match outcome {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    log::error!("decode worker error: {e:#}");
+                    ctl_panic.set_error(format!("播放出现内部错误：{e:#}，请点击重试"));
+                }
+                Err(_) => {
+                    log::error!("decode worker panic caught panic=true");
+                    ctl_panic.set_error("播放出现内部错误：解码线程异常，请点击重试".into());
+                }
+            }
+        })
+        .expect("spawn fragmented decode thread")
+}
+
+fn decode_fragmented_loop(
+    shared: Arc<crate::buffer::SharedStream>,
+    init: crate::frag_mp4::FragInit,
+    decode_only: bool,
+    ctl: &Arc<PlaybackCtl>,
+) -> Result<()> {
+    use crate::frag_mp4::{parse_box, parse_moof};
+    use symphonia::core::codecs::{CodecParameters, DecoderOptions, CODEC_TYPE_AAC};
+    use symphonia::core::formats::Packet;
+
+    let mut params = CodecParameters::new();
+    params
+        .for_codec(CODEC_TYPE_AAC)
+        .with_extra_data(init.asc.clone().into_boxed_slice())
+        .with_sample_rate(init.sample_rate);
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&params, &DecoderOptions::default())
+        .context("make fragmented AAC decoder")?;
+    let (mut out, note) = open_output(init.sample_rate, 2, decode_only);
+    log::info!(
+        "decode started fragmented=true track={} sample_rate={} channels={} asc_bytes={} output={} note={note}",
+        init.track_id,
+        init.sample_rate,
+        init.channels,
+        init.asc.len(),
+        out.kind()
+    );
+    *ctl.started.lock().unwrap() = Some(Instant::now());
+    let mut offset = init.moov_end;
+    let mut fragments: Vec<(u64, u64)> = Vec::new(); // (moof_offset, start_ts_ms)
+    let mut first_frame = false;
+    let mut total_samples = 0u64;
+    let timeout = Duration::from_secs(30);
+    loop {
+        if ctl.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        if let Some(target_secs) = ctl.take_seek() {
+            let target_ms = (target_secs.max(0.0) * 1000.0) as u64;
+            let mut chosen = fragments.first().map(|f| f.0).unwrap_or(init.moov_end);
+            for (moof_off, start_ms) in &fragments {
+                if *start_ms <= target_ms {
+                    chosen = *moof_off;
+                }
+            }
+            offset = chosen;
+            decoder.reset();
+            ctl.position_ms.store(target_ms, Ordering::Relaxed);
+            ctl.seeks.fetch_add(1, Ordering::Relaxed);
+            log::info!("seek target_secs={target_secs:.2} result=ok mode=fragment");
+        }
+        if ctl.paused.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(15));
+            continue;
+        }
+        let Some(head) = shared.copy_range(offset, 8, timeout) else {
+            if shared.is_done() {
+                break;
+            }
+            return Err(anyhow!("fragmented header timeout offset={offset}"));
+        };
+        let Some(h8) = parse_box(&head, 0, offset) else {
+            return Err(anyhow!("fragmented invalid box header offset={offset}"));
+        };
+        let (size, kind, header_len) = if h8.size == 1 {
+            let Some(h16) = shared.copy_range(offset, 16, timeout) else {
+                return Err(anyhow!("fragmented extended header timeout"));
+            };
+            let Some(hx) = parse_box(&h16, 0, offset) else {
+                return Err(anyhow!("fragmented invalid extended box"));
+            };
+            (hx.size, hx.kind, hx.header_len)
+        } else {
+            (h8.size, h8.kind, h8.header_len)
+        };
+        if size < header_len || size > 64 * 1024 * 1024 {
+            return Err(anyhow!("fragmented invalid box size={size}"));
+        }
+        if &kind == b"moof" {
+            let Some(moof_bytes) = shared.copy_range(offset, size as usize, timeout) else {
+                if shared.is_done() {
+                    break;
+                }
+                return Err(anyhow!("fragmented moof timeout offset={offset}"));
+            };
+            let samples = parse_moof(&moof_bytes, offset, init.timescale);
+            if let Some(first) = samples.first() {
+                let start_ms = first.timestamp.saturating_mul(1000) / init.timescale.max(1) as u64;
+                fragments.push((offset, start_ms));
+            }
+            for s in &samples {
+                if ctl.stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                if ctl.paused.load(Ordering::SeqCst) {
+                    while ctl.paused.load(Ordering::SeqCst) && !ctl.stop.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                let Some(pkt_bytes) = shared.copy_range(s.offset, s.size as usize, timeout) else {
+                    if shared.is_done() {
+                        log::info!(
+                            "decode eof reason=fragmented_truncated frames={}",
+                            ctl.decoded_frames.load(Ordering::Relaxed)
+                        );
+                        out.finish();
+                        ctl.finished.store(true, Ordering::SeqCst);
+                        return Ok(());
+                    }
+                    return Err(anyhow!("fragmented sample timeout offset={}", s.offset));
+                };
+                let packet = Packet::new_from_slice(
+                    init.track_id,
+                    s.timestamp,
+                    s.duration.max(1) as u64,
+                    &pkt_bytes,
+                );
+                let decoded = match decoder.decode(&packet) {
+                    Ok(d) => d,
+                    Err(symphonia::core::errors::Error::DecodeError(_)) => continue,
+                    Err(e) => return Err(anyhow!("decode fragmented: {e}")),
+                };
+                if decoded.frames() == 0 {
+                    continue;
+                }
+                if !first_frame {
+                    first_frame = true;
+                    ctl.first_decode_frame.store(true, Ordering::Relaxed);
+                }
+                let mut sb = symphonia::core::audio::SampleBuffer::<f32>::new(
+                    decoded.frames() as u64,
+                    *decoded.spec(),
+                );
+                sb.copy_interleaved_ref(decoded);
+                let raw = sb.samples();
+                let ch = init.channels.max(1) as usize;
+                let mut stereo = Vec::with_capacity(raw.len() / ch * 2);
+                for frame in raw.chunks(ch) {
+                    let l = frame.first().copied().unwrap_or(0.0);
+                    let r = frame.get(1).copied().unwrap_or(l);
+                    stereo.push(l.clamp(-1.0, 1.0));
+                    stereo.push(r.clamp(-1.0, 1.0));
+                }
+                let vol = ctl.volume();
+                if (vol - 1.0).abs() > 0.001 {
+                    for x in stereo.iter_mut() {
+                        *x = (*x * vol).clamp(-1.0, 1.0);
+                    }
+                }
+                let frames = (stereo.len() / 2) as u64;
+                out.write(&stereo)?;
+                if !ctl.first_audio_out.swap(true, Ordering::Relaxed) {
+                    log::info!("first_audio_out frames={frames} output={}", out.kind());
+                }
+                ctl.decoded_frames.fetch_add(frames, Ordering::Relaxed);
+                total_samples += 1;
+                if total_samples % 8 == 1 {
+                    ctl.position_ms.store(
+                        s.timestamp.saturating_mul(1000) / init.timescale.max(1) as u64,
+                        Ordering::Relaxed,
+                    );
+                }
+            }
+            offset = offset.saturating_add(size);
+        } else {
+            // Skip ftyp/moov/sidx/mdat/free/mfra/styp boxes without waiting for payload.
+            offset = offset.saturating_add(size);
+        }
+    }
+    out.finish();
+    log::info!(
+        "decode eof reason=fragmented_eof frames={} samples={}",
+        ctl.decoded_frames.load(Ordering::Relaxed),
+        total_samples
+    );
+    log::info!(
+        "audio out finish kind={} frames={}",
+        out.kind(),
+        ctl.decoded_frames.load(Ordering::Relaxed)
+    );
+    ctl.finished.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,6 +734,27 @@ mod tests {
         let reader = StreamReader::new(shared, 96000.0 / 8.0);
         let ctl = Arc::new(PlaybackCtl::default());
         let h = spawn_decoder(reader, 44100, 2, true, ctl.clone(), 12000.0);
+        let start = Instant::now();
+        while !ctl.finished.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(8) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        h.join().unwrap();
+        assert!(ctl.error().is_none(), "decode error: {:?}", ctl.error());
+        assert!(ctl.finished.load(Ordering::SeqCst));
+        assert!(ctl.first_decode_frame.load(Ordering::Relaxed));
+        assert!(ctl.first_audio_out.load(Ordering::Relaxed));
+        assert!(ctl.decoded_frames.load(Ordering::Relaxed) > 4000);
+    }
+    #[test]
+    fn fragmented_aac_mp4_fixture_decodes_to_eof() {
+        let bytes = crate::test_mock::FRAG_AUDIO_FIXTURE.to_vec();
+        let init = crate::frag_mp4::parse_init(&bytes).expect("fragmented init");
+        let shared =
+            crate::buffer::SharedStream::new(bytes.len() as u64 + 4096, Some(bytes.len() as u64));
+        shared.append(&bytes);
+        shared.finish_ok();
+        let ctl = Arc::new(PlaybackCtl::default());
+        let h = spawn_fragmented_decoder(shared, init, true, ctl.clone());
         let start = Instant::now();
         while !ctl.finished.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(8) {
             std::thread::sleep(Duration::from_millis(20));

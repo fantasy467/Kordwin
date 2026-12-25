@@ -180,6 +180,38 @@ impl SharedStream {
     pub fn data_len(&self) -> usize {
         self.inner.lock().unwrap().data.len()
     }
+    /// Wait until `offset+len` bytes are available (or stream ended) and copy them.
+    /// Returns None on timeout/end-of-stream/error/short data.
+    pub fn copy_range(&self, offset: u64, len: usize, timeout: Duration) -> Option<Vec<u8>> {
+        let deadline = Instant::now() + timeout;
+        let mut g = self.inner.lock().unwrap();
+        loop {
+            let need = offset.saturating_add(len as u64);
+            if g.data.len() as u64 >= need {
+                let start = offset as usize;
+                return Some(g.data[start..start + len].to_vec());
+            }
+            if g.cancelled || g.error.is_some() {
+                return None;
+            }
+            if g.done {
+                if offset == g.data.len() as u64 && len == 0 {
+                    return Some(Vec::new());
+                }
+                return None;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (ng, _) = self
+                .cv
+                .wait_timeout(g, (deadline - now).min(Duration::from_millis(250)))
+                .unwrap();
+            g = ng;
+        }
+    }
+
     pub fn wait_for_bytes(&self, bytes: u64, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut g = self.inner.lock().unwrap();
@@ -475,6 +507,45 @@ impl std::fmt::Display for DownloadError {
     }
 }
 
+/// Fetch an exact byte range from the signed stream URL (single range request).
+/// Returns None on transport/status mismatch; never logs URL/query.
+pub async fn fetch_range_bytes(
+    client: &reqwest::Client,
+    url: &str,
+    host: &str,
+    start: u64,
+    end: u64,
+    user_agent: &str,
+) -> Option<Vec<u8>> {
+    if end < start {
+        return None;
+    }
+    let resp = client
+        .get(url)
+        .header("Range", format!("bytes={start}-{end}"))
+        .header("User-Agent", user_agent)
+        .send()
+        .await
+        .ok()?;
+    let status = resp.status().as_u16();
+    if status != 206 && status != 200 {
+        log::info!("range_fetch host={host} start={start} end={end} status={status} ok=false");
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    let want = (end - start + 1) as usize;
+    if status == 206 && bytes.len() > want {
+        return Some(bytes[..want].to_vec());
+    }
+    if status == 200 && start == 0 {
+        return Some(bytes.to_vec());
+    }
+    if status == 206 {
+        return Some(bytes.to_vec());
+    }
+    None
+}
+
 /// Sequential Range downloader. The URL is never logged; only host/status/offset.
 pub async fn download_stream(
     client: reqwest::Client,
@@ -486,10 +557,37 @@ pub async fn download_stream(
     shared: Arc<SharedStream>,
     stop: Arc<AtomicBool>,
 ) -> Result<u64, DownloadError> {
+    download_stream_from(
+        client,
+        url,
+        host,
+        content_length,
+        cap_bytes,
+        user_agent,
+        shared,
+        stop,
+        0,
+    )
+    .await
+}
+
+/// Continue a sequential Range download from `start_offset` (the SharedStream
+/// already holds bytes `0..start_offset` from an initial head fetch).
+pub async fn download_stream_from(
+    client: reqwest::Client,
+    url: String,
+    host: String,
+    content_length: Option<u64>,
+    cap_bytes: u64,
+    user_agent: String,
+    shared: Arc<SharedStream>,
+    stop: Arc<AtomicBool>,
+    start_offset: u64,
+) -> Result<u64, DownloadError> {
     let total = content_length
         .map(|l| l.min(cap_bytes))
         .unwrap_or(cap_bytes);
-    let mut offset = 0u64;
+    let mut offset = start_offset;
     const CHUNK: u64 = 64 * 1024;
     while offset < total {
         if stop.load(Ordering::Relaxed) {

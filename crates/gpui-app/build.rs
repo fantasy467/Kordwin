@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
-    println!("cargo:rustc-env=APP_STAGE=P9-R10");
+    println!("cargo:rustc-env=APP_STAGE=P9-R11");
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../..");
     for f in [
         "packaging/windows/kordwin.rc",

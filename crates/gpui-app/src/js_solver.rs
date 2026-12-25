@@ -11,10 +11,91 @@ use rquickjs::{Context as JsContext, Runtime as JsRuntime};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SOLVER_LIB: &str = include_str!("../assets/yt_solver_lib.min.js");
 const SOLVER_CORE: &str = include_str!("../assets/yt_solver_core.min.js");
+
+struct SendJs<T>(Box<T>);
+// rquickjs without its `parallel` feature marks Context !Send; every access here is
+// serialized by WARM_JS's mutex, so moving the boxed context as part of that state is sound.
+unsafe impl<T> Send for SendJs<T> {}
+impl<T> std::ops::Deref for SendJs<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+struct WarmJs {
+    _rt: SendJs<JsRuntime>,
+    ctx: SendJs<JsContext>,
+    pre: String,
+}
+
+static WARM_JS: Mutex<Option<WarmJs>> = Mutex::new(None);
+
+fn bootstrap_script() -> String {
+    format!(
+        "{SOLVER_LIB}\n\
+function require(name) {{\n  const result = (lib?.lib ?? lib)[name];\n  if (!result) {{\n    throw `Missing library: ${{name}}`;\n  }}\n  return result;\n}}\n\
+if (typeof globalThis.structuredClone !== \"function\") {{\n  globalThis.structuredClone = function(x) {{ return JSON.parse(JSON.stringify(x)); }};\n}}\n\
+{SOLVER_CORE}\n\
+globalThis.__kwSolvePre = function(kind, raw) {{\n  try {{\n    return JSON.stringify({{ ok: true, data: jsc.default({{ type: \"preprocessed\", preprocessed_player: globalThis.__kwPre, requests: [{{ type: kind, challenges: [raw] }}] }}) }});\n  }} catch (e) {{ return JSON.stringify({{ ok: false, error: String(e), stack: e && e.stack ? String(e.stack) : \"\" }}); }}\n}};"
+    )
+}
+
+/// Keep one preprocessed QuickJS context alive process-wide so click-time sig/n
+/// solves do not rebuild the runtime or re-parse the player bundle every time.
+fn install_warm_pre(pre: &str) -> Result<()> {
+    let mut guard = WARM_JS.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_some_and(|w| w.pre == pre) {
+        return Ok(());
+    }
+    if guard.is_none() {
+        let rt = Box::new(JsRuntime::new().context("init warm QuickJS runtime")?);
+        rt.set_memory_limit(512 * 1024 * 1024);
+        rt.set_max_stack_size(8 * 1024 * 1024);
+        let ctx = Box::new(JsContext::full(&rt).context("init warm QuickJS context")?);
+        ctx.with(|ctx| ctx.eval::<(), _>(bootstrap_script()))
+            .map_err(|e| {
+                anyhow!(
+                    "warm_quickjs_bootstrap: {}",
+                    summarize_js_error(&format!("{e}"))
+                )
+            })?;
+        *guard = Some(WarmJs {
+            _rt: SendJs(rt),
+            ctx: SendJs(ctx),
+            pre: String::new(),
+        });
+    }
+    let warm = guard.as_mut().expect("warm js");
+    let quoted = serde_json::to_string(pre)?;
+    warm.ctx
+        .with(|ctx| ctx.eval::<(), _>(format!("globalThis.__kwPre = {quoted};")))
+        .map_err(|e| anyhow!("warm_quickjs_pre: {}", summarize_js_error(&format!("{e}"))))?;
+    warm.pre = pre.to_string();
+    Ok(())
+}
+
+fn warm_solve(kind: &str, raw: &str, pre: &str) -> Result<(String, Option<String>)> {
+    install_warm_pre(pre)?;
+    let guard = WARM_JS.lock().unwrap_or_else(|e| e.into_inner());
+    let warm = guard.as_ref().ok_or_else(|| anyhow!("warm_js_missing"))?;
+    let script = format!(
+        "__kwSolvePre({}, {})",
+        serde_json::to_string(kind)?,
+        serde_json::to_string(raw)?
+    );
+    let output: String = warm
+        .ctx
+        .with(|ctx| ctx.eval(script))
+        .map_err(|e| anyhow!("quickjs_eval: {}", summarize_js_error(&format!("{e}"))))?;
+    drop(guard);
+    parse_solve_output(&output, raw)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PlayerJsMeta {
@@ -45,6 +126,10 @@ impl PlayerJsSolver {
 
     pub fn sts(&self) -> Option<u64> {
         self.sts
+    }
+
+    pub fn preprocessed_len(&self) -> usize {
+        self.preprocessed.as_ref().map(|p| p.len()).unwrap_or(0)
     }
 
     fn latest_js(&self) -> PathBuf {
@@ -145,6 +230,74 @@ impl PlayerJsSolver {
         Ok(meta)
     }
 
+    /// Generate/load the EJS-preprocessed player bundle once and persist it. This
+    /// is the expensive step (~seconds on cold QuickJS); background prewarm keeps
+    /// the first click on the preprocessed fast path.
+    pub fn preprocess(&mut self) -> Result<()> {
+        if self.preprocessed.is_some() {
+            return Ok(());
+        }
+        let Some(code) = self.code.as_deref() else {
+            return Err(anyhow!("player_js_not_loaded"));
+        };
+        let input = json!({
+            "type": "player",
+            "player": code,
+            "requests": [],
+            "output_preprocessed": true,
+        });
+        let wrapped = self.eval_payload(&input)?;
+        let pre = wrapped
+            .get("preprocessed_player")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| anyhow!("preprocess_missing_output"))?;
+        if pre.len() < 1_000 {
+            return Err(anyhow!("preprocess_too_small"));
+        }
+        let _ = std::fs::create_dir_all(&self.cache_dir);
+        let _ = std::fs::write(self.latest_preprocessed(), pre);
+        self.preprocessed = Some(pre.to_string());
+        install_warm_pre(pre)?;
+        Ok(())
+    }
+
+    fn eval_payload(&self, input: &Value) -> Result<Value> {
+        let input_json = serde_json::to_string(input)?;
+        let script = format!(
+            "{SOLVER_LIB}\n\
+function require(name) {{\n  const result = (lib?.lib ?? lib)[name];\n  if (!result) {{\n    throw `Missing library: ${{name}}`;\n  }}\n  return result;\n}}\n\
+if (typeof globalThis.structuredClone !== \"function\") {{\n  globalThis.structuredClone = function(x) {{ return JSON.parse(JSON.stringify(x)); }};\n}}\n\
+{SOLVER_CORE}\n\
+JSON.stringify((() => {{\n  try {{ return {{ ok: true, data: jsc.default({input_json}) }}; }}\n  catch (e) {{ return {{ ok: false, error: String(e), stack: e && e.stack ? String(e.stack) : \"\" }}; }}\n}})())"
+        );
+        let rt = JsRuntime::new().context("init QuickJS runtime")?;
+        rt.set_memory_limit(512 * 1024 * 1024);
+        rt.set_max_stack_size(8 * 1024 * 1024);
+        let ctx = JsContext::full(&rt).context("init QuickJS context")?;
+        let output: String = ctx
+            .with(|ctx| ctx.eval(script))
+            .map_err(|e| anyhow!("quickjs_eval: {}", summarize_js_error(&format!("{e}"))))?;
+        let wrapped: Value =
+            serde_json::from_str(&output).map_err(|e| anyhow!("solver_json: {e}"))?;
+        if wrapped.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+            let err = wrapped
+                .get("error")
+                .and_then(|x| x.as_str())
+                .unwrap_or("solver_threw");
+            let stack = wrapped.get("stack").and_then(|x| x.as_str()).unwrap_or("");
+            let combined = if stack.is_empty() {
+                err.to_string()
+            } else {
+                format!("{err} @ {}", stack.replace('\n', " | "))
+            };
+            return Err(anyhow!("solver_threw: {}", summarize_js_error(&combined)));
+        }
+        wrapped
+            .get("data")
+            .cloned()
+            .ok_or_else(|| anyhow!("solver_missing_data"))
+    }
+
     /// Solve one n challenge using the loaded player JS (raw or cached preprocessed).
     pub fn solve_n(&mut self, raw_n: &str) -> Result<String> {
         if raw_n.is_empty() {
@@ -223,20 +376,15 @@ impl PlayerJsSolver {
         let Some(code) = self.code.as_deref() else {
             return Err(anyhow!("player_js_not_loaded"));
         };
-        let input = if let Some(pre) = preprocessed {
-            json!({
-                "type": "preprocessed",
-                "preprocessed_player": pre,
-                "requests": [{"type": kind, "challenges": [raw]}],
-            })
-        } else {
-            json!({
-                "type": "player",
-                "player": code,
-                "requests": [{"type": kind, "challenges": [raw]}],
-                "output_preprocessed": true,
-            })
-        };
+        if let Some(pre) = preprocessed {
+            return warm_solve(kind, raw, pre);
+        }
+        let input = json!({
+            "type": "player",
+            "player": code,
+            "requests": [{"type": kind, "challenges": [raw]}],
+            "output_preprocessed": true,
+        });
         let input_json = serde_json::to_string(&input)?;
         let script = format!(
             "{SOLVER_LIB}\n\
@@ -253,58 +401,61 @@ JSON.stringify((() => {{\n  try {{ return {{ ok: true, data: jsc.default({input_
         let output: String = ctx
             .with(|ctx| ctx.eval(script))
             .map_err(|e| anyhow!("quickjs_eval: {}", summarize_js_error(&format!("{e}"))))?;
-        let wrapped: Value =
-            serde_json::from_str(&output).map_err(|e| anyhow!("solver_json: {e}"))?;
-        if wrapped.get("ok").and_then(|x| x.as_bool()) != Some(true) {
-            let err = wrapped
-                .get("error")
-                .and_then(|x| x.as_str())
-                .unwrap_or("solver_threw");
-            let stack = wrapped.get("stack").and_then(|x| x.as_str()).unwrap_or("");
-            let combined = if stack.is_empty() {
-                err.to_string()
-            } else {
-                format!("{err} @ {}", stack.replace('\n', " | "))
-            };
-            return Err(anyhow!("solver_threw: {}", summarize_js_error(&combined)));
-        }
-        let value = wrapped
-            .get("data")
-            .cloned()
-            .ok_or_else(|| anyhow!("solver_missing_data"))?;
-        if value.get("type").and_then(|x| x.as_str()) == Some("error") {
-            let err = value
-                .get("error")
-                .and_then(|x| x.as_str())
-                .map(summarize_js_error)
-                .unwrap_or_else(|| "unknown_error".into());
-            return Err(anyhow!("solver_error: {err}"));
-        }
-        let response = value
-            .get("responses")
-            .and_then(|x| x.as_array())
-            .and_then(|a| a.first())
-            .ok_or_else(|| anyhow!("solver_missing_response"))?;
-        if response.get("type").and_then(|x| x.as_str()) != Some("result") {
-            let err = response
-                .get("error")
-                .and_then(|x| x.as_str())
-                .map(summarize_js_error)
-                .unwrap_or_else(|| "solver_response_error".into());
-            return Err(anyhow!("solver_error: {err}"));
-        }
-        let solved = response
-            .get("data")
-            .and_then(|d| d.get(raw))
-            .and_then(|x| x.as_str())
-            .ok_or_else(|| anyhow!("solver_missing_result"))?
-            .to_string();
-        let preprocessed = value
-            .get("preprocessed_player")
-            .and_then(|x| x.as_str())
-            .map(str::to_string);
-        Ok((solved, preprocessed))
+        parse_solve_output(&output, raw)
     }
+}
+
+fn parse_solve_output(output: &str, raw: &str) -> Result<(String, Option<String>)> {
+    let wrapped: Value = serde_json::from_str(output).map_err(|e| anyhow!("solver_json: {e}"))?;
+    if wrapped.get("ok").and_then(|x| x.as_bool()) != Some(true) {
+        let err = wrapped
+            .get("error")
+            .and_then(|x| x.as_str())
+            .unwrap_or("solver_threw");
+        let stack = wrapped.get("stack").and_then(|x| x.as_str()).unwrap_or("");
+        let combined = if stack.is_empty() {
+            err.to_string()
+        } else {
+            format!("{err} @ {}", stack.replace('\n', " | "))
+        };
+        return Err(anyhow!("solver_threw: {}", summarize_js_error(&combined)));
+    }
+    let value = wrapped
+        .get("data")
+        .cloned()
+        .ok_or_else(|| anyhow!("solver_missing_data"))?;
+    if value.get("type").and_then(|x| x.as_str()) == Some("error") {
+        let err = value
+            .get("error")
+            .and_then(|x| x.as_str())
+            .map(summarize_js_error)
+            .unwrap_or_else(|| "unknown_error".into());
+        return Err(anyhow!("solver_error: {err}"));
+    }
+    let response = value
+        .get("responses")
+        .and_then(|x| x.as_array())
+        .and_then(|a| a.first())
+        .ok_or_else(|| anyhow!("solver_missing_response"))?;
+    if response.get("type").and_then(|x| x.as_str()) != Some("result") {
+        let err = response
+            .get("error")
+            .and_then(|x| x.as_str())
+            .map(summarize_js_error)
+            .unwrap_or_else(|| "solver_response_error".into());
+        return Err(anyhow!("solver_error: {err}"));
+    }
+    let solved = response
+        .get("data")
+        .and_then(|d| d.get(raw))
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| anyhow!("solver_missing_result"))?
+        .to_string();
+    let preprocessed = value
+        .get("preprocessed_player")
+        .and_then(|x| x.as_str())
+        .map(str::to_string);
+    Ok((solved, preprocessed))
 }
 
 /// Extract the player JS `signatureTimestamp` (STS) so the player request matches the JS version.

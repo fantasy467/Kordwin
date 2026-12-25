@@ -246,6 +246,17 @@ impl PlayerEngine {
     pub fn retry(&self) {
         self.send(Cmd::Retry);
     }
+    /// Wait for the background player_js prewarm to finish (smoke/tests only).
+    pub fn wait_js_warm(&self, timeout: Duration) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < timeout {
+            if JS_WARM_READY.load(Ordering::Relaxed) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        JS_WARM_READY.load(Ordering::Relaxed)
+    }
     pub fn snapshot(&self) -> PlaybackSnapshot {
         self.snapshot.lock().map(|g| g.clone()).unwrap_or_default()
     }
@@ -262,6 +273,31 @@ async fn worker_loop(
     let relay_port = relay.addr().port();
     let mut relays = vec![relay];
     let mut egress = build_local_egress(data_dir, relay_port)?;
+    if std::env::var_os("KORDWIN_TEST_HTTP_BASE").is_none() {
+        let warm_egress = egress.clone();
+        let warm_dir = data_dir.join("audio-cache");
+        tokio::spawn(async move {
+            let mut resolver = StreamResolver::new(
+                warm_egress,
+                audio_config::SessionInfo::default(),
+                None,
+                "auto",
+                warm_dir,
+            );
+            match resolver.prewarm_js().await {
+                Ok((ms, sig, n)) => {
+                    JS_WARM_READY.store(true, Ordering::Relaxed);
+                    log::info!(
+                        "js_warm ready_ms={ms} sig_preprocessed_ready={sig} n_preprocessed_ready={n}"
+                    );
+                }
+                Err(e) => {
+                    let safe: String = e.to_string().chars().take(160).collect();
+                    log::warn!("js_warm failed error={safe}");
+                }
+            }
+        });
+    }
     // Only server-validated sessions are pushed in via Cmd::ReloadSession.
     let mut session = audio_config::SessionInfo::default();
     let po_token = audio_config::load_po_token(data_dir);
@@ -494,6 +530,7 @@ pub fn classify_download_error(err: &str) -> String {
 }
 
 static PREFETCH_BUSY: AtomicBool = AtomicBool::new(false);
+static JS_WARM_READY: AtomicBool = AtomicBool::new(false);
 
 #[allow(clippy::too_many_arguments)]
 async fn play_from_index(
@@ -637,6 +674,48 @@ async fn play_from_index(
         let stop_dl = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop2 = stop_dl.clone();
         let client = egress.client_for(&stream.host).clone();
+        // Fragmented MP4 (YouTube DASH: moov in front + moof/mdat fragments). Fetch
+        // the first <=512 KiB head once, parse init + first fragment, then let the
+        // background Range downloader continue from head_len.
+        let mut frag_init: Option<crate::frag_mp4::FragInit> = None;
+        let mut frag_head_len = 0u64;
+        let mut frag_first_ms = 0u64;
+        if stream.format.init_range.is_some() || stream.format.index_range.is_some() {
+            if let Some(total) = cl {
+                let end = 524_288u64.min(total).saturating_sub(1);
+                let fetch_start = Instant::now();
+                if let Some(head) = tokio::time::timeout(
+                    Duration::from_secs(4),
+                    crate::buffer::fetch_range_bytes(&client, &dl_url, &dl_host, 0, end, &dl_ua),
+                )
+                .await
+                .ok()
+                .flatten()
+                {
+                    if let Some(init) = crate::frag_mp4::parse_init(&head) {
+                        frag_first_ms = fetch_start.elapsed().as_millis() as u64 + 1;
+                        frag_head_len = head.len() as u64;
+                        shared.append(&head);
+                        log::info!(
+                            "frag_mp4 init_ok head_bytes={} moov_end={} track={} timescale={} sample_rate={} channels={} asc_bytes={}",
+                            head.len(),
+                            init.moov_end,
+                            init.track_id,
+                            init.timescale,
+                            init.sample_rate,
+                            init.channels,
+                            init.asc.len()
+                        );
+                        frag_init = Some(init);
+                    } else {
+                        log::info!(
+                            "frag_mp4 init_not_fragmented head_bytes={} fallback=tail_or_probe",
+                            head.len()
+                        );
+                    }
+                }
+            }
+        }
         if let Ok(mut s) = snap.lock() {
             s.duration_secs = stream
                 .format
@@ -654,7 +733,7 @@ async fn play_from_index(
         let dl_host_task = dl_host.clone();
         let dl_ua_task = dl_ua.clone();
         let dl_task = tokio::spawn(async move {
-            let res = crate::buffer::download_stream(
+            let res = crate::buffer::download_stream_from(
                 dl_client,
                 dl_url_task,
                 dl_host_task,
@@ -663,6 +742,7 @@ async fn play_from_index(
                 dl_ua_task,
                 shared2,
                 stop2,
+                frag_head_len,
             )
             .await;
             log::info!(
@@ -674,29 +754,38 @@ async fn play_from_index(
         });
         // Fetch only the trailing window containing moov so Symphonia never waits
         // for the full 2.6 MB sequential body before probing.
-        let tail_prefetch = if let Some(total) = cl {
-            tokio::time::timeout(
-                Duration::from_secs(3),
-                crate::buffer::prefetch_tail_range(
-                    &client, &dl_url, &dl_host, total, 131_072, &dl_ua,
-                ),
-            )
-            .await
-            .ok()
-            .flatten()
+        let tail_prefetch = if frag_init.is_none() {
+            if let Some(total) = cl {
+                tokio::time::timeout(
+                    Duration::from_secs(3),
+                    crate::buffer::prefetch_tail_range(
+                        &client, &dl_url, &dl_host, total, 131_072, &dl_ua,
+                    ),
+                )
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
+            }
         } else {
             None
         };
         let tail_len = tail_prefetch.as_ref().map(|t| t.len()).unwrap_or(0);
         timeline.moov_ready_ms = play_start.elapsed().as_millis() as u64;
         log::info!(
-            "play_timeline play_id={play_id} stage=moov_ready elapsed_ms={} tail_bytes={tail_len}",
-            timeline.moov_ready_ms
+            "play_timeline play_id={play_id} stage=moov_ready elapsed_ms={} tail_bytes={tail_len} fragmented={} frag_head_bytes={frag_head_len}",
+            timeline.moov_ready_ms,
+            frag_init.is_some()
         );
         // Pre-buffer: ~3s worth or 64 KiB (whichever first/done), with prompt cancel handling.
         let target = 64 * 1024u64;
         let wait_start = Instant::now();
-        let mut http_first_ms = 0u64;
+        let mut http_first_ms = if frag_init.is_some() {
+            frag_first_ms
+        } else {
+            0u64
+        };
         let mut early_stop = false;
         let mut early_clear = false;
         let mut early_next: Option<usize> = None;
@@ -817,15 +906,13 @@ async fn play_from_index(
         let vol = snap.lock().map(|s| s.volume).unwrap_or(0.8);
         ctl.set_volume(if muted { 0.0 } else { vol });
         let tail_arc = tail_prefetch.map(Arc::new);
-        let reader = crate::buffer::StreamReader::new_with_tail(shared.clone(), bps, tail_arc);
-        let decode_handle = crate::audio::spawn_decoder(
-            reader,
-            44100,
-            2,
-            std::env::args().any(|a| a == "--decode-only"),
-            ctl.clone(),
-            bps,
-        );
+        let decode_only = std::env::args().any(|a| a == "--decode-only");
+        let decode_handle = if let Some(init) = frag_init {
+            crate::audio::spawn_fragmented_decoder(shared.clone(), init, decode_only, ctl.clone())
+        } else {
+            let reader = crate::buffer::StreamReader::new_with_tail(shared.clone(), bps, tail_arc);
+            crate::audio::spawn_decoder(reader, 44100, 2, decode_only, ctl.clone(), bps)
+        };
         let volume = vol;
         let mut next_track = false;
         let mut stop_all = false;
@@ -1412,6 +1499,64 @@ mod tests_p9r4 {
         engine.stop();
         drop(engine);
         std::thread::sleep(Duration::from_millis(150));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn p9r11_fragmented_mp4_streaming_first_audio_and_idle() {
+        use crate::audio_config::SessionInfo;
+        use crate::test_mock::{EnvGuard, MockServer};
+        let mock = MockServer::start();
+        mock.with_state(|s| s.fragmented_audio = true);
+        let _env = EnvGuard::set_base(&mock.base);
+        let dir = temp_dir("r11-frag");
+        let engine = PlayerEngine::new(dir.clone());
+        engine.reload_session(SessionInfo {
+            cookie_header: "SAPISID=fresh_sap; SID=fresh_sid".into(),
+            sapisid: Some("fresh_sap".into()),
+            cookie_count: 2,
+            source: "test",
+        });
+        assert!(wait_until(10000, || engine.snapshot().session_ready));
+        let q = vec![QueueItem {
+            video_id: "mockfrag1".into(),
+            title: "Frag Short".into(),
+            artist: String::new(),
+            duration_secs: Some(2),
+            thumbnail_url: None,
+        }];
+        let start = Instant::now();
+        engine.play_queue(q, 0);
+        assert!(
+            wait_until(6000, || {
+                let s = engine.snapshot();
+                s.playing && s.transport == "playing"
+            }),
+            "fragmented first audio did not start; snap={:?}",
+            engine.snapshot()
+        );
+        let elapsed = start.elapsed();
+        let tl = last_play_timeline();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "fragmented start too slow: {elapsed:?}"
+        );
+        assert!(
+            tl.bytes_before_first_audio <= 512 * 1024,
+            "bytes={}",
+            tl.bytes_before_first_audio
+        );
+        assert_eq!(tl.underruns_before_first_audio, 0);
+        assert!(
+            wait_until(8000, || {
+                let s = engine.snapshot();
+                !s.playing && !s.loading && s.transport == "idle" && s.error.is_none()
+            }),
+            "fragmented track did not reach idle cleanly; snap={:?}",
+            engine.snapshot()
+        );
+        engine.stop();
+        drop(engine);
+        std::thread::sleep(Duration::from_millis(120));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

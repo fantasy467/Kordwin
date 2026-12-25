@@ -1,4 +1,4 @@
-﻿; Kordwin P9-R10 中文安装器（NSIS，per-user，无需管理员）
+﻿; Kordwin P9-R11 中文安装器（NSIS，per-user，无需管理员）
 ; 静默安装/升级：/S /D=目录（/D= 必须最后）；静默卸载：/S
 Unicode true
 !include "MUI2.nsh"
@@ -12,7 +12,7 @@ Unicode true
   !error "STAGE define is required"
 !endif
 !ifndef OUTFILE
-  !define OUTFILE "out\kordwin-setup-p9-r10.exe"
+  !define OUTFILE "out\kordwin-setup-p9-r11.exe"
 !endif
 
 Name "Kordwin"

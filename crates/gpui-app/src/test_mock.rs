@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 pub const AUDIO_FIXTURE: &[u8] = include_bytes!("../fixtures/short.m4a");
+pub const FRAG_AUDIO_FIXTURE: &[u8] = include_bytes!("../fixtures/frag_short.m4a");
 
 /// Build a ~2.4 MiB MP4 by inserting a trailing `free` box before `moov`.
 /// `mdat` offsets stay valid, `moov` stays at EOF, and slow-mock tests can delay
@@ -44,6 +45,8 @@ pub struct MockState {
     pub player_expected_origin: String,
     /// Test-only: delay responses after the first 8 KiB of /audio (ms).
     pub audio_delay_ms: u64,
+    /// Test-only: serve fragmented MP4 (moov front + moof/mdat) fixture.
+    pub fragmented_audio: bool,
 }
 
 impl Default for MockState {
@@ -56,6 +59,7 @@ impl Default for MockState {
             player_require_auth: true,
             player_expected_origin: "https://music.youtube.com".into(),
             audio_delay_ms: 0,
+            fragmented_audio: false,
         }
     }
 }
@@ -244,7 +248,15 @@ fn handle(mut stream: TcpStream, state: &Arc<Mutex<MockState>>, base: &str) -> s
                 )
             })
             .unwrap_or((0, None));
-        let total = audio_bytes().len() as u64;
+        let total = if state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .fragmented_audio
+        {
+            FRAG_AUDIO_FIXTURE.len() as u64
+        } else {
+            audio_bytes().len() as u64
+        };
         // Slow body chunks (to prove streaming first-audio) but never delay the tail
         // moov probe range or the first 64 KiB chunk.
         let is_tail_probe = range_end.map(|e| e + 1 >= total).unwrap_or(false)
@@ -327,22 +339,40 @@ fn route(
             });
             return json(&v);
         }
+        let (len, extra) = if st.fragmented_audio {
+            (
+                FRAG_AUDIO_FIXTURE.len().to_string(),
+                serde_json::json!({"initRange": {"start": "0", "end": "728"}, "indexRange": {"start": "729", "end": "1356"}}),
+            )
+        } else {
+            (audio_bytes().len().to_string(), serde_json::json!({}))
+        };
+        let mut fmt = serde_json::json!({
+            "itag": 140,
+            "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+            "bitrate": 96000,
+            "contentLength": len,
+            "approxDurationMs": "1500",
+            "audioQuality": "AUDIO_QUALITY_MEDIUM",
+            "url": format!("{base}/audio")
+        });
+        if let (Some(obj), Some(extra_obj)) = (fmt.as_object_mut(), extra.as_object()) {
+            for (k, v) in extra_obj {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
         let v = serde_json::json!({
             "playabilityStatus": {"status": "OK"},
-            "streamingData": {"adaptiveFormats": [{
-                "itag": 140,
-                "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
-                "bitrate": 96000,
-                "contentLength": audio_bytes().len().to_string(),
-                "approxDurationMs": "1500",
-                "audioQuality": "AUDIO_QUALITY_MEDIUM",
-                "url": format!("{base}/audio")
-            }]}
+            "streamingData": {"adaptiveFormats": [fmt]}
         });
         return json(&v);
     }
     if path == "/audio" {
-        let audio = audio_bytes();
+        let audio = if st.fragmented_audio {
+            FRAG_AUDIO_FIXTURE.to_vec()
+        } else {
+            audio_bytes()
+        };
         let total = audio.len();
         if let Some(range) = headers.get("range") {
             if let Some(rest) = range.strip_prefix("bytes=") {

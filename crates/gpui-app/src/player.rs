@@ -12,7 +12,7 @@ use anyhow::{anyhow, Result};
 use kordwin_proxy::Egress;
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy)]
@@ -192,6 +192,7 @@ impl std::fmt::Debug for ResolvedStream {
 }
 
 pub static JS_WARM_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static WARM_VISITOR: Mutex<Option<String>> = Mutex::new(None);
 
 pub struct StreamResolver {
     egress: Arc<Egress>,
@@ -255,6 +256,12 @@ impl StreamResolver {
             self.visitor_source = "local-fallback-refresh";
         }
         if self.visitor_data.is_none() {
+            if let Some(v) = WARM_VISITOR.lock().ok().and_then(|g| g.clone()) {
+                self.visitor_data = Some(v);
+                self.visitor_source = "prewarm-bootstrap";
+            }
+        }
+        if self.visitor_data.is_none() {
             match self
                 .egress
                 .get_text(&format!("{}/", http_base("music.youtube.com")))
@@ -284,26 +291,39 @@ impl StreamResolver {
                 }
             }
         }
-        let sts = match self
-            .egress
-            .get_text(&format!("{}/", http_base("www.youtube.com")))
-            .await
-        {
-            Ok((status, html)) if (200..300).contains(&status) => {
-                ytm_api::client::extract_sts(&html)
-            }
-            Ok((status, _)) => {
-                log::warn!("fetch_sts http_status={status} sts=missing");
-                None
-            }
-            Err(e) => {
-                log::warn!(
-                    "fetch_sts network_error={} sts=missing",
-                    sanitize_reason(&format!("{e:#}"))
-                );
-                None
+        let sts = if let Some(sts) = self.js_solver.sts() {
+            // The cached player JS already carries signatureTimestamp; avoid a second
+            // homepage round-trip on the click path.
+            Some(sts)
+        } else {
+            match self
+                .egress
+                .get_text(&format!("{}/", http_base("www.youtube.com")))
+                .await
+            {
+                Ok((status, html)) if (200..300).contains(&status) => {
+                    ytm_api::client::extract_sts(&html)
+                }
+                Ok((status, _)) => {
+                    log::warn!("fetch_sts http_status={status} sts=missing");
+                    None
+                }
+                Err(e) => {
+                    log::warn!(
+                        "fetch_sts network_error={} sts=missing",
+                        sanitize_reason(&format!("{e:#}"))
+                    );
+                    None
+                }
             }
         };
+        if let Some(v) = self.visitor_data.as_ref() {
+            if let Ok(mut g) = WARM_VISITOR.lock() {
+                if g.is_none() {
+                    *g = Some(v.clone());
+                }
+            }
+        }
         (self.visitor_data.clone().unwrap_or_default(), sts)
     }
 
@@ -316,11 +336,14 @@ impl StreamResolver {
             .ensure_loaded(&self.egress, "dQw4w9WgXcQ", false, None)
             .await?;
         self.js_solver.preprocess()?;
+        // Warm the visitor bootstrap while background worker is already doing I/O.
+        let _ = self.ensure_visitor_and_sts(false).await;
         let ready = self.js_solver.preprocessed_len();
         Ok((start.elapsed().as_millis() as u64, ready > 0, ready > 0))
     }
 
     pub async fn resolve(&mut self, video_id: &str, attempt: u32) -> Result<ResolvedStream> {
+        let resolve_start = Instant::now();
         let _warm_guard = JS_WARM_LOCK.lock().await;
         let refresh = attempt > 0;
         // Load the matching player JS first so its signatureTimestamp is sent to the
@@ -361,7 +384,13 @@ impl StreamResolver {
                 }
             }
         };
+        let preload_ms = resolve_start.elapsed().as_millis() as u64;
+        let visitor_start = Instant::now();
         let (visitor, html_sts) = self.ensure_visitor_and_sts(refresh).await;
+        log::info!(
+            "player stage preload_ms={preload_ms} visitor_sts_ms={}",
+            visitor_start.elapsed().as_millis()
+        );
         let solver_sts = self.js_solver.sts();
         let sts = solver_sts.or(html_sts);
         log::info!(
@@ -470,6 +499,7 @@ impl StreamResolver {
             if let Some(ua) = ua.as_deref() {
                 headers.push(("User-Agent", ua));
             }
+            let http_start = Instant::now();
             let (status, text) = match self.egress.post_json(&url, &body, &headers).await {
                 Ok(r) => r,
                 Err(e) => {
@@ -483,10 +513,11 @@ impl StreamResolver {
                 }
             };
             log::info!(
-                "player http client={} status={} body_bytes={}",
+                "player http client={} status={} body_bytes={} elapsed_ms={}",
                 profile.key,
                 status,
-                text.len()
+                text.len(),
+                http_start.elapsed().as_millis()
             );
             if status == 403 || status == 429 || status >= 500 || status == 400 {
                 let hint = serde_json::from_str::<Value>(&text)

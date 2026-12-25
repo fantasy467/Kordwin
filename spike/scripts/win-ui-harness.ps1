@@ -298,3 +298,15 @@ function Capture-AppScreenshot {
     try { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue } catch {}
     $lines | Tee-Object -FilePath $logPath
 }
+
+function Get-HelperExitCode {
+    param($Proc, [string]$OutPath, [string]$ErrPath = "")
+    $code = $null
+    try { $code = $Proc.ExitCode } catch {}
+    if ($null -eq $code) {
+        $txt = (Get-Content $OutPath -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content $ErrPath -Raw -ErrorAction SilentlyContinue)
+        if ($txt -match "LOGIN_HELPER_DONE .*code=(\d+)") { return [int]$Matches[1] }
+    }
+    if ($null -eq $code) { return -999 }
+    return [int]$code
+}

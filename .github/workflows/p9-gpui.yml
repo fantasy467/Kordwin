@@ -496,8 +496,8 @@ jobs:
             # Proxy starts working; the test-only timer invokes the same retry handler as the in-page button/F5.
             "ok" | Set-Content -Encoding ascii $state
             if (-not $p.WaitForExit(20000)) { try { $p.Kill() } catch {}; throw "helper did not finish after retry" }
-            $code = $p.ExitCode
             $out = ((Get-Content $outPath -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content $errPath -Raw -ErrorAction SilentlyContinue)).Trim()
+            $code = Get-HelperExitCode $p $outPath $errPath
             $logTxt = Get-Content $appLog -Raw -ErrorAction SilentlyContinue
             Copy-Item $appLog "out/p9-r6-windows/login-helper-app-retry.log" -Force
             $ulog = Get-Content $plog -Raw -ErrorAction SilentlyContinue
@@ -570,8 +570,8 @@ jobs:
             while (-not $p.HasExited -and $swRestart.ElapsedMilliseconds -lt 3000) { Start-Sleep -Milliseconds 20; $p.Refresh() }
             $elapsed = $swRestart.ElapsedMilliseconds
             if (-not $p.HasExited) { try { $p.Kill() } catch {}; throw "$Name did not close within 3s" }
-            $code = $p.ExitCode
             $out = ((Get-Content $outPath -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content $errPath -Raw -ErrorAction SilentlyContinue)).Trim()
+            $code = Get-HelperExitCode $p $outPath $errPath
             $appLog = Join-Path $data "logs\kordwin-gpui.log"
             $logTxt = Get-Content $appLog -Raw -ErrorAction SilentlyContinue
             Copy-Item $appLog "out/p9-r6-windows/login-helper-app-close-$Name.log" -Force
@@ -638,7 +638,7 @@ jobs:
             if ($c2 -ne 7 -or $o2 -notmatch "duplicate=true") { throw "duplicate helper not refused: exit=$c2 out=$o2" }
             if ($p1.HasExited) { throw "first helper exited when duplicate attempted" }
             [WinShot]::PostMessage($h1, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
-            if (-not $p1.WaitForExit(3000) -or $p1.ExitCode -ne 2) { throw "first helper close failed" }
+            if (-not $p1.WaitForExit(3000) -or (Get-HelperExitCode $p1 "out/p9-r6-windows/login-parent-first.out.log" "out/p9-r6-windows/login-parent-first.err.log") -ne 2) { throw "first helper close failed" }
 
             # 2) Parent disappears: helper detects within <=5s, exits 6, cleans profile/WebView2.
             $d2 = Join-Path $base "parent-gone"
@@ -664,8 +664,8 @@ jobs:
             while (-not $p2.HasExited -and $swGone.ElapsedMilliseconds -lt 6000) { Start-Sleep -Milliseconds 50; $p2.Refresh() }
             $elapsed = $swGone.ElapsedMilliseconds
             if (-not $p2.HasExited) { try { $p2.Kill() } catch {}; throw "helper survived parent exit >6s" }
-            $code = $p2.ExitCode
             $out = ((Get-Content "out/p9-r6-windows/login-parent-gone.out.log" -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content "out/p9-r6-windows/login-parent-gone.err.log" -Raw -ErrorAction SilentlyContinue)).Trim()
+            $code = Get-HelperExitCode $p2 "out/p9-r6-windows/login-parent-gone.out.log" "out/p9-r6-windows/login-parent-gone.err.log"
             $log2 = Get-Content $appLog2 -Raw -ErrorAction SilentlyContinue
             Copy-Item $appLog2 "out/p9-r6-windows/login-helper-app-parent-gone.log" -Force
             if ($elapsed -gt 5000 -or $code -ne 6 -or $out -notmatch "outcome=ParentGone" -or $out -notmatch "profile_cleaned=true" -or $log2 -notmatch "parent_gone=true") {
@@ -757,8 +757,8 @@ jobs:
               while (-not $p.HasExited -and $sw.ElapsedMilliseconds -lt 3000) { Start-Sleep -Milliseconds 20; $p.Refresh() }
               $elapsed = $sw.ElapsedMilliseconds
               if (-not $p.HasExited) { try { $p.Kill() } catch {}; throw "real login window did not close within 3s" }
-              $code = $p.ExitCode
               $out = ((Get-Content $outPath -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content $errPath -Raw -ErrorAction SilentlyContinue)).Trim()
+              $code = Get-HelperExitCode $p $outPath $errPath
               $logTxt = Get-Content $appLog -Raw -ErrorAction SilentlyContinue
               Copy-Item $appLog "out/p9-r6-windows/login-helper-app-real-page.log" -Force
               if ($elapsed -gt 2000 -or ($code -ne 2 -and $code -ne 0) -or $out -notmatch "relay_mode=direct_loopback relay_served=[1-9]") {

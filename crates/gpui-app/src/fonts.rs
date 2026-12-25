@@ -533,6 +533,8 @@ mod windows_impl {
         let Some(col) = collection else {
             return SystemFontResolution::failed(true, raw_face, raw_weight, source, "api_failed");
         };
+        let count = unsafe { col.GetFontFamilyCount() };
+        let base = strip_weight_suffix(raw_face);
         // 1) informational string comparison (FULL_NAME or WIN32 family + subfamily).
         for i in 0..count {
             let Ok(family) = (unsafe { col.GetFontFamily(i) }) else {

@@ -508,7 +508,7 @@ jobs:
             $pwM = Save-WindowScreenshot -Handle $hwnd -Path $pwShot
             $swM = Save-ScreenWindowScreenshot -Handle $hwnd -Path $shot
             $m = $pwM
-            if ($null -ne $swM -and ($null -eq $pwM -or $swM.Distinct -gt $pwM.Distinct)) { $m = $swM; Copy-Item $shot $shot -Force }
+            if ($null -ne $swM -and ($null -eq $pwM -or $swM.Distinct -gt $pwM.Distinct)) { $m = $swM }
             elseif ($null -ne $pwM) { Copy-Item $pwShot $shot -Force }
             "LOGIN_ERROR_PAGE_CAPTURE printwindow_nonblack=$($pwM.NonBlackPct) printwindow_distinct=$($pwM.Distinct) screen_nonblack=$($swM.NonBlackPct) screen_distinct=$($swM.Distinct) chosen_nonblack=$($m.NonBlackPct) chosen_distinct=$($m.Distinct)" | Tee-Object -FilePath "out/p9-r6-windows/login-error-page-capture.log"
             if ($null -eq $m -or $m.NonBlackPct -lt 20.0 -or $m.Distinct -lt 8) { throw "error page screenshot is blank printwindow=$($pwM.NonBlackPct)/$($pwM.Distinct) screen=$($swM.NonBlackPct)/$($swM.Distinct)" }

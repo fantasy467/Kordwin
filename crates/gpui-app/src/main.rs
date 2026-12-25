@@ -91,6 +91,7 @@ struct Args {
     set_follow_font: Option<bool>,
     player_state_fixture: Option<String>,
     viewport_smoke: bool,
+    explore_cover_smoke: bool,
     viewport_scroll: Option<usize>,
 }
 
@@ -125,6 +126,7 @@ fn parse_args() -> Args {
         set_follow_font: None,
         player_state_fixture: None,
         viewport_smoke: false,
+        explore_cover_smoke: false,
         viewport_scroll: None,
     };
     let raw: Vec<String> = std::env::args().skip(1).collect();
@@ -146,6 +148,7 @@ fn parse_args() -> Args {
                 a.player_state_fixture = raw.get(i).cloned();
             }
             "--viewport-smoke" => a.viewport_smoke = true,
+            "--explore-cover-smoke" => a.explore_cover_smoke = true,
             "--viewport-scroll" => {
                 i += 1;
                 a.viewport_scroll = raw.get(i).and_then(|s| s.parse::<usize>().ok());
@@ -260,6 +263,14 @@ struct MotionRecord {
 }
 
 #[derive(Clone)]
+struct ShelfSpec {
+    items: Vec<TrackItem>,
+    row: bool,
+    step: f32,
+    limit: usize,
+}
+
+#[derive(Clone)]
 struct ExploreView {
     title: String,
     browse_id: String,
@@ -354,6 +365,13 @@ struct App {
     root_font_family: String,
     home_layout: String,
     cover_cache: Entity<cover_cache::LimitedImageCache>,
+    cover_notify_scheduled: bool,
+    shelf_specs: std::cell::RefCell<HashMap<String, ShelfSpec>>,
+    shelf_scrolls: std::cell::RefCell<HashMap<String, ScrollHandle>>,
+    shelf_ranges: std::cell::RefCell<HashMap<String, std::ops::Range<usize>>>,
+    shelf_pin_paths: std::cell::RefCell<Vec<PathBuf>>,
+    uniform_pin_paths: std::cell::RefCell<Vec<PathBuf>>,
+    visible_cover_keys: std::cell::RefCell<HashSet<String>>,
     #[cfg(windows)]
     sys_rx: Option<std::sync::mpsc::Receiver<kordwin_platform_win::native_shell::PumpEvent>>,
     #[cfg(windows)]
@@ -482,6 +500,7 @@ impl App {
         let player_state_fixture = args.player_state_fixture.clone();
         let state_fixture_active = player_state_fixture.is_some();
         let viewport_smoke = args.viewport_smoke;
+        let explore_cover_smoke = args.explore_cover_smoke;
         let viewport_scroll = args.viewport_scroll;
         let ui_session_status = svc.session_status();
         let motion_slow = args.motion_slow_open || args.motion_slow_close;
@@ -617,7 +636,17 @@ impl App {
             system_font_res,
             root_font_family,
             home_layout,
-            cover_cache: cover_cache::LimitedImageCache::new(cx, 24),
+            cover_cache: cover_cache::LimitedImageCache::new(
+                cx,
+                cover_cache::COVER_TEXTURE_BUDGET_BYTES,
+            ),
+            cover_notify_scheduled: false,
+            shelf_specs: std::cell::RefCell::new(HashMap::new()),
+            shelf_scrolls: std::cell::RefCell::new(HashMap::new()),
+            shelf_ranges: std::cell::RefCell::new(HashMap::new()),
+            shelf_pin_paths: std::cell::RefCell::new(Vec::new()),
+            uniform_pin_paths: std::cell::RefCell::new(Vec::new()),
+            visible_cover_keys: std::cell::RefCell::new(HashSet::new()),
             #[cfg(windows)]
             sys_rx,
             #[cfg(windows)]
@@ -716,6 +745,49 @@ impl App {
                 error: None,
             });
             log::info!("cover_viewport_fixture enabled rows=120 port={port}");
+        }
+        if explore_cover_smoke {
+            let port = spawn_cover_fixture_server(true);
+            let sections: Vec<ytm_api::models::HomeSection> = (0..13)
+                .map(|si| {
+                    let items = (0..12)
+                        .map(|ix| {
+                            let n = si * 12 + ix;
+                            TrackItem {
+                                video_id: Some(format!("explore-fixture-{n:03}")),
+                                title: format!("探索封面夹具 {:03}", n + 1),
+                                artists: vec!["仅用于 CI 封面管线验证 · 非真实曲目".into()],
+                                duration_secs: Some(180),
+                                thumbnails: vec![ytm_api::models::Thumbnail {
+                                    url: format!("http://127.0.0.1:{port}/cover-{n}.png"),
+                                    width: Some(226),
+                                    height: Some(226),
+                                }],
+                                subtitle: Some(format!(
+                                    "fixture section {} item {}",
+                                    si + 1,
+                                    ix + 1
+                                )),
+                                ..Default::default()
+                            }
+                        })
+                        .collect();
+                    ytm_api::models::HomeSection {
+                        title: format!("探索分类夹具 {:02}", si + 1),
+                        shelf_kind: Default::default(),
+                        items,
+                    }
+                })
+                .collect();
+            this.explore = Some(HomePage {
+                sections,
+                skipped_renderers: 0,
+            });
+            this.explore_loading = false;
+            this.explore_error = None;
+            log::info!(
+                "cover_explore_fixture enabled sections=13 items=156 fail_first=true port={port}"
+            );
         }
         if let Some(path) = lyrics_fixture_path {
             // CI-only visual fixture: data is loaded from an external file and
@@ -1106,6 +1178,7 @@ impl App {
                             log::info!(
                                 "session state changed prev={prev:?} now=authenticated; engine synced library reloading"
                             );
+                            app.reset_cover_failures(cx);
                             true
                         }
                         SessionStatus::Expired => {
@@ -1148,6 +1221,20 @@ impl App {
         })
         .detach();
 
+        cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            if this
+                .update_in(cx, |app, window, cx| {
+                    app.refresh_visible_shelves(window, cx)
+                })
+                .is_err()
+            {
+                break;
+            }
+        })
+        .detach();
         if this.update_auto {
             this.start_update_check(cx);
         }
@@ -1159,7 +1246,7 @@ impl App {
         } else {
             match this.page {
                 0 => this.start_home(window, cx),
-                1 => this.start_explore(window, cx),
+                1 if !explore_cover_smoke => this.start_explore(window, cx),
                 2 => this.start_library(window, cx),
                 _ => {}
             }
@@ -1171,6 +1258,7 @@ impl App {
     }
 
     fn start_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_cover_view(cx);
         self.home_loading = true;
         self.home_error = None;
         self.library_error = None;
@@ -1187,12 +1275,6 @@ impl App {
                         // Preload the visible first row of each shelf (4 cards), keeping offscreen
                         // horizontally scrolled covers lazy. Layout A also preloads the first
                         // compact row (small thumbs).
-                        for (si, sec) in page.sections.iter().enumerate() {
-                            app.preload_items(window, cx, &sec.items, false);
-                            if app.home_layout == "a" && si == 0 {
-                                app.preload_items(window, cx, &sec.items, true);
-                            }
-                        }
                         app.home = Some(page);
                         app.home_error = None;
                         log_mem("after_home");
@@ -1206,6 +1288,7 @@ impl App {
     }
 
     fn start_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_cover_view(cx);
         self.library_loading = true;
         self.library_error = None;
         let svc = self.svc.clone();
@@ -1218,7 +1301,6 @@ impl App {
                 app.library_loading = false;
                 match res {
                     Ok(lib) => {
-                        app.preload_items(window, cx, &lib.playlists, false);
                         app.library = Some(lib);
                         app.library_error = None;
                         log_mem("after_library");
@@ -1232,6 +1314,7 @@ impl App {
     }
 
     fn start_explore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_cover_view(cx);
         self.explore_loading = true;
         self.explore_error = None;
         let svc = self.svc.clone();
@@ -1244,9 +1327,6 @@ impl App {
                 app.explore_loading = false;
                 match res {
                     Ok(page) => {
-                        for sec in &page.sections {
-                            app.preload_items(window, cx, &sec.items, false);
-                        }
                         app.explore = Some(page);
                         app.explore_error = None;
                         log::info!("explore ui loaded");
@@ -1279,6 +1359,7 @@ impl App {
         let Some(browse_id) = browse_id else {
             return;
         };
+        self.reset_cover_view(cx);
         let params = item.params.clone();
         let title = item.title.clone();
         self.explore_view = Some(ExploreView {
@@ -1297,11 +1378,6 @@ impl App {
                 .spawn(async move { svc.browse_explore(&browse_id, params.as_deref()) })
                 .await;
             let _ = this.update_in(cx, |app, window, cx| {
-                if let Ok(page) = &res {
-                    for sec in &page.sections {
-                        app.preload_items(window, cx, &sec.items, false);
-                    }
-                }
                 if let Some(view) = app.explore_view.as_mut() {
                     if view.browse_id == browse_id_check && view.title == title {
                         view.loading = false;
@@ -1322,6 +1398,7 @@ impl App {
     }
 
     fn start_search(&mut self, cx: &mut Context<Self>) {
+        self.reset_cover_view(cx);
         self.search_seq = self.search_seq.wrapping_add(1);
         let seq = self.search_seq;
         let q = self.query.trim().to_string();
@@ -1361,14 +1438,6 @@ impl App {
                     Ok(r) => {
                         let rows: Vec<TrackItem> =
                             r.songs.iter().chain(r.videos.iter()).cloned().collect();
-                        let cards: Vec<TrackItem> = r
-                            .albums
-                            .iter()
-                            .chain(r.playlists.iter())
-                            .chain(r.artists.iter())
-                            .cloned()
-                            .collect();
-                        app.preload_items(window, cx, &cards, false);
                         app.search = Some(r);
                         app.search_error = None;
                         log_mem("after_search");
@@ -1436,19 +1505,86 @@ impl App {
         .detach();
     }
 
-    fn preload_items(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-        items: &[TrackItem],
-        row: bool,
-    ) {
-        self.preload_items_range(cx, items, row, 0..items.len());
+    fn reset_cover_failures(&mut self, cx: &mut Context<Self>) {
+        self.cover_failed_at.clear();
+        self.cover_attempts.clear();
+        self.svc.clear_cover_failures();
+        self.notify_covers_soon(cx);
+    }
+
+    fn cover_stats_line(&self, cx: &gpui_kit::App) -> String {
+        let cache = self.cover_cache.read(cx);
+        let requests = services::COVER_STATS.requests.load(Ordering::Relaxed);
+        let hits = services::COVER_STATS.hits.load(Ordering::Relaxed);
+        let failures = services::COVER_STATS.failures.load(Ordering::Relaxed);
+        let misses = requests.saturating_sub(hits);
+        let visible_missing = self
+            .visible_cover_keys
+            .borrow()
+            .iter()
+            .filter(|k| !self.covers.contains_key(*k))
+            .count();
+        format!(
+            "cover_stats requests={} hits={} misses={} failures={} evictions={} visible_missing={} bytes_lru={} lru_budget={} peak_bytes={}",
+            requests,
+            hits,
+            misses,
+            failures,
+            cache.evictions(),
+            visible_missing,
+            cache.bytes_used(),
+            cache.limit_bytes(),
+            cache.peak_bytes()
+        )
+    }
+
+    fn reset_cover_view(&mut self, cx: &mut Context<Self>) {
+        self.shelf_specs.borrow_mut().clear();
+        self.shelf_scrolls.borrow_mut().clear();
+        self.shelf_ranges.borrow_mut().clear();
+        self.shelf_pin_paths.borrow_mut().clear();
+        self.uniform_pin_paths.borrow_mut().clear();
+        self.visible_cover_keys.borrow_mut().clear();
+        self.apply_cover_pins(cx);
+    }
+
+    fn cover_backoff_ms(attempts: u32) -> u64 {
+        match attempts {
+            0 | 1 => 300,
+            2 => 1000,
+            _ => 3000,
+        }
+    }
+
+    fn notify_covers_soon(&mut self, cx: &mut Context<Self>) {
+        if self.cover_notify_scheduled {
+            return;
+        }
+        self.cover_notify_scheduled = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(80))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.cover_notify_scheduled = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_cover_pins(&mut self, cx: &mut Context<Self>) {
+        let mut paths = self.shelf_pin_paths.borrow().clone();
+        paths.extend(self.uniform_pin_paths.borrow().iter().cloned());
+        paths.sort();
+        paths.dedup();
+        self.cover_cache
+            .update(cx, |cache, _| cache.set_pinned_paths(&paths));
     }
 
     /// Load only the requested viewport window (+ small prefetch already included by caller).
-    /// Offscreen items are never queued; the uniform-list render callback calls this again
-    /// when scrolling exposes a new range. Failed keys back off, then retry when rendered.
+    /// Offscreen items are never queued; uniform-list render callbacks and horizontal shelf
+    /// scroll polling call this again when scrolling exposes a new range.
     fn preload_items_range(
         &mut self,
         cx: &mut Context<Self>,
@@ -1456,25 +1592,41 @@ impl App {
         row: bool,
         range: std::ops::Range<usize>,
     ) {
+        self.preload_items_range_inner(cx, items, row, range, false);
+    }
+
+    fn preload_items_range_inner(
+        &mut self,
+        cx: &mut Context<Self>,
+        items: &[TrackItem],
+        row: bool,
+        range: std::ops::Range<usize>,
+        from_shelf: bool,
+    ) {
         let start = range.start.min(items.len());
         let end = range.end.min(items.len());
         if start >= end {
             return;
         }
         let mut urls: Vec<String> = Vec::new();
+        let mut visible_paths: Vec<PathBuf> = Vec::new();
         for it in &items[start..end] {
             if let Some(t) = it.best_thumbnail() {
                 let key = format!("{}{}", if row { "r:" } else { "c:" }, t.url);
-                let recently_failed = self
+                self.visible_cover_keys.borrow_mut().insert(key.clone());
+                if let Some(p) = self.covers.get(&key) {
+                    visible_paths.push(p.clone());
+                    continue;
+                }
+                let attempts = self.cover_attempts.get(&key).copied().unwrap_or(0);
+                let backoff_elapsed = self
                     .cover_failed_at
                     .get(&key)
-                    .map(|t| t.elapsed() < Duration::from_millis(700))
-                    .unwrap_or(false);
-                let attempts = self.cover_attempts.get(&key).copied().unwrap_or(0);
-                if !self.covers.contains_key(&key)
+                    .map(|t| t.elapsed() >= Duration::from_millis(Self::cover_backoff_ms(attempts)))
+                    .unwrap_or(true);
+                if backoff_elapsed
+                    && attempts < 6
                     && !self.cover_loading.contains(&key)
-                    && !recently_failed
-                    && attempts < 4
                     && !urls.iter().any(|u| u == &t.url)
                     && self.cover_loading.insert(key)
                 {
@@ -1482,6 +1634,10 @@ impl App {
                 }
             }
         }
+        if !from_shelf {
+            *self.uniform_pin_paths.borrow_mut() = visible_paths;
+        }
+        self.apply_cover_pins(cx);
         if urls.is_empty() {
             return;
         }
@@ -1499,44 +1655,47 @@ impl App {
         cx.spawn(async move |this, cx| {
             let mut loaded = 0usize;
             let mut failed = 0usize;
+            let mut last_fail_wait = 0u64;
             for chunk in urls.chunks(4) {
                 let mut tasks = Vec::new();
                 for url in chunk {
                     let svc2 = svc.clone();
                     let u2 = url.clone();
-                    tasks.push(cx.background_executor().spawn(async move {
-                        let first = svc2.load_cover(&u2, size);
-                        if first.is_some() {
-                            return (first, 1usize);
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(700));
-                        let second = svc2.load_cover(&u2, size);
-                        (second, 2usize)
-                    }));
+                    tasks.push(
+                        cx.background_executor()
+                            .spawn(async move { svc2.load_cover(&u2, size) }),
+                    );
                 }
                 for (url, task) in chunk.iter().zip(tasks) {
-                    let (path, attempts) = task.await;
+                    let path = task.await;
                     let key = format!("{}{}", if row { "r:" } else { "c:" }, url);
                     if path.is_some() {
                         loaded += 1;
                     } else {
                         failed += 1;
-                        log::debug!("cover_lazy attempt failed attempts={attempts}");
                     }
                     let _ = this.update(cx, |app, cx| {
                         app.cover_loading.remove(&key);
                         if let Some(p) = path {
+                            let prev_attempts = app.cover_attempts.get(&key).copied().unwrap_or(1);
                             app.covers.insert(key.clone(), p);
                             app.cover_failed_at.remove(&key);
                             app.cover_attempts.remove(&key);
-                            if app.covers.len() > 128 {
-                                let evict: Vec<String> = app
-                                    .covers
-                                    .keys()
-                                    .filter(|k| **k != key && !k.starts_with('a'))
-                                    .take(app.covers.len() - 96)
-                                    .cloned()
-                                    .collect();
+                            if prev_attempts > 1 {
+                                log::info!("cover_retry_ok attempts={prev_attempts}");
+                            }
+                            if app.covers.len() > 256 {
+                                let evict: Vec<String> = {
+                                    let vis = app.visible_cover_keys.borrow();
+                                    app.covers
+                                        .keys()
+                                        .filter(|k| {
+                                            **k != key && !k.starts_with('a') && !vis.contains(*k)
+                                        })
+                                        .take(app.covers.len() - 192)
+                                        .cloned()
+                                        .collect()
+                                };
                                 for k in evict {
                                     app.covers.remove(&k);
                                 }
@@ -1545,27 +1704,130 @@ impl App {
                                     app.covers.len()
                                 );
                             }
-                            cx.notify();
+                            app.notify_covers_soon(cx);
                         } else {
+                            let attempts = app.cover_attempts.get(&key).copied().unwrap_or(1);
+                            last_fail_wait = last_fail_wait.max(Self::cover_backoff_ms(attempts));
                             app.cover_failed_at.insert(key, Instant::now());
-                            // Re-render once after backoff so a visible failed row retries
-                            // without hammering the network every frame.
-                            cx.notify();
+                            app.notify_covers_soon(cx);
                         }
                     });
                 }
             }
-            if failed > 0 {
+            if failed > 0 && last_fail_wait > 0 {
                 cx.background_executor()
-                    .timer(Duration::from_millis(800))
+                    .timer(Duration::from_millis(last_fail_wait))
                     .await;
-                let _ = this.update(cx, |_app, cx| cx.notify());
+                let _ = this.update(cx, |app, cx| app.notify_covers_soon(cx));
             }
+            let stats = this
+                .update(cx, |app, cx| app.cover_stats_line(cx))
+                .unwrap_or_default();
             log::info!(
                 "cover_lazy done total={total_urls} loaded={loaded} failed={failed} row={row}"
             );
+            if !stats.is_empty() {
+                log::info!("{stats}");
+            }
         })
         .detach();
+    }
+
+    /// Register a horizontal shelf for viewport-based cover prefetch. Handles persist across
+    /// re-renders via RefCell because render takes `&self`.
+    fn shelf_handle(
+        &self,
+        key: &str,
+        items: &[TrackItem],
+        row: bool,
+        step: f32,
+        limit: usize,
+    ) -> ScrollHandle {
+        let limit = limit.min(items.len());
+        self.shelf_specs.borrow_mut().insert(
+            key.to_string(),
+            ShelfSpec {
+                items: items[..limit].to_vec(),
+                row,
+                step,
+                limit,
+            },
+        );
+        let mut scrolls = self.shelf_scrolls.borrow_mut();
+        scrolls.entry(key.to_string()).or_default().clone()
+    }
+
+    fn refresh_visible_shelves(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prefix = match self.page {
+            0 => "home:",
+            1 => "explore:",
+            2 => "library:",
+            3 => "search:",
+            _ => return,
+        };
+        let vw = window.viewport_size().width.as_f32();
+        let vh = window.viewport_size().height.as_f32();
+        let scroll_y = self.main_scroll.offset().y.as_f32().max(0.0);
+        let specs: Vec<(String, ShelfSpec, ScrollHandle)> = {
+            let specs = self.shelf_specs.borrow();
+            let scrolls = self.shelf_scrolls.borrow();
+            specs
+                .iter()
+                .filter(|(k, _)| k.starts_with(prefix))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .enumerate()
+                .filter(|(row, _)| {
+                    // Approximate vertical shelf slot; only visible (+1 screen prefetch)
+                    // shelves enqueue covers.
+                    let y = 120.0 + (*row as f32) * 280.0;
+                    y + 310.0 >= scroll_y && y <= scroll_y + vh + 320.0
+                })
+                .filter_map(|(_, (k, v))| scrolls.get(k).map(|h| (k.clone(), v.clone(), h.clone())))
+                .collect()
+        };
+        let mut shelf_pins: Vec<PathBuf> = Vec::new();
+        let mut visible_keys: HashSet<String> = HashSet::new();
+        let mut plan: Vec<(ShelfSpec, std::ops::Range<usize>)> = Vec::new();
+        {
+            let mut ranges = self.shelf_ranges.borrow_mut();
+            for (key, spec, handle) in &specs {
+                let offset = handle.offset().x.as_f32().max(0.0);
+                let cols = ((vw / spec.step.max(1.0)).ceil() as usize).max(1) + 2;
+                let start = ((offset / spec.step.max(1.0)).floor() as usize).saturating_sub(1);
+                let end = (start + cols + 2).min(spec.limit);
+                let start = start.min(end);
+                let r = start..end;
+                for it in &spec.items[r.clone()] {
+                    if let Some(t) = it.best_thumbnail() {
+                        let k = format!("{}{}", if spec.row { "r:" } else { "c:" }, t.url);
+                        visible_keys.insert(k.clone());
+                        if let Some(p) = self.covers.get(&k) {
+                            shelf_pins.push(p.clone());
+                        }
+                    }
+                }
+                let changed = ranges.get(key).map(|old| old != &r).unwrap_or(true);
+                if changed {
+                    ranges.insert(key.clone(), r.clone());
+                }
+                // Always re-evaluate: preload dedups cached/loading/backoff keys, so
+                // this is also the retry trigger after a 500/backoff without redraw.
+                plan.push((spec.clone(), r));
+            }
+        }
+        *self.shelf_pin_paths.borrow_mut() = shelf_pins;
+        // Merge only current-page shelf keys with uniform list keys; keep keys from the
+        // active list as well.
+        {
+            let mut vis = self.visible_cover_keys.borrow_mut();
+            vis.retain(|k| k.starts_with("a:"));
+            vis.extend(visible_keys);
+        }
+        self.apply_cover_pins(cx);
+        for (spec, r) in plan {
+            self.preload_items_range_inner(cx, &spec.items, spec.row, r, true);
+        }
     }
 
     fn play_item_list(&mut self, list: &[TrackItem], video_id: &str) {
@@ -3091,7 +3353,7 @@ impl App {
             if let Some(hero) = hero {
                 body = body.child(self.render_home_hero(p, &hero, cx));
             }
-            for sec in &home.sections {
+            for (si, sec) in home.sections.iter().enumerate() {
                 if sec.items.is_empty() {
                     continue;
                 }
@@ -3136,6 +3398,13 @@ impl App {
                             h_flex()
                                 .gap(px(12.))
                                 .id("home-row-large")
+                                .track_scroll(&self.shelf_handle(
+                                    &format!("home:b:{si}"),
+                                    &items,
+                                    false,
+                                    196.0,
+                                    10,
+                                ))
                                 .overflow_x_scroll()
                                 .children(items.iter().take(10).enumerate().map(|(ix, it)| {
                                     let n = items.len().min(10);
@@ -3187,6 +3456,13 @@ impl App {
                             h_flex()
                                 .gap(px(10.))
                                 .id("home-compact-row")
+                                .track_scroll(&self.shelf_handle(
+                                    "home:a:compact",
+                                    &compact_items,
+                                    true,
+                                    128.0,
+                                    compact_items.len(),
+                                ))
                                 .overflow_x_scroll()
                                 .children(compact_items.iter().enumerate().map(|(ix, it)| {
                                     let n = compact_items.len();
@@ -3252,6 +3528,13 @@ impl App {
                                 h_flex()
                                     .gap(px(10.))
                                     .id("home-row-compact-shelf")
+                                    .track_scroll(&self.shelf_handle(
+                                        &format!("home:a:{si}"),
+                                        &items,
+                                        false,
+                                        196.0,
+                                        12,
+                                    ))
                                     .overflow_x_scroll()
                                     .children(items.iter().take(12).enumerate().map(|(ix, it)| {
                                         let n = items.len().min(12);
@@ -3263,7 +3546,7 @@ impl App {
             }
             return body.into_any_element();
         }
-        for sec in &home.sections {
+        for (si, sec) in home.sections.iter().enumerate() {
             if sec.items.is_empty() {
                 continue;
             }
@@ -3309,6 +3592,13 @@ impl App {
                         h_flex()
                             .gap(px(10.))
                             .id("home-row")
+                            .track_scroll(&self.shelf_handle(
+                                &format!("home:c:{si}"),
+                                &items,
+                                false,
+                                196.0,
+                                12,
+                            ))
                             .overflow_x_scroll()
                             .children(items.iter().take(12).enumerate().map(|(ix, it)| {
                                 let n = items.len().min(12);
@@ -3416,6 +3706,13 @@ impl App {
                                 h_flex()
                                     .gap(px(10.))
                                     .id(("explore-row", s_ix))
+                                    .track_scroll(&self.shelf_handle(
+                                        &format!("explore:cat:{s_ix}"),
+                                        &items,
+                                        false,
+                                        196.0,
+                                        12,
+                                    ))
                                     .overflow_x_scroll()
                                     .children(items.iter().take(12).enumerate().map(|(ix, it)| {
                                         self.render_card(p, ix, n, it, window, cx)
@@ -3483,6 +3780,13 @@ impl App {
                         h_flex()
                             .gap(px(10.))
                             .id(("explore-row", s_ix))
+                            .track_scroll(&self.shelf_handle(
+                                &format!("explore:ov:{s_ix}"),
+                                &items,
+                                false,
+                                196.0,
+                                12,
+                            ))
                             .overflow_x_scroll()
                             .children(
                                 items
@@ -3637,6 +3941,7 @@ impl App {
                 h_flex()
                     .gap(px(10.))
                     .id("home-row")
+                    .track_scroll(&self.shelf_handle("search:songs", items, false, 196.0, 10))
                     .overflow_x_scroll()
                     .children(items.iter().take(10).enumerate().map(|(ix, it)| {
                         let n = items.len().min(10);
@@ -3744,6 +4049,13 @@ impl App {
                 h_flex()
                     .gap(px(10.))
                     .id("home-row")
+                    .track_scroll(&self.shelf_handle(
+                        "library:playlists",
+                        &lib.playlists,
+                        false,
+                        196.0,
+                        12,
+                    ))
                     .overflow_x_scroll()
                     .children(lib.playlists.iter().take(12).enumerate().map(|(ix, it)| {
                         let n = lib.playlists.len().min(12);
@@ -4609,6 +4921,7 @@ impl App {
                                     }
                                     this.engine.reload_proxy();
                                     this.engine.reload_session(this.svc.active_session());
+                                    this.reset_cover_failures(cx);
                                     this.proxy_msg =
                                         Some("代理设置已保存，浏览与音频取流已热更新".into());
                                     log::info!("proxy saved mode={mode:?} audio_hot_reload=true");
@@ -7037,6 +7350,47 @@ fn main() {
             );
             window.detach();
         });
+}
+
+fn spawn_cover_fixture_server(fail_first: bool) -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("cover fixture bind");
+    let port = listener.local_addr().expect("cover fixture addr").port();
+    std::thread::spawn(move || {
+        let seen: std::sync::Mutex<HashMap<String, u32>> = std::sync::Mutex::new(HashMap::new());
+        for stream in listener.incoming() {
+            let Ok(mut conn) = stream else { continue };
+            let mut req = [0u8; 1024];
+            let n = std::io::Read::read(&mut conn, &mut req).unwrap_or(0);
+            let line = String::from_utf8_lossy(&req[..n]);
+            let path = line
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/")
+                .to_string();
+            let fail = if fail_first {
+                let mut g = seen.lock().unwrap_or_else(|e| e.into_inner());
+                let c = g.entry(path).or_insert(0);
+                *c += 1;
+                *c == 1
+            } else {
+                false
+            };
+            let resp = if fail {
+                b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+            } else {
+                let mut v = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    VIEWPORT_PNG.len()
+                )
+                .into_bytes();
+                v.extend_from_slice(VIEWPORT_PNG);
+                v
+            };
+            let _ = std::io::Write::write_all(&mut conn, &resp);
+        }
+    });
+    port
 }
 
 pub const VIEWPORT_PNG: &[u8] = &[

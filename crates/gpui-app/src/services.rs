@@ -8,6 +8,7 @@ use kordwin_proxy::config::{ProxyConfigDoc, ProxyMode, Rule, RuleAction};
 use kordwin_proxy::system_proxy::SystemProxySnapshot;
 use kordwin_proxy::Egress;
 use kordwin_store::Store;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -116,7 +117,57 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+static COVER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Default)]
+pub struct CoverCounters {
+    pub requests: std::sync::atomic::AtomicU64,
+    pub hits: std::sync::atomic::AtomicU64,
+    pub failures: std::sync::atomic::AtomicU64,
+}
+pub static COVER_STATS: CoverCounters = CoverCounters {
+    requests: std::sync::atomic::AtomicU64::new(0),
+    hits: std::sync::atomic::AtomicU64::new(0),
+    failures: std::sync::atomic::AtomicU64::new(0),
+};
+
+/// Unique-temp atomic write with PNG signature validation after write.
+pub fn save_png_atomic(buf: &image::RgbaImage, path: &std::path::Path) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let seq = COVER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".cover-{}-{seq}.tmp.png", std::process::id()));
+    let res = (|| -> std::io::Result<()> {
+        buf.save_with_format(&tmp, image::ImageFormat::Png)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let bytes = std::fs::read(&tmp)?;
+        if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+            return Err(std::io::Error::other("invalid png signature"));
+        }
+        let decoded =
+            image::load_from_memory(&bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
+        if decoded.width() == 0 || decoded.height() == 0 {
+            return Err(std::io::Error::other("empty png"));
+        }
+        // Atomic replace where supported; Windows rename fails if target exists.
+        #[cfg(windows)]
+        {
+            if path.exists() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        std::fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+type CoverGate = Arc<(Mutex<Option<Option<PathBuf>>>, std::sync::Condvar)>;
+
 pub struct Services {
+    cover_inflight: Mutex<HashMap<String, CoverGate>>,
     pub data_dir: PathBuf,
     pub store: Arc<Store>,
     runtime: Option<tokio::runtime::Runtime>,
@@ -317,6 +368,7 @@ impl Services {
             .enable_all()
             .build()?;
         let svc = Arc::new(Self {
+            cover_inflight: Mutex::new(HashMap::new()),
             data_dir,
             store,
             runtime: Some(runtime),
@@ -876,23 +928,107 @@ impl Services {
         }
     }
 
+    /// R13 unified cover loader: single-flight per `(url, target size)`,
+    /// persistent PNG cache written atomically with a unique temp name and
+    /// post-write PNG validation, plus fallback to the next smaller thumbnail
+    /// tier when the requested tier is unavailable.
     pub fn load_cover(&self, base: &str, size: ThumbSize) -> Option<PathBuf> {
         let url = self.image_cache.tiered(base, size);
         let key = ytm_api::image_cache::cache_key(&url);
         let path = self.cover_dir.join(format!("{key}.png"));
         if path.exists() {
+            COVER_STATS.hits.fetch_add(1, Ordering::Relaxed);
             return Some(path);
         }
-        let img = self.rt().block_on(self.image_cache.load(&url)).ok()?;
-        let buf = image::RgbaImage::from_raw(img.width, img.height, img.rgba.as_ref().clone());
-        // UI renders covers from the PNG file; do not retain a second decoded
-        // RGBA copy in ImageCache's memory LRU.
-        self.image_cache.remove_memory(&url);
-        let buf = buf?;
-        let tmp = path.with_extension("tmp.png");
-        buf.save_with_format(&tmp, image::ImageFormat::Png).ok()?;
-        std::fs::rename(&tmp, &path).ok()?;
-        Some(path)
+        COVER_STATS.requests.fetch_add(1, Ordering::Relaxed);
+        // Global single-flight keyed by resolved URL. `r:` / `c:` UI keys
+        // may request the same URL+size concurrently; only one worker writes.
+        let gate = {
+            let mut map = self
+                .cover_inflight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(g) = map.get(&url) {
+                (g.clone(), false)
+            } else {
+                let g = Arc::new((
+                    Mutex::new(None::<Option<PathBuf>>),
+                    std::sync::Condvar::new(),
+                ));
+                map.insert(url.clone(), g.clone());
+                (g, true)
+            }
+        };
+        let (gate_arc, leader) = gate;
+        if !leader {
+            let (lock, cv) = &*gate_arc;
+            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while done.is_none() {
+                done = cv.wait(done).unwrap_or_else(|e| e.into_inner());
+            }
+            return done.clone().flatten();
+        }
+        let mut result: Option<PathBuf> = None;
+        if path.exists() {
+            result = Some(path.clone());
+        } else {
+            let mut candidates = vec![(url.clone(), path.clone())];
+            let smaller: Vec<ThumbSize> = match size {
+                ThumbSize::W544 => vec![ThumbSize::W226, ThumbSize::W60],
+                ThumbSize::W226 => vec![ThumbSize::W60],
+                ThumbSize::W60 => Vec::new(),
+            };
+            for s in smaller {
+                let u = self.image_cache.tiered(base, s);
+                if u == url {
+                    continue;
+                }
+                let k = ytm_api::image_cache::cache_key(&u);
+                let p = self.cover_dir.join(format!("{k}.png"));
+                if p.exists() {
+                    result = Some(p);
+                    break;
+                }
+                candidates.push((u, p));
+            }
+            for (u, p) in &candidates {
+                if result.is_some() {
+                    break;
+                }
+                let loaded = self.rt().block_on(self.image_cache.load(u));
+                let Ok(img) = loaded else { continue };
+                let Some(buf) =
+                    image::RgbaImage::from_raw(img.width, img.height, img.rgba.as_ref().clone())
+                else {
+                    continue;
+                };
+                // UI renders covers from the PNG file; do not retain a second
+                // decoded RGBA copy in ImageCache's memory LRU.
+                self.image_cache.remove_memory(u);
+                if save_png_atomic(&buf, p).is_ok() {
+                    result = Some(p.clone());
+                }
+            }
+        }
+        if result.is_none() {
+            COVER_STATS.failures.fetch_add(1, Ordering::Relaxed);
+        }
+        {
+            let (lock, cv) = &*gate_arc;
+            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *done = Some(result.clone());
+            cv.notify_all();
+        }
+        let mut map = self
+            .cover_inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.remove(&url);
+        result
+    }
+
+    pub fn clear_cover_failures(&self) {
+        COVER_STATS.failures.store(0, Ordering::Relaxed);
     }
 
     pub fn cover_for(&self, base: &str, size: ThumbSize) -> Option<PathBuf> {
@@ -2113,6 +2249,29 @@ mod mock_login_tests_p9r5 {
         ] {
             assert!(!meta.contains(secret), "diagnostics meta leaked {secret}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod p9r13_cover_tests {
+    use super::*;
+
+    #[test]
+    fn atomic_png_write_validates_and_leaves_no_temp() {
+        let dir = std::env::temp_dir().join(format!("kordwin-r13-png-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 255]));
+        let out = dir.join("cover.png");
+        save_png_atomic(&img, &out).unwrap();
+        let bytes = std::fs::read(&out).unwrap();
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -327,6 +327,51 @@ jobs:
           "COVER_VIEWPORT_ASSERT rows=120 runs=3 queued_events=$($matches.Count) max_queued=$maxQueued max_range=$maxRange fixture_hits=$fixtureHits full_list_enqueue=$fullList ok=$ok" | Tee-Object -FilePath "out/p9-r11-windows/cover-viewport-assert.log"
           if (-not $ok) { throw "cover viewport assertion failed" }
 
+      - name: Explore 156-item cover fixture (500→recover, bounded queue, two-frame stability, cover_stats)
+        shell: powershell
+        run: |
+          . .\spike\scripts\win-ui-harness.ps1
+          $exe = (Resolve-Path "out/p9-r11-windows/kordwin.exe").Path
+          $outDir = (Join-Path (Get-Location) "out/p9-r11-windows/screenshots")
+          $logDir = "out/p9-r11-windows/data/logs"
+          foreach ($pos in @(@("top",""),@("bottom","--scroll-bottom"),@("top2",""))) {
+            $name = $pos[0]; $extra = $pos[1]
+            $argsLine = "--dark --page 1 --window-size 960x640 --explore-cover-smoke $extra".Trim()
+            $shot = Join-Path $outDir "cover-explore-$name-dark.png"
+            Capture-AppScreenshot -Exe $exe -ArgumentLine $argsLine -OutPath $shot -WaitWindowMs 20000 -SettleMs 3600 -SkipResize
+            $clog = [System.IO.Path]::Combine($outDir, "cover-explore-$name-dark-capture.log")
+            $ctxt = Get-Content $clog -Raw -ErrorAction SilentlyContinue
+            if (-not (Test-Path $shot) -or $ctxt -match "CAPTURE_FAIL") { throw "explore cover screenshot failed pos=$name log=$ctxt" }
+          }
+          $all = @(Get-ChildItem $logDir -Filter "kordwin-gpui.log*" -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName -Raw -ErrorAction SilentlyContinue }) -join "`n"
+          $fixtureHits = ([regex]::Matches($all, "cover_explore_fixture enabled sections=13 items=156 fail_first=true")).Count
+          $retryHits = ([regex]::Matches($all, "cover_retry_ok attempts=\d+")).Count
+          $queued = [regex]::Matches($all, "cover_viewport range=(\d+)\.\.(\d+) total=(\d+) queued=(\d+)")
+          $maxQueued = 0; foreach ($m in $queued) { $q = [int]$m.Groups[4].Value; if ($q -gt $maxQueued) { $maxQueued = $q } }
+          $stats = [regex]::Matches($all, "cover_stats requests=(\d+) hits=(\d+) misses=(\d+) failures=(\d+) evictions=(\d+) visible_missing=(\d+) bytes_lru=(\d+) lru_budget=(\d+)")
+          $maxBytes = 0; $failSeen = 0; $lastMissing = -1
+          foreach ($m in $stats) { $b = [int]$m.Groups[7].Value; if ($b -gt $maxBytes) { $maxBytes = $b }; $f = [int]$m.Groups[4].Value; if ($f -gt $failSeen) { $failSeen = $f }; $lastMissing = [int]$m.Groups[6].Value }
+          $stability = $true; $diffPixels = -1
+          try {
+            Add-Type -AssemblyName System.Drawing
+            $a = [System.Drawing.Bitmap]::FromFile((Join-Path $outDir "cover-explore-top-dark.png"))
+            $b = [System.Drawing.Bitmap]::FromFile((Join-Path $outDir "cover-explore-top2-dark.png"))
+            if ($a.Width -ne $b.Width -or $a.Height -ne $b.Height) { $stability = $false; $diffPixels = 999999 } else {
+              $diffPixels = 0
+              for ($y = 0; $y -lt $a.Height; $y += 2) {
+                for ($x = 0; $x -lt $a.Width; $x += 2) {
+                  $ca = $a.GetPixel($x, $y); $cb = $b.GetPixel($x, $y)
+                  if ([Math]::Abs($ca.R - $cb.R) + [Math]::Abs($ca.G - $cb.G) + [Math]::Abs($ca.B - $cb.B) -gt 24) { $diffPixels++ }
+                }
+              }
+            }
+            $a.Dispose(); $b.Dispose()
+          } catch { $stability = $false }
+          if ($diffPixels -gt 20) { $stability = $false }
+          $ok = ($fixtureHits -ge 3) -and ($retryHits -gt 0) -and ($failSeen -gt 0) -and ($stats.Count -gt 0) -and ($lastMissing -eq 0) -and ($maxBytes -gt 0) -and ($maxBytes -le 12582912) -and ($maxQueued -le 60) -and $stability
+          "COVER_EXPLORE_ASSERT items=156 sections=13 fixture_hits=$fixtureHits retry_hits=$retryHits failures_seen=$failSeen stats_lines=$($stats.Count) last_visible_missing=$lastMissing max_bytes_lru=$maxBytes budget=12582912 max_queued=$maxQueued stability_diff_pixels=$diffPixels ok=$ok" | Tee-Object -FilePath "out/p9-r11-windows/cover-explore-assert.log"
+          if (-not $ok) { throw "explore cover fixture assertion failed" }
+
       - name: Login helper fresh-profile lifecycle (stale/cancel/timeout/success + isolation)
         shell: powershell
         run: |

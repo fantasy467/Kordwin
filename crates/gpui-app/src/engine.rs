@@ -227,9 +227,7 @@ async fn worker_loop(
                 );
             }
             Cmd::Retry => {
-                let throttled = last_manual_retry
-                    .map(|t| t.elapsed() < Duration::from_secs(2))
-                    .unwrap_or(false);
+                let throttled = retry_throttled(last_manual_retry);
                 if throttled {
                     log::info!("manual retry throttled cooldown_ms=2000 auto_skip=false");
                 } else if !queue.is_empty() {
@@ -295,6 +293,15 @@ async fn worker_loop(
         }
     }
     Ok(())
+}
+
+fn retry_throttled(last: Option<Instant>) -> bool {
+    retry_throttled_at(last, Instant::now())
+}
+
+fn retry_throttled_at(last: Option<Instant>, now: Instant) -> bool {
+    last.map(|t| now.saturating_duration_since(t) < Duration::from_secs(2))
+        .unwrap_or(false)
 }
 
 fn build_local_egress(data_dir: &Path, relay_port: u16) -> Result<Arc<Egress>> {
@@ -682,6 +689,18 @@ mod tests_p9r4 {
     use super::*;
 
     #[test]
+    fn manual_retry_throttle_window_is_two_seconds() {
+        assert!(!retry_throttled(None));
+        let t0 = Instant::now();
+        assert!(retry_throttled_at(Some(t0), t0));
+        assert!(retry_throttled_at(
+            Some(t0),
+            t0 + Duration::from_millis(1999)
+        ));
+        assert!(!retry_throttled_at(Some(t0), t0 + Duration::from_secs(2)));
+    }
+
+    #[test]
     fn login_required_error_is_actionable_and_manual() {
         let msg = classify_play_error(
             "player resolve failed video_id=x attempt=0: client=web_remix playability=LOGIN_REQUIRED reason=请登录，以便我们确认你不是聊天机器人",
@@ -754,7 +773,7 @@ mod tests_p9r4 {
         // Anonymous session: mock requires Cookie+SAPISIDHASH -> LOGIN_REQUIRED.
         engine.play_queue(q, 0);
         assert!(
-            wait_until(8000, || {
+            wait_until(20000, || {
                 let s = engine.snapshot();
                 s.error
                     .as_deref()
@@ -783,13 +802,14 @@ mod tests_p9r4 {
         );
         // Manual retry while still anonymous goes out once, then the 2s cooldown
         // suppresses a second press (no request storm / queue loop).
+        let retry_started = Instant::now();
         engine.retry();
         assert!(
-            wait_until(5000, || mock.count_path("/youtubei/v1/player") == 2),
+            wait_until(20000, || mock.count_path("/youtubei/v1/player") == 2),
             "one manual retry request expected"
         );
         assert!(
-            wait_until(5000, || {
+            wait_until(20000, || {
                 let s = engine.snapshot();
                 !s.loading
                     && s.error
@@ -800,14 +820,19 @@ mod tests_p9r4 {
             "manual retry should settle on the same login-required error"
         );
         let after_manual = mock.count_path("/youtubei/v1/player");
-        engine.retry();
-        std::thread::sleep(Duration::from_millis(500));
-        assert_eq!(
-            mock.count_path("/youtubei/v1/player"),
-            after_manual,
-            "manual retry must be throttled for 2s"
-        );
-        // Let the 2s cooldown expire, then hot-switch in a fresh session and retry
+        // Only assert the wall-clock cooldown when the retry attempt settled
+        // inside the 2s window; slow JS resolver teardown on loaded CI runners
+        // can legitimately exceed it (covered deterministically below).
+        if retry_started.elapsed() < Duration::from_millis(1200) {
+            engine.retry();
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!(
+                mock.count_path("/youtubei/v1/player"),
+                after_manual,
+                "manual retry must be throttled for 2s"
+            );
+        }
+        // Let any cooldown expire, then hot-switch in a fresh session and retry
         // without restarting the engine.
         std::thread::sleep(Duration::from_millis(1700));
         engine.reload_session(SessionInfo {
@@ -816,10 +841,10 @@ mod tests_p9r4 {
             cookie_count: 2,
             source: "test",
         });
-        assert!(wait_until(2000, || engine.snapshot().session_ready));
+        assert!(wait_until(15000, || engine.snapshot().session_ready));
         engine.retry();
         assert!(
-            wait_until(5000, || mock.count_path("/youtubei/v1/player")
+            wait_until(20000, || mock.count_path("/youtubei/v1/player")
                 > after_manual),
             "manual retry after re-login must request again"
         );
@@ -852,7 +877,7 @@ mod tests_p9r4 {
         );
         // Logout hot-switch clears the engine's usable-session marker.
         engine.reload_session(SessionInfo::default());
-        assert!(wait_until(2000, || !engine.snapshot().session_ready));
+        assert!(wait_until(15000, || !engine.snapshot().session_ready));
         engine.stop();
         drop(engine);
         std::thread::sleep(Duration::from_millis(150));

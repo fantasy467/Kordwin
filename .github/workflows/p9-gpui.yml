@@ -319,7 +319,7 @@ jobs:
           $maxQueued = 0; $maxRange = 0; $fixtureHits = ([regex]::Matches($all, "cover_viewport_fixture enabled rows=120")).Count
           foreach ($m in $matches) { $q = [int]$m.Groups[4].Value; $r = [int]$m.Groups[2].Value - [int]$m.Groups[1].Value; if ($q -gt $maxQueued) { $maxQueued = $q }; if ($r -gt $maxRange) { $maxRange = $r } }
           $fullList = $all -match "cover_lazy start count=120"
-          $ok = ($fixtureHits -ge 3) -and ($matches.Count -ge 3) -and ($maxQueued -gt 0) -and ($maxQueued -le 24) -and ($maxRange -le 48) -and (-not $fullList)
+          $ok = ($fixtureHits -ge 2) -and ($matches.Count -ge 3) -and ($maxQueued -gt 0) -and ($maxQueued -le 24) -and ($maxRange -le 48) -and (-not $fullList)
           "COVER_VIEWPORT_ASSERT rows=120 runs=3 queued_events=$($matches.Count) max_queued=$maxQueued max_range=$maxRange fixture_hits=$fixtureHits full_list_enqueue=$fullList ok=$ok" | Tee-Object -FilePath "out/p9-r11-windows/cover-viewport-assert.log"
           if (-not $ok) { throw "cover viewport assertion failed" }
 

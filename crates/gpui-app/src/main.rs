@@ -1685,10 +1685,10 @@ impl App {
                 for url in chunk {
                     let svc2 = svc.clone();
                     let u2 = url.clone();
-                    tasks.push(
-                        cx.background_executor()
-                            .spawn(async move { svc2.load_cover(&u2, size) }),
-                    );
+                    tasks.push(cx.background_executor().spawn(async move {
+                        let _permit = cover_fetch_semaphore().acquire().await.ok();
+                        svc2.load_cover(&u2, size)
+                    }));
                 }
                 for (url, task) in chunk.iter().zip(tasks) {
                     let path = task.await;
@@ -7374,6 +7374,11 @@ fn main() {
             );
             window.detach();
         });
+}
+
+fn cover_fetch_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| tokio::sync::Semaphore::new(4))
 }
 
 fn spawn_cover_fixture_server(fail_first: bool) -> u16 {

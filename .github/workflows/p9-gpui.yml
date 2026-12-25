@@ -157,7 +157,7 @@ jobs:
           $trayPath = (Resolve-Path "packaging/windows/kordwin-tray.ico").Path
           foreach ($bg in @(@("dark",32,32,32), @("light",243,243,243))) {
             $name = $bg[0]; $br = [int]$bg[1]; $bgc = [int]$bg[2]; $bb = [int]$bg[3]
-            $ic = New-Object System.Drawing.Icon($trayPath, 32, 32)
+            $ic = [System.Drawing.Icon]::new($trayPath, 32, 32)
             $canvas = New-Object System.Drawing.Bitmap 96, 96
             $g = [System.Drawing.Graphics]::FromImage($canvas)
             $g.Clear([System.Drawing.Color]::FromArgb(255, $br, $bgc, $bb))

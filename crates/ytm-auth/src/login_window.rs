@@ -373,6 +373,16 @@ try {
     var a = e.target && e.target.closest ? e.target.closest('a[target="_blank"]') : null;
     if (a && a.href) { e.preventDefault(); window.location.href = a.href; }
   }, true);
+  function reportPage(){
+    try {
+      var b = (document.body && document.body.innerText) ? document.body.innerText.slice(0, 500) : '';
+      window.ipc && window.ipc.postMessage('page|' + b + ' | ' + (document.title || ''));
+    } catch (_) {}
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', function(){ setTimeout(reportPage, 120); }, true);
+  } else { setTimeout(reportPage, 120); }
+  window.addEventListener('load', function(){ setTimeout(reportPage, 250); });
 } catch (_) {}
 })();"#
 }
@@ -475,8 +485,6 @@ pub fn probe_error_from_text(text: &str) -> bool {
         || text.contains("页面加载失败")
 }
 
-const PROBE_JS: &str = "(function(){try{return ((document.body&&document.body.innerText)?document.body.innerText.slice(0,500):'')+' | '+(document.title||'');}catch(e){return 'probe-error '+String(e);}})()";
-
 /// Run the REAL login window (Google / YouTube Music sign-in) with an isolated
 /// fresh WebView profile and local relay proxy. On success the fresh jar is
 /// saved to `store`; cancel/timeout never saves.
@@ -528,10 +536,8 @@ pub fn run_login_window(store: Arc<dyn CookieStore>, opts: LoginOptions) -> Resu
     let auto_retries_limit = opts.auto_retries;
     let test_retry_after_error_ms = opts.test_retry_after_error_ms;
     let (ipc_tx, ipc_rx) = std::sync::mpsc::channel::<String>();
-    let (probe_tx, probe_rx) = std::sync::mpsc::channel::<(u64, bool)>();
-    let mut probe_gen = 0u64;
     let mut probe_error = false;
-    let mut probe_pending = false;
+    let mut page_confirmed = false;
     let started_at = Instant::now();
     let mut nav_started_at = started_at;
     let proxy_host = proxy.ip().to_string();
@@ -685,7 +691,17 @@ pub fn run_login_window(store: Arc<dyn CookieStore>, opts: LoginOptions) -> Resu
                 }
                 let mut request_retry = false;
                 while let Ok(msg) = ipc_rx.try_recv() {
-                    match msg.trim() {
+                    let trimmed = msg.trim();
+                    if let Some(page_text) = trimmed.strip_prefix("page|") {
+                        let was_error = probe_error_from_text(page_text);
+                        page_confirmed = true;
+                        probe_error = was_error;
+                        log::info!(
+                            "login page probe confirmed=true error={was_error} saved=false"
+                        );
+                        continue;
+                    }
+                    match trimmed {
                         "retry" => {
                             request_retry = true;
                             log::info!("login error_page retry_requested=true source=ipc");
@@ -727,9 +743,8 @@ pub fn run_login_window(store: Arc<dyn CookieStore>, opts: LoginOptions) -> Resu
                     error_retry_at = None;
                     fresh_polls = 0;
                     auto_retries_left = auto_retries_limit;
-                    probe_gen += 1;
                     probe_error = false;
-                    probe_pending = false;
+                    page_confirmed = false;
                     let _ = webview.load_url(&start_url);
                     next_poll = Instant::now() + Duration::from_millis(500);
                     next_housekeeping = Instant::now() + Duration::from_millis(150);
@@ -755,34 +770,26 @@ pub fn run_login_window(store: Arc<dyn CookieStore>, opts: LoginOptions) -> Resu
                             .lock()
                             .map(|s| (s.last_host.clone(), s.ever_ready))
                             .unwrap_or_default();
-                        if st_ever_ready && !probe_pending {
-                            probe_pending = true;
-                            let gen = probe_gen;
-                            let tx = probe_tx.clone();
-                            let _ = webview.evaluate_script_with_callback(
-                                PROBE_JS,
-                                move |res| {
-                                    let _ = tx.send((gen, probe_error_from_text(&res)));
-                                },
-                            );
-                        }
-                        while let Ok((gen, err)) = probe_rx.try_recv() {
-                            if gen == probe_gen {
-                                probe_pending = false;
-                                probe_error = err;
-                                log::info!("login page probe error={} saved=false", err);
-                            }
-                        }
+                        let elapsed_nav = now.duration_since(nav_started_at);
                         let host_failed = page_load_failed_with_grace(
-                            now.duration_since(nav_started_at),
+                            elapsed_nav,
                             &st_host,
                             st_ever_ready,
                             allow_local_fixture,
                             failure_grace,
                         );
-                        let failed = host_failed
-                            || (probe_error
-                                && now.duration_since(nav_started_at) >= failure_grace);
+                        // A completed navigation can still be a Chromium error
+                        // page carrying the target host (e.g. proxy HTTP 502).
+                        // Require the page to prove it rendered via the init
+                        // script IPC report, and fail on error markers or a
+                        // missing report after the grace period.
+                        let probe_failed = st_ever_ready
+                            && probe_error
+                            && elapsed_nav >= failure_grace;
+                        let unconfirmed = st_ever_ready
+                            && !page_confirmed
+                            && elapsed_nav >= failure_grace;
+                        let failed = host_failed || probe_failed || unconfirmed;
                         if failed {
                             let host_shown = if st_host.is_empty() {
                                 "blank"
@@ -801,9 +808,8 @@ pub fn run_login_window(store: Arc<dyn CookieStore>, opts: LoginOptions) -> Resu
                                     *st = PageState::default();
                                 }
                                 nav_started_at = Instant::now();
-                                probe_gen += 1;
                                 probe_error = false;
-                                probe_pending = false;
+                                page_confirmed = false;
                                 let _ = webview.load_url(&start_url);
                             } else {
                                 let detail = format!(
@@ -837,7 +843,8 @@ pub fn run_login_window(store: Arc<dyn CookieStore>, opts: LoginOptions) -> Resu
                                     )
                                 })
                                 .unwrap_or((false, false));
-                            let fresh = is_fresh_login_ready(ready, &jar);
+                            let page_ok = page_confirmed && !probe_error;
+                            let fresh = is_fresh_login_ready(ready && page_ok, &jar);
                             log::info!(
                                 "login poll page_ready={} fresh_cookies={} complete_auth={} saved=false",
                                 ready,
@@ -1176,6 +1183,8 @@ mod tests {
         assert!(js.contains("window.open"));
         assert!(js.contains("F5"));
         assert!(js.contains("postMessage('retry')"));
+        assert!(js.contains("page|"));
+        assert!(js.contains("DOMContentLoaded"));
     }
 
     #[test]

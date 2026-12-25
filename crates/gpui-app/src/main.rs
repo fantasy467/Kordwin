@@ -5655,6 +5655,7 @@ fn run_login_helper(test_mode: bool, parent_pid: Option<u32>) -> i32 {
         log::info!(
             "login helper relay_started=true relay_mode={relay_mode} proxy_mode={proxy_mode_label} loopback=true"
         );
+        log::info!("login helper window_run_start=true");
         let res: anyhow::Result<kordwin_ytm_auth::login_window::LoginOutcome> = (|| {
             let store: std::sync::Arc<dyn kordwin_ytm_auth::CookieStore> =
                 std::sync::Arc::from(kordwin_ytm_auth::default_store(&data_dir)?);
@@ -5677,6 +5678,7 @@ fn run_login_helper(test_mode: bool, parent_pid: Option<u32>) -> i32 {
             };
             kordwin_ytm_auth::login_window::run_login_window(store, opts)
         })();
+        log::info!("login helper window_run_done=true");
         let relay_served = relay.stop();
         log::info!(
             "login helper relay_stopped=true relay_mode={relay_mode} relay_served={relay_served} relay_uptime_ms={}",

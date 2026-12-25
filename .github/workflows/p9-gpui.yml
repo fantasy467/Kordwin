@@ -263,6 +263,7 @@ jobs:
               if ($CancelMs -gt 0) { $env:KORDWIN_LOGIN_TEST_CANCEL_MS = "$CancelMs" }
               else { Remove-Item Env:\KORDWIN_LOGIN_TEST_CANCEL_MS -ErrorAction SilentlyContinue }
               $code = Run-Captured -Exe $exe -ArgumentLine "--login-helper-test" -OutPath "out/p9-r6-windows/login-$Name.out.log" -ErrPath "out/p9-r6-windows/login-$Name.err.log" -TimeoutMs $TimeoutMs
+              Get-ChildItem (Join-Path $Data "logs") -Filter "kordwin-gpui.log*" -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName "out/p9-r6-windows/login-helper-app-$Name-$($_.Name)" -Force }
               Start-Sleep -Milliseconds 700
               $wv = @(Get-Process msedgewebview2 -ErrorAction SilentlyContinue).Count
               $helper = @(Get-Process kordwin -ErrorAction SilentlyContinue).Count

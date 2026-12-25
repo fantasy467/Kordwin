@@ -58,8 +58,9 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Securit
 opt-level = "z"
 lto = "thin"
 codegen-units = 1
-panic = "abort"
-strip = true
+panic = "unwind"
+debug = "line-tables-only"
+strip = "debuginfo"
 
 [patch.crates-io]
 gpui-macros = { path = "vendor/gpui-macros" }

@@ -30,19 +30,22 @@ impl AudioOut for CpalOut {
     fn write(&mut self, samples: &[f32]) -> Result<()> {
         // Keep ≤ ~200ms queued so decoder follows playback and pause/seek react quickly.
         loop {
-            let len = self.queue.lock().unwrap().len();
+            let len = self.queue.lock().unwrap_or_else(|e| e.into_inner()).len();
             if len <= self.max_queue {
                 break;
             }
             std::thread::sleep(Duration::from_millis(3));
         }
-        let mut q = self.queue.lock().unwrap();
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         q.extend(samples.iter().copied());
         let _ = (self.channels, self.sample_rate);
         Ok(())
     }
     fn finish(&mut self) {
-        let _ = self._stream.pause();
+        // Stop feeding first; WASAPI callbacks only touch the queue with poison-safe locks.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = self._stream.pause();
+        }));
     }
 }
 
@@ -116,7 +119,7 @@ fn try_cpal(sample_rate: u32, channels: u16) -> Result<Box<dyn AudioOut>> {
         .build_output_stream::<f32, _, _>(
             cfg,
             move |data: &mut [f32], _| {
-                let mut q = q_cb.lock().unwrap();
+                let mut q = q_cb.lock().unwrap_or_else(|e| e.into_inner());
                 for s in data.iter_mut() {
                     *s = q.pop_front().unwrap_or(0.0);
                 }
@@ -148,6 +151,8 @@ pub struct PlaybackCtl {
     pub decoded_frames: AtomicU64,
     pub position_ms: AtomicU64,
     pub finished: AtomicBool,
+    pub first_decode_frame: AtomicBool,
+    pub first_audio_out: AtomicBool,
     pub error: Mutex<Option<String>>,
     pub started: Mutex<Option<Instant>>,
 }
@@ -165,6 +170,8 @@ impl Default for PlaybackCtl {
             decoded_frames: AtomicU64::new(0),
             position_ms: AtomicU64::new(0),
             finished: AtomicBool::new(false),
+            first_decode_frame: AtomicBool::new(false),
+            first_audio_out: AtomicBool::new(false),
             error: Mutex::new(None),
             started: Mutex::new(None),
         }
@@ -209,16 +216,27 @@ pub fn spawn_decoder(
     std::thread::Builder::new()
         .name("kordwin-audio-decode".into())
         .spawn(move || {
-            if let Err(e) = decode_loop(
-                reader,
-                sample_rate_hint,
-                channels_hint,
-                decode_only,
-                &ctl,
-                bytes_per_sec,
-            ) {
-                log::error!("decode worker error: {e:#}");
-                ctl.set_error(format!("{e:#}"));
+            let ctl_panic = ctl.clone();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                decode_loop(
+                    reader,
+                    sample_rate_hint,
+                    channels_hint,
+                    decode_only,
+                    &ctl,
+                    bytes_per_sec,
+                )
+            }));
+            match outcome {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    log::error!("decode worker error: {e:#}");
+                    ctl_panic.set_error(format!("播放出现内部错误：{e:#}，请点击重试"));
+                }
+                Err(_) => {
+                    log::error!("decode worker panic caught panic=true");
+                    ctl_panic.set_error("播放出现内部错误：解码线程异常，请点击重试".into());
+                }
             }
         })
         .expect("spawn decode thread")
@@ -316,7 +334,10 @@ fn decode_loop(
             Err(symphonia::core::errors::Error::IoError(ref e))
                 if e.kind() == std::io::ErrorKind::UnexpectedEof =>
             {
-                log::info!("decode eof");
+                log::info!(
+                    "decode eof reason=io_eof frames={}",
+                    ctl.decoded_frames.load(Ordering::Relaxed)
+                );
                 break;
             }
             Err(symphonia::core::errors::Error::ResetRequired) => {
@@ -328,13 +349,24 @@ fn decode_loop(
         if packet.track_id() != track_id {
             continue;
         }
+        if packet.dur() == 0 {
+            continue;
+        }
         let decoded = match decoder.decode(&packet) {
             Ok(d) => d,
             Err(symphonia::core::errors::Error::DecodeError(_)) => continue,
             Err(e) => return Err(anyhow!("decode: {e}")),
         };
-        let mut sb =
-            symphonia::core::audio::SampleBuffer::<f32>::new(packet.dur(), *decoded.spec());
+        if decoded.frames() == 0 {
+            continue;
+        }
+        if !ctl.first_decode_frame.load(Ordering::Relaxed) {
+            ctl.first_decode_frame.store(true, Ordering::Relaxed);
+        }
+        let mut sb = symphonia::core::audio::SampleBuffer::<f32>::new(
+            decoded.frames() as u64,
+            *decoded.spec(),
+        );
         sb.copy_interleaved_ref(decoded);
         let raw = sb.samples();
         let ch = channels.max(1) as usize;
@@ -360,6 +392,9 @@ fn decode_loop(
             let _ = (buffered, bytes_per_sec);
         }
         out.write(&stereo)?;
+        if !ctl.first_audio_out.swap(true, Ordering::Relaxed) {
+            log::info!("first_audio_out frames={frames} output={}", out.kind());
+        }
         ctl.decoded_frames.fetch_add(frames, Ordering::Relaxed);
         let pos_ms = ctl.position_ms.load(Ordering::Relaxed);
         let max_pos = 30u64 * 60 * 1000; // guard against bogus metadata
@@ -369,6 +404,11 @@ fn decode_loop(
         );
     }
     out.finish();
+    log::info!(
+        "audio out finish kind={} frames={}",
+        out.kind(),
+        ctl.decoded_frames.load(Ordering::Relaxed)
+    );
     ctl.finished.store(true, Ordering::SeqCst);
     Ok(())
 }
@@ -449,5 +489,45 @@ mod tests {
         assert_eq!(ctl.seek_errors.load(Ordering::Relaxed), 0);
         assert!(ctl.decoded_frames.load(Ordering::Relaxed) > 0);
         assert!(ctl.position_secs() >= 1.0);
+    }
+    #[test]
+    fn malformed_stream_reports_readable_error_without_panicking() {
+        let shared = crate::buffer::SharedStream::new(4096, Some(32));
+        shared.append(b"not-an-mp4-fixture");
+        shared.finish_ok();
+        let reader = StreamReader::new(shared, 1000.0);
+        let ctl = Arc::new(PlaybackCtl::default());
+        let h = spawn_decoder(reader, 44100, 2, true, ctl.clone(), 1000.0);
+        let start = Instant::now();
+        while !ctl.finished.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        h.join().unwrap();
+        assert!(ctl.finished.load(Ordering::SeqCst));
+        let err = ctl.error().expect("readable decode error");
+        assert!(err.contains("播放出现内部错误"));
+        assert!(!err.contains("http://") && !err.contains("https://"));
+    }
+
+    #[test]
+    fn short_aac_mp4_fixture_decodes_to_eof() {
+        let bytes = crate::test_mock::audio_bytes();
+        let shared =
+            crate::buffer::SharedStream::new(bytes.len() as u64 + 4096, Some(bytes.len() as u64));
+        shared.append(&bytes);
+        shared.finish_ok();
+        let reader = StreamReader::new(shared, 96000.0 / 8.0);
+        let ctl = Arc::new(PlaybackCtl::default());
+        let h = spawn_decoder(reader, 44100, 2, true, ctl.clone(), 12000.0);
+        let start = Instant::now();
+        while !ctl.finished.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(8) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        h.join().unwrap();
+        assert!(ctl.error().is_none(), "decode error: {:?}", ctl.error());
+        assert!(ctl.finished.load(Ordering::SeqCst));
+        assert!(ctl.first_decode_frame.load(Ordering::Relaxed));
+        assert!(ctl.first_audio_out.load(Ordering::Relaxed));
+        assert!(ctl.decoded_frames.load(Ordering::Relaxed) > 4000);
     }
 }

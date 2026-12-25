@@ -157,6 +157,7 @@ fn test_mock_loopback_host(_host: &str) -> bool {
     false
 }
 
+#[derive(Clone)]
 pub struct ResolvedStream {
     pub video_id: String,
     pub url: String,

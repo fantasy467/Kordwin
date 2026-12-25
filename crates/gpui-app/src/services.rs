@@ -1131,7 +1131,7 @@ impl Services {
             _ => "其他失败",
         };
         format!(
-            "app=kordwin\nstage={}\nversion={}\nsession_status={:?}\nsession_status_label={}\nlogged_in={}\nengine_session_usable={}\nlast_validation={}\nlast_validation_label={}\nlast_validation_context={}\nlast_validation_unix={}\nproxy_mode={}\nui_font_source={}\nui_font_source_key={}\nui_font_family={}\nui_font_mode={}\nui_font_requested_face={}\nui_font_base_weight={}\nui_font_actual_family={}\nui_font_installed={}\ndpi_scale={:.2}\nself_check=ok\n",
+            "app=kordwin\nstage={}\nversion={}\nsession_status={:?}\nsession_status_label={}\nlogged_in={}\nengine_session_usable={}\nlast_validation={}\nlast_validation_label={}\nlast_validation_context={}\nlast_validation_unix={}\nproxy_mode={}\nui_font_source={}\nui_font_source_key={}\nui_font_family={}\nui_font_mode={}\nui_font_requested_face={}\nui_font_base_weight={}\nui_font_actual_family={}\nui_font_installed={}\ndpi_scale={:.2}\nlast_crash={}\nlast_play_click_to_audio_ms={}\nlast_play_bytes_before_first_audio={}\nlast_play_underruns_before_first_audio={}\nlast_play_transport={}\nself_check=ok\n",
             env!("APP_STAGE"),
             env!("CARGO_PKG_VERSION"),
             status,
@@ -1151,7 +1151,12 @@ impl Services {
             if ui.base_weight == 0 { 400 } else { ui.base_weight },
             if ui.actual_family.is_empty() { "unknown" } else { &ui.actual_family },
             if ui.installed || ui.mode.is_empty() { "true" } else { "false" },
-            ui.dpi_scale
+            ui.dpi_scale,
+            crate::crash::last_crash_summary(&self.data_dir).unwrap_or_else(|| "none".into()),
+            { let t = crate::engine::last_play_timeline(); t.total_click_to_audio_ms },
+            { let t = crate::engine::last_play_timeline(); t.bytes_before_first_audio },
+            { let t = crate::engine::last_play_timeline(); t.underruns_before_first_audio },
+            { let t = crate::engine::last_play_timeline(); if t.transport.is_empty() { "idle".to_string() } else { t.transport } }
         )
     }
 
@@ -1408,6 +1413,7 @@ pub fn export_diagnostics_bundle(
     let whitelist = [
         ("logs/kordwin-gpui.log", "kordwin-gpui.log"),
         ("logs/kordwin-gpui.log.1", "kordwin-gpui.log.1"),
+        ("logs/crash.log", "crash.log"),
     ];
     let mut total = 0usize;
     for (zip_name, file_name) in whitelist {

@@ -8,6 +8,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+pub const AUDIO_FIXTURE: &[u8] = include_bytes!("../fixtures/short.m4a");
+
+/// Build a ~2.4 MiB MP4 by inserting a trailing `free` box before `moov`.
+/// `mdat` offsets stay valid, `moov` stays at EOF, and slow-mock tests can delay
+/// everything after the first 64 KiB chunk to prove streaming first-audio.
+pub fn audio_bytes() -> Vec<u8> {
+    // ftyp(28) + free(8) + mdat(13207) = 13243, then moov(1047).
+    let mdat_end = 13243usize.min(AUDIO_FIXTURE.len());
+    let pad_payload = 2_500_000usize;
+    let pad_size = (pad_payload + 8) as u32;
+    let mut out = Vec::with_capacity(AUDIO_FIXTURE.len() + pad_size as usize);
+    out.extend_from_slice(&AUDIO_FIXTURE[..mdat_end]);
+    out.extend_from_slice(&pad_size.to_be_bytes());
+    out.extend_from_slice(b"free");
+    out.resize(out.len() + pad_payload, 0);
+    out.extend_from_slice(&AUDIO_FIXTURE[mdat_end..]);
+    out
+}
+
 #[derive(Clone, Debug)]
 pub struct Req {
     /// Path only (query stripped).
@@ -23,6 +42,8 @@ pub struct MockState {
     pub player_requires_login: bool,
     pub player_require_auth: bool,
     pub player_expected_origin: String,
+    /// Test-only: delay responses after the first 8 KiB of /audio (ms).
+    pub audio_delay_ms: u64,
 }
 
 impl Default for MockState {
@@ -34,6 +55,7 @@ impl Default for MockState {
             player_requires_login: false,
             player_require_auth: true,
             player_expected_origin: "https://music.youtube.com".into(),
+            audio_delay_ms: 0,
         }
     }
 }
@@ -201,6 +223,35 @@ fn handle(mut stream: TcpStream, state: &Arc<Mutex<MockState>>, base: &str) -> s
         });
         resp
     };
+    if path == "/audio" {
+        let (range_start, range_end) = headers
+            .get("range")
+            .and_then(|r| r.strip_prefix("bytes="))
+            .and_then(|r| r.split_once('-'))
+            .map(|(a, b)| {
+                (
+                    if a.is_empty() {
+                        0
+                    } else {
+                        a.parse::<u64>().unwrap_or(0)
+                    },
+                    b.parse::<u64>().ok(),
+                )
+            })
+            .unwrap_or((0, None));
+        let total = audio_bytes().len() as u64;
+        // Slow body chunks (to prove streaming first-audio) but never delay the tail
+        // moov probe range or the first 64 KiB chunk.
+        let is_tail_probe = range_end.map(|e| e + 1 >= total).unwrap_or(false)
+            || range_start == 0 && range_end.is_none();
+        let delay = state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .audio_delay_ms;
+        if delay > 0 && range_start >= 65536 && !is_tail_probe {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+    }
     let reason = match status {
         200 => "OK",
         401 => "Unauthorized",
@@ -276,9 +327,9 @@ fn route(
             "streamingData": {"adaptiveFormats": [{
                 "itag": 140,
                 "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
-                "bitrate": 128000,
-                "contentLength": "2048",
-                "approxDurationMs": "3000",
+                "bitrate": 96000,
+                "contentLength": audio_bytes().len().to_string(),
+                "approxDurationMs": "1500",
                 "audioQuality": "AUDIO_QUALITY_MEDIUM",
                 "url": format!("{base}/audio")
             }]}
@@ -286,7 +337,31 @@ fn route(
         return json(&v);
     }
     if path == "/audio" {
-        return (200, "audio/mp4", vec![0u8; 2048]);
+        let audio = audio_bytes();
+        let total = audio.len();
+        if let Some(range) = headers.get("range") {
+            if let Some(rest) = range.strip_prefix("bytes=") {
+                if let Some((a, b)) = rest.split_once('-') {
+                    let (start, end) = if a.is_empty() {
+                        let n = b.parse::<usize>().unwrap_or(total);
+                        (total.saturating_sub(n), total.saturating_sub(1))
+                    } else {
+                        let s = a.parse::<usize>().unwrap_or(0);
+                        let e = if b.is_empty() {
+                            total.saturating_sub(1)
+                        } else {
+                            b.parse::<usize>().unwrap_or(total.saturating_sub(1))
+                        };
+                        (s.min(total), e.min(total.saturating_sub(1)))
+                    };
+                    if start <= end && start < total {
+                        let body = audio[start..=end].to_vec();
+                        return (206, "audio/mp4", body);
+                    }
+                }
+            }
+        }
+        return (200, "audio/mp4", audio);
     }
     (
         404,

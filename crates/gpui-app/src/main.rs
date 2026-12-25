@@ -18,6 +18,7 @@ mod audio;
 mod audio_config;
 mod buffer;
 mod cover_cache;
+mod crash;
 mod engine;
 mod fonts;
 mod geometry;
@@ -811,24 +812,24 @@ impl App {
                 Err(_) => break,
             };
             let changed = this.update(cx, |app, cx| {
-                let old = &app.snapshot;
+                let old = app.snapshot.clone();
                 let diff = old.playing != snap.playing
                     || old.paused != snap.paused
                     || old.loading != snap.loading
+                    || old.transport != snap.transport
                     || old.current.as_ref().map(|q| &q.video_id)
                         != snap.current.as_ref().map(|q| &q.video_id)
                     || (snap.position_secs - old.position_secs).abs() > 0.2
                     || old.error != snap.error
                     || old.duration_secs != snap.duration_secs
                     || old.queue.len() != snap.queue.len();
-                if snap.playing || old.playing {
-                    app.snapshot = snap;
-                }
-                if diff
-                    && (app.snapshot.playing
-                        || app.snapshot.loading
-                        || app.snapshot.error.is_some())
-                {
+                let active = snap.playing
+                    || snap.loading
+                    || snap.error.is_some()
+                    || old.playing
+                    || old.loading;
+                app.snapshot = snap;
+                if diff && active {
                     cx.notify();
                 }
             });
@@ -1383,9 +1384,13 @@ impl App {
         if queue.is_empty() {
             return;
         }
+        log::info!("play_click source=ui video_id={video_id} state=preparing");
         self.engine.play_queue(queue, idx);
-        self.snapshot.playing = true;
+        self.snapshot.playing = false;
+        self.snapshot.paused = false;
         self.snapshot.loading = true;
+        self.snapshot.transport = "preparing".into();
+        self.snapshot.error = None;
     }
 
     fn start_smoke(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4713,12 +4718,20 @@ impl App {
             .as_ref()
             .map(|q| q.title.clone())
             .unwrap_or_else(|| "还没有正在播放的歌曲".into());
-        let artist = cur
-            .as_ref()
-            .map(|q| q.artist.clone())
-            .unwrap_or_else(|| "从首页、搜索或曲库选择一首歌开始".into());
-        let playing = snap.playing && !snap.paused;
-        let pos = snap.position_secs;
+        let loading = snap.loading || !snap.playing && snap.transport == "buffering";
+        let artist = if loading {
+            if snap.transport == "buffering" {
+                "正在缓冲…".into()
+            } else {
+                "正在加载…".into()
+            }
+        } else {
+            cur.as_ref()
+                .map(|q| q.artist.clone())
+                .unwrap_or_else(|| "从首页、搜索或曲库选择一首歌开始".into())
+        };
+        let playing = snap.playing && !snap.paused && !loading;
+        let pos = if loading { 0.0 } else { snap.position_secs };
         let dur = if snap.duration_secs > 0.0 {
             snap.duration_secs
         } else {
@@ -4731,7 +4744,7 @@ impl App {
             (dur as u32) / 60,
             (dur as u32) % 60
         );
-        let pct = if dur > 0.0 {
+        let pct = if dur > 0.0 && !loading {
             (pos / dur * 100.0).clamp(0.0, 100.0) as f32
         } else {
             0.0
@@ -4834,16 +4847,28 @@ impl App {
                             .rounded(px(22.))
                             .w(px(42.))
                             .h(px(42.))
-                            .icon(
-                                Icon::new(if playing {
-                                    IconName::Pause
-                                } else {
-                                    IconName::Play
-                                })
-                                .with_size(px(19.)),
-                            )
+                            .when(loading, |b| b.child(Spinner::new().small()))
+                            .when(!loading, |b| {
+                                b.icon(
+                                    Icon::new(if playing {
+                                        IconName::Pause
+                                    } else {
+                                        IconName::Play
+                                    })
+                                    .with_size(px(19.)),
+                                )
+                            })
                             .on_click(cx.listener(|this, _, _window, cx| {
-                                if this.snapshot.error.is_some() && !this.snapshot.playing {
+                                if this.snapshot.loading {
+                                    // Cancel current load and return to Idle; never auto-restart.
+                                    this.engine.stop();
+                                    this.snapshot.playing = false;
+                                    this.snapshot.paused = false;
+                                    this.snapshot.loading = false;
+                                    this.snapshot.transport = "idle".into();
+                                    this.snapshot.position_secs = 0.0;
+                                    log::info!("transport_state=idle source=user_cancel");
+                                } else if this.snapshot.error.is_some() && !this.snapshot.playing {
                                     this.engine.retry();
                                 } else {
                                     this.engine.toggle_pause();
@@ -6604,6 +6629,8 @@ fn main() {
     let data_dir = kordwin_core::paths::data_dir();
     let _ = std::fs::create_dir_all(&data_dir);
     let _ = kordwin_core::logging::init_gpui(&data_dir);
+    crash::init_crash_hook(&data_dir);
+    crash::set_crash_stage("main");
     if let Some(spec) = args.set_ui_font.as_deref() {
         match Services::new_with_bootstrap(data_dir.clone(), false) {
             Ok(svc) => {

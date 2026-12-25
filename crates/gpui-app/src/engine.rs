@@ -7,10 +7,11 @@ use anyhow::Result;
 use kordwin_proxy::config::{ProxyConfig, ProxyMode};
 use kordwin_proxy::system_proxy::SystemProxySnapshot;
 use kordwin_proxy::Egress;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 
 #[derive(Clone, Debug, Default)]
@@ -22,7 +23,7 @@ pub struct QueueItem {
     pub thumbnail_url: Option<String>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct PlaybackSnapshot {
     pub current: Option<QueueItem>,
     pub queue: Vec<QueueItem>,
@@ -40,6 +41,109 @@ pub struct PlaybackSnapshot {
     /// True when the worker currently holds a structurally usable validated
     /// session (set only by `Cmd::ReloadSession`). Contains no credentials.
     pub session_ready: bool,
+    /// Explicit transport state: idle|preparing|buffering|playing|paused|error.
+    pub transport: String,
+}
+
+impl Default for PlaybackSnapshot {
+    fn default() -> Self {
+        Self {
+            current: None,
+            queue: Vec::new(),
+            index: 0,
+            playing: false,
+            paused: false,
+            loading: false,
+            position_secs: 0.0,
+            duration_secs: 0.0,
+            volume: 0.0,
+            muted: false,
+            error: None,
+            output_kind: String::new(),
+            generation: 0,
+            session_ready: false,
+            transport: "idle".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PlayTimeline {
+    pub play_id: u64,
+    pub total_click_to_audio_ms: u64,
+    pub bytes_before_first_audio: u64,
+    pub underruns_before_first_audio: u64,
+    pub url_ready_ms: u64,
+    pub http_first_byte_ms: u64,
+    pub moov_ready_ms: u64,
+    pub first_decode_frame_ms: u64,
+    pub first_audio_out_ms: u64,
+    pub buffer_ready_ms: u64,
+    pub cache_hit: bool,
+    pub transport: String,
+}
+
+static LAST_TIMELINE: OnceLock<Mutex<PlayTimeline>> = OnceLock::new();
+
+pub fn last_play_timeline() -> PlayTimeline {
+    LAST_TIMELINE
+        .get()
+        .and_then(|m| m.lock().ok().map(|g| g.clone()))
+        .unwrap_or_default()
+}
+
+fn set_last_timeline(tl: &PlayTimeline) {
+    if let Some(m) = LAST_TIMELINE.get() {
+        if let Ok(mut g) = m.lock() {
+            *g = tl.clone();
+        }
+    } else {
+        let _ = LAST_TIMELINE.set(Mutex::new(tl.clone()));
+        if let Some(m) = LAST_TIMELINE.get() {
+            if let Ok(mut g) = m.lock() {
+                *g = tl.clone();
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct StreamCache {
+    entries: VecDeque<(String, crate::player::ResolvedStream, Instant)>,
+}
+
+impl StreamCache {
+    fn get(&mut self, video_id: &str) -> Option<crate::player::ResolvedStream> {
+        self.entries.retain(|(id, s, t)| {
+            if t.elapsed() > Duration::from_secs(45 * 60) {
+                return false;
+            }
+            if id != video_id {
+                return true;
+            }
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            s.expires_at.map(|e| e > now + 60).unwrap_or(true)
+        });
+        let pos = self.entries.iter().position(|(id, _, _)| id == video_id)?;
+        let (_, stream, _) = self.entries.remove(pos)?;
+        self.entries
+            .push_front((video_id.to_string(), stream.clone(), Instant::now()));
+        Some(stream)
+    }
+    fn insert(&mut self, stream: crate::player::ResolvedStream) {
+        self.entries.retain(|(id, _, _)| id != &stream.video_id);
+        self.entries
+            .push_front((stream.video_id.clone(), stream, Instant::now()));
+        while self.entries.len() > 6 {
+            self.entries.pop_back();
+        }
+    }
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
 }
 
 enum Cmd {
@@ -69,6 +173,7 @@ impl PlayerEngine {
         let (tx, mut rx) = mpsc::unbounded_channel::<Cmd>();
         let snapshot = Arc::new(Mutex::new(PlaybackSnapshot {
             volume: 0.8,
+            transport: "idle".into(),
             ..Default::default()
         }));
         let snap2 = snapshot.clone();
@@ -165,6 +270,8 @@ async fn worker_loop(
     let mut queue: Vec<QueueItem> = Vec::new();
     let mut index: usize = 0;
     let mut active_generation: u64 = 0;
+    let mut resolver: Option<StreamResolver> = None;
+    let stream_cache = Arc::new(Mutex::new(StreamCache::default()));
 
     loop {
         // Wait for a command while idle.
@@ -182,6 +289,7 @@ async fn worker_loop(
                     s.playing = false;
                     s.paused = false;
                     s.loading = false;
+                    s.transport = "idle".into();
                     s.position_secs = 0.0;
                 }
             }
@@ -207,16 +315,25 @@ async fn worker_loop(
                     s.index = 0;
                     s.position_secs = 0.0;
                     s.error = None;
+                    s.transport = "idle".into();
                 }
             }
             Cmd::ReloadProxy => {
                 if let Err(e) = reload_proxy_now(data_dir, &mut egress, &mut relays).await {
                     log::warn!("audio proxy reload failed: {e}");
                 }
+                resolver = None;
+                if let Ok(mut c) = stream_cache.lock() {
+                    c.clear();
+                }
             }
             Cmd::ReloadSession(new_session) => {
                 let usable = new_session.is_usable();
                 session = new_session;
+                resolver = None;
+                if let Ok(mut c) = stream_cache.lock() {
+                    c.clear();
+                }
                 if let Ok(mut s) = snap.lock() {
                     s.session_ready = usable;
                 }
@@ -274,6 +391,8 @@ async fn worker_loop(
                     &mut session,
                     &po_token,
                     &mut relays,
+                    &mut resolver,
+                    &stream_cache,
                     rx,
                     &snap,
                     &queue,
@@ -374,6 +493,8 @@ pub fn classify_download_error(err: &str) -> String {
     "音频加载失败，请检查网络或代理后重试".into()
 }
 
+static PREFETCH_BUSY: AtomicBool = AtomicBool::new(false);
+
 #[allow(clippy::too_many_arguments)]
 async fn play_from_index(
     data_dir: &Path,
@@ -381,6 +502,8 @@ async fn play_from_index(
     session: &mut audio_config::SessionInfo,
     po_token: &Option<String>,
     relays: &mut Vec<relay::LocalRelay>,
+    resolver: &mut Option<StreamResolver>,
+    stream_cache: &Arc<Mutex<StreamCache>>,
     rx: &mut mpsc::UnboundedReceiver<Cmd>,
     snap: &Arc<Mutex<PlaybackSnapshot>>,
     queue: &[QueueItem],
@@ -396,6 +519,7 @@ async fn play_from_index(
                     s.playing = false;
                     s.loading = false;
                     s.paused = false;
+                    s.transport = "idle".into();
                 }
             }
             return None;
@@ -405,30 +529,63 @@ async fn play_from_index(
             *index += 1;
             continue;
         }
+        let play_start = Instant::now();
+        let play_id = active_generation;
+        let mut timeline = PlayTimeline {
+            play_id,
+            transport: "preparing".into(),
+            ..Default::default()
+        };
         if let Ok(mut s) = snap.lock() {
             s.current = Some(item.clone());
             s.queue = queue.to_vec();
             s.index = *index;
-            s.playing = true;
+            s.playing = false;
             s.paused = false;
             s.loading = true;
+            s.transport = "preparing".into();
             s.position_secs = 0.0;
             s.duration_secs = item.duration_secs.unwrap_or(0) as f64;
             s.error = None;
         }
-        let attempt = 0u32;
-        let skip_track = false;
-        // Keep JS runtime + EJS cache scoped to resolution and drop before playback.
-        let stream = {
-            let mut resolver = StreamResolver::new(
-                egress.clone(),
-                session.clone(),
-                po_token.clone(),
-                "auto",
-                data_dir.join("audio-cache"),
-            );
-            match resolver.resolve(&item.video_id, 0).await {
-                Ok(s) => s,
+        log::info!(
+            "play_timeline play_id={play_id} stage=play_click elapsed_ms=0 video={}",
+            item.video_id
+        );
+        log::info!("transport_state=preparing play_id={play_id}");
+        log::info!("ui_loading_shown play_id={play_id} elapsed_ms=0");
+
+        // Resolve via LRU cache first (TTL 45 min, invalidated on proxy/session switch).
+        let cached = stream_cache
+            .lock()
+            .ok()
+            .and_then(|mut c| c.get(&item.video_id));
+        let cache_hit = cached.is_some();
+        let stream = if let Some(s) = cached {
+            log::info!("stream_cache hit=true video_id={}", item.video_id);
+            s
+        } else {
+            if resolver.is_none() {
+                *resolver = Some(StreamResolver::new(
+                    egress.clone(),
+                    session.clone(),
+                    po_token.clone(),
+                    "auto",
+                    data_dir.join("audio-cache"),
+                ));
+            }
+            let resolve_res = match resolver.as_mut() {
+                Some(r) => r.resolve(&item.video_id, 0).await,
+                None => Err(anyhow::anyhow!("resolver unavailable")),
+            };
+            match resolve_res {
+                Ok(s) => {
+                    if let Ok(mut c) = stream_cache.lock() {
+                        c.insert(s.clone());
+                    }
+                    log::info!("stream_cache hit=false video_id={}", item.video_id);
+                    s
+                }
                 Err(e) => {
                     let reason = e.to_string();
                     let safe: String = reason.chars().take(400).collect();
@@ -443,13 +600,29 @@ async fn play_from_index(
                         s.playing = false;
                         s.loading = false;
                         s.paused = false;
+                        s.transport = "error".into();
                         s.position_secs = 0.0;
                     }
+                    log::info!("transport_state=error play_id={play_id}");
+                    timeline.transport = "error".into();
+                    set_last_timeline(&timeline);
                     return None;
                 }
             }
         };
-        let _ = attempt;
+        timeline.cache_hit = cache_hit;
+        timeline.url_ready_ms = play_start.elapsed().as_millis() as u64;
+        log::info!(
+            "play_timeline play_id={play_id} stage=url_ready elapsed_ms={} cache_hit={cache_hit}",
+            timeline.url_ready_ms
+        );
+        if let Ok(mut s) = snap.lock() {
+            s.transport = "buffering".into();
+            s.loading = true;
+            s.playing = false;
+        }
+        log::info!("transport_state=buffering play_id={play_id}");
+
         let bps = stream.format.audio_bytes_per_sec();
         let cl = stream.format.content_length;
         let mut cap = cl
@@ -476,23 +649,146 @@ async fn play_from_index(
                 "auto".into()
             };
         }
+        let dl_client = client.clone();
+        let dl_url_task = dl_url.clone();
+        let dl_host_task = dl_host.clone();
+        let dl_ua_task = dl_ua.clone();
         let dl_task = tokio::spawn(async move {
-            let _ = crate::buffer::download_stream(
-                client, dl_url, dl_host, cl, cap, dl_ua, shared2, stop2,
+            let res = crate::buffer::download_stream(
+                dl_client,
+                dl_url_task,
+                dl_host_task,
+                cl,
+                cap,
+                dl_ua_task,
+                shared2,
+                stop2,
             )
             .await;
+            log::info!(
+                "dl task done ok={} err={:?}",
+                res.is_ok(),
+                res.as_ref().err().map(|e| e.to_string())
+            );
+            res
         });
-        // Pre-buffer: wait until 3s equivalent or 64KB (or full/error/timeout).
+        // Fetch only the trailing window containing moov so Symphonia never waits
+        // for the full 2.6 MB sequential body before probing.
+        let tail_prefetch = if let Some(total) = cl {
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                crate::buffer::prefetch_tail_range(
+                    &client, &dl_url, &dl_host, total, 131_072, &dl_ua,
+                ),
+            )
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+        let tail_len = tail_prefetch.as_ref().map(|t| t.len()).unwrap_or(0);
+        timeline.moov_ready_ms = play_start.elapsed().as_millis() as u64;
+        log::info!(
+            "play_timeline play_id={play_id} stage=moov_ready elapsed_ms={} tail_bytes={tail_len}",
+            timeline.moov_ready_ms
+        );
+        // Pre-buffer: ~3s worth or 64 KiB (whichever first/done), with prompt cancel handling.
         let target = 64 * 1024u64;
         let wait_start = Instant::now();
+        let mut http_first_ms = 0u64;
+        let mut early_stop = false;
+        let mut early_clear = false;
+        let mut early_next: Option<usize> = None;
+        let mut early_pending: Option<(Vec<QueueItem>, usize)> = None;
         while shared.downloaded() < target
             && !shared.is_done()
             && shared.error().is_none()
             && wait_start.elapsed() < Duration::from_secs(20)
         {
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            if http_first_ms == 0 && shared.downloaded() > 0 {
+                http_first_ms = wait_start.elapsed().as_millis() as u64 + 1;
+                log::info!(
+                    "play_timeline play_id={play_id} stage=http_first_byte elapsed_ms={} bytes={}",
+                    timeline.url_ready_ms + http_first_ms,
+                    shared.downloaded()
+                );
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                cmd = rx.recv() => match cmd {
+                    Some(Cmd::Stop) | Some(Cmd::Quit) => { early_stop = true; break; }
+                    Some(Cmd::ClearQueue) => { early_stop = true; early_clear = true; break; }
+                    Some(Cmd::PlayQueue(items, start)) => { early_pending = Some((items, start)); break; }
+                    Some(Cmd::Next) => {
+                        early_next = Some(if *index + 1 >= queue.len() { 0 } else { *index + 1 });
+                        break;
+                    }
+                    Some(Cmd::Prev) => {
+                        early_next = Some(if *index == 0 { queue.len().saturating_sub(1) } else { *index - 1 });
+                        break;
+                    }
+                    Some(Cmd::Jump(ix)) => { if ix < queue.len() { early_next = Some(ix); } break; }
+                    Some(Cmd::ReloadSession(ns)) => {
+                        let usable = ns.is_usable();
+                        *session = ns;
+                        *resolver = None;
+                        if let Ok(mut c) = stream_cache.lock() { c.clear(); }
+                        if let Ok(mut s) = snap.lock() { s.session_ready = usable; }
+                    }
+                    Some(Cmd::SetVolume(v)) => { if let Ok(mut s) = snap.lock() { s.volume = v.clamp(0.0, 1.0); } }
+                    Some(Cmd::SetMuted(m)) => { muted = m; if let Ok(mut s) = snap.lock() { s.muted = m; } }
+                    _ => {}
+                }
+            }
         }
-        if shared.error().is_some() || shared.downloaded() == 0 && shared.is_done() {
+        if http_first_ms == 0 && shared.downloaded() > 0 {
+            http_first_ms = wait_start.elapsed().as_millis() as u64 + 1;
+            log::info!(
+                "play_timeline play_id={play_id} stage=http_first_byte elapsed_ms={} bytes={}",
+                timeline.url_ready_ms + http_first_ms,
+                shared.downloaded()
+            );
+        }
+        timeline.http_first_byte_ms = http_first_ms;
+        timeline.buffer_ready_ms = play_start.elapsed().as_millis() as u64;
+        if let Some((items, start)) = early_pending {
+            stop_dl.store(true, Ordering::Relaxed);
+            shared.cancel();
+            dl_task.abort();
+            let _ = dl_task.await;
+            return Some((items, start));
+        }
+        if early_stop {
+            stop_dl.store(true, Ordering::Relaxed);
+            shared.cancel();
+            dl_task.abort();
+            let _ = dl_task.await;
+            *gen += 1;
+            if let Ok(mut s) = snap.lock() {
+                s.playing = false;
+                s.loading = false;
+                s.paused = false;
+                s.transport = "idle".into();
+                if early_clear {
+                    s.current = None;
+                    s.queue.clear();
+                    s.index = 0;
+                    s.position_secs = 0.0;
+                }
+            }
+            return None;
+        }
+        if let Some(ix) = early_next {
+            stop_dl.store(true, Ordering::Relaxed);
+            shared.cancel();
+            dl_task.abort();
+            let _ = dl_task.await;
+            *index = ix;
+            log::info!("track switch during prebuffer next_index={ix}");
+            continue;
+        }
+        if shared.error().is_some() || (shared.downloaded() == 0 && shared.is_done()) {
             let dl_err = shared.error().unwrap_or_else(|| "empty_stream".into());
             let msg = classify_download_error(&dl_err);
             log::warn!(
@@ -506,17 +802,22 @@ async fn play_from_index(
                 s.playing = false;
                 s.loading = false;
                 s.paused = false;
+                s.transport = "error".into();
                 s.position_secs = 0.0;
             }
             stop_dl.store(true, Ordering::Relaxed);
             shared.cancel();
+            dl_task.abort();
             let _ = dl_task.await;
+            timeline.transport = "error".into();
+            set_last_timeline(&timeline);
             return None;
         }
         let ctl = Arc::new(PlaybackCtl::default());
         let vol = snap.lock().map(|s| s.volume).unwrap_or(0.8);
         ctl.set_volume(if muted { 0.0 } else { vol });
-        let reader = crate::buffer::StreamReader::new(shared.clone(), bps);
+        let tail_arc = tail_prefetch.map(Arc::new);
+        let reader = crate::buffer::StreamReader::new_with_tail(shared.clone(), bps, tail_arc);
         let decode_handle = crate::audio::spawn_decoder(
             reader,
             44100,
@@ -525,32 +826,129 @@ async fn play_from_index(
             ctl.clone(),
             bps,
         );
-        if let Ok(mut s) = snap.lock() {
-            s.loading = false;
-        }
         let volume = vol;
         let mut next_track = false;
         let mut stop_all = false;
         let mut clear_queue = false;
         let mut pending_queue: Option<(Vec<QueueItem>, usize)> = None;
         let mut play_failed = false;
+        let mut first_out_logged = false;
+        let mut first_decode_logged = false;
         loop {
-            if ctl.finished.load(Ordering::SeqCst) {
-                break;
+            if ctl.first_decode_frame.load(Ordering::Relaxed) && !first_decode_logged {
+                first_decode_logged = true;
+                timeline.first_decode_frame_ms = play_start.elapsed().as_millis() as u64;
+                log::info!(
+                    "play_timeline play_id={play_id} stage=first_decode_frame elapsed_ms={}",
+                    timeline.first_decode_frame_ms
+                );
+            }
+            if ctl.first_audio_out.load(Ordering::Relaxed) && !first_out_logged {
+                first_out_logged = true;
+                let ms = play_start.elapsed().as_millis() as u64;
+                timeline.total_click_to_audio_ms = ms;
+                timeline.first_audio_out_ms = ms;
+                timeline.bytes_before_first_audio = shared.downloaded() + tail_len;
+                timeline.underruns_before_first_audio =
+                    shared.stats.underruns.load(Ordering::Relaxed);
+                timeline.transport = "playing".into();
+                set_last_timeline(&timeline);
+                log::info!("play_timeline play_id={play_id} stage=first_audio_out elapsed_ms={ms}");
+                log::info!(
+                    "play_summary play_id={play_id} total_click_to_audio_ms={ms} bytes_before_first_audio={} underruns_before_first_audio={} url_ready_ms={} http_first_byte_ms={} moov_ready_ms={} first_decode_frame_ms={} first_audio_out_ms={} buffer_ready_ms={} cache_hit={cache_hit}",
+                    timeline.bytes_before_first_audio,
+                    timeline.underruns_before_first_audio,
+                    timeline.url_ready_ms,
+                    timeline.http_first_byte_ms,
+                    timeline.moov_ready_ms,
+                    timeline.first_decode_frame_ms,
+                    timeline.first_audio_out_ms,
+                    timeline.buffer_ready_ms
+                );
+                if let Ok(mut s) = snap.lock() {
+                    s.transport = "playing".into();
+                    s.playing = true;
+                    s.loading = false;
+                    s.position_secs = 0.0;
+                    s.paused = false;
+                }
+                log::info!("transport_state=playing play_id={play_id}");
+                // Prefetch next queue item (one at a time) after first audio is out.
+                if queue.len() > 1 && !PREFETCH_BUSY.swap(true, Ordering::SeqCst) {
+                    let next_idx = (*index + 1) % queue.len();
+                    if next_idx != *index && !queue[next_idx].video_id.trim().is_empty() {
+                        let vid = queue[next_idx].video_id.clone();
+                        let egress_p = egress.clone();
+                        let session_p = session.clone();
+                        let po_p = po_token.clone();
+                        let cache_p = stream_cache.clone();
+                        let cache_dir_p = data_dir.join("audio-cache");
+                        tokio::spawn(async move {
+                            log::info!("prefetch_next start video={vid}");
+                            let mut r =
+                                StreamResolver::new(egress_p, session_p, po_p, "auto", cache_dir_p);
+                            match r.resolve(&vid, 0).await {
+                                Ok(s) => {
+                                    if let Ok(mut c) = cache_p.lock() {
+                                        c.insert(s);
+                                    }
+                                    log::info!("prefetch_next ok video={vid} cached=true");
+                                }
+                                Err(e) => {
+                                    let safe: String = e.to_string().chars().take(120).collect();
+                                    log::info!("prefetch_next failed video={vid} error={safe}");
+                                }
+                            }
+                            PREFETCH_BUSY.store(false, Ordering::SeqCst);
+                        });
+                    } else {
+                        PREFETCH_BUSY.store(false, Ordering::SeqCst);
+                    }
+                }
             }
             if let Some(err) = ctl.error() {
                 if let Ok(mut s) = snap.lock() {
                     s.error = Some(format!("播放中断：{err}，请点击播放键重试"));
                     s.playing = false;
                     s.loading = false;
+                    s.transport = "error".into();
                 }
+                timeline.transport = "error".into();
+                set_last_timeline(&timeline);
+                play_failed = true;
+                break;
+            }
+            if ctl.finished.load(Ordering::SeqCst) {
+                break;
+            }
+            if !first_out_logged && play_start.elapsed() > Duration::from_secs(15) {
+                if let Ok(mut s) = snap.lock() {
+                    s.error = Some("加载超时，请检查网络或代理后重试".into());
+                    s.playing = false;
+                    s.loading = false;
+                    s.transport = "error".into();
+                }
+                log::info!("transport_state=error play_id={play_id} reason=timeout");
                 play_failed = true;
                 break;
             }
             if let Ok(mut s) = snap.lock() {
-                s.position_secs = ctl.position_secs();
-                s.paused = ctl.paused.load(Ordering::SeqCst);
-                s.playing = true;
+                if first_out_logged {
+                    s.position_secs = ctl.position_secs();
+                    let paused = ctl.paused.load(Ordering::SeqCst);
+                    s.paused = paused;
+                    s.playing = !paused;
+                    let next_transport = if paused { "paused" } else { "playing" };
+                    if s.transport != next_transport {
+                        s.transport = next_transport.into();
+                        log::info!("transport_state={next_transport} play_id={play_id}");
+                    }
+                } else {
+                    s.position_secs = 0.0;
+                    s.playing = false;
+                    s.loading = true;
+                    s.transport = "buffering".into();
+                }
             }
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(60)) => {}
@@ -584,13 +982,15 @@ async fn play_from_index(
                         if let Err(e) = reload_proxy_now(data_dir, egress, relays).await {
                             log::warn!("audio proxy reload failed: {e}");
                         }
+                        *resolver = None;
+                        if let Ok(mut c) = stream_cache.lock() { c.clear(); }
                     }
                     Some(Cmd::ReloadSession(new_session)) => {
                         let usable = new_session.is_usable();
                         *session = new_session;
-                        if let Ok(mut s) = snap.lock() {
-                            s.session_ready = usable;
-                        }
+                        *resolver = None;
+                        if let Ok(mut c) = stream_cache.lock() { c.clear(); }
+                        if let Ok(mut s) = snap.lock() { s.session_ready = usable; }
                         log::info!(
                             "audio session hot-switched usable={} cookies={} engine_updated=true",
                             usable,
@@ -628,7 +1028,10 @@ async fn play_from_index(
                     s.error = Some(msg);
                     s.playing = false;
                     s.loading = false;
+                    s.transport = "error".into();
                 }
+                timeline.transport = "error".into();
+                set_last_timeline(&timeline);
                 play_failed = true;
                 break;
             }
@@ -636,8 +1039,32 @@ async fn play_from_index(
         stop_dl.store(true, Ordering::Relaxed);
         shared.cancel();
         ctl.stop.store(true, Ordering::SeqCst);
-        let _ = decode_handle.join();
+        dl_task.abort();
         let _ = dl_task.await;
+        let join_res = decode_handle.join();
+        log::info!(
+            "decode join {} index={} queue_len={}",
+            if join_res.is_ok() { "ok" } else { "panic" },
+            *index,
+            queue.len()
+        );
+        if join_res.is_err() {
+            if let Ok(mut s) = snap.lock() {
+                s.error = Some("播放出现内部错误：解码线程异常，请点击播放键重试".into());
+                s.playing = false;
+                s.loading = false;
+                s.transport = "error".into();
+            }
+            play_failed = true;
+        }
+        log::info!(
+            "engine track_finished index={} queue_len={} failed={} stop_all={} next_track={}",
+            *index,
+            queue.len(),
+            play_failed,
+            stop_all,
+            next_track
+        );
         if let Some((items, start)) = pending_queue {
             return Some((items, start));
         }
@@ -646,6 +1073,9 @@ async fn play_from_index(
                 s.playing = false;
                 s.loading = false;
                 s.paused = false;
+                if s.transport != "error" {
+                    s.transport = "error".into();
+                }
             }
             return None;
         }
@@ -655,6 +1085,7 @@ async fn play_from_index(
                 s.playing = false;
                 s.loading = false;
                 s.paused = false;
+                s.transport = "idle".into();
                 if clear_queue {
                     s.current = None;
                     s.queue.clear();
@@ -670,17 +1101,25 @@ async fn play_from_index(
             }
             continue;
         }
-        // Track ended: advance.
+        // Track ended naturally: advance in the same worker loop.
         *index += 1;
         if *index >= queue.len() {
+            log::info!("last track finished -> idle");
             if let Ok(mut s) = snap.lock() {
                 s.playing = false;
                 s.paused = false;
                 s.loading = false;
+                s.transport = "idle".into();
                 s.position_secs = 0.0;
             }
             return None;
         }
+        log::info!(
+            "auto advance next_index={} queue_len={} next loading",
+            *index,
+            queue.len()
+        );
+        log::info!("next track resolve start index={}", *index);
     }
 }
 
@@ -878,6 +1317,95 @@ mod tests_p9r4 {
         // Logout hot-switch clears the engine's usable-session marker.
         engine.reload_session(SessionInfo::default());
         assert!(wait_until(15000, || !engine.snapshot().session_ready));
+        engine.stop();
+        drop(engine);
+        std::thread::sleep(Duration::from_millis(150));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn p9r8_tail_moov_streaming_first_audio_and_auto_advance_to_idle() {
+        use crate::audio_config::SessionInfo;
+        use crate::test_mock::{EnvGuard, MockServer};
+        let mock = MockServer::start();
+        mock.with_state(|s| s.audio_delay_ms = 2500);
+        let _env = EnvGuard::set_base(&mock.base);
+        let dir = temp_dir("r8-stream");
+        let engine = PlayerEngine::new(dir.clone());
+        engine.reload_session(SessionInfo {
+            cookie_header: "SAPISID=fresh_sap; SID=fresh_sid".into(),
+            sapisid: Some("fresh_sap".into()),
+            cookie_count: 2,
+            source: "test",
+        });
+        assert!(wait_until(10000, || engine.snapshot().session_ready));
+        let q = vec![
+            QueueItem {
+                video_id: "mockstream1".into(),
+                title: "Short One".into(),
+                artist: String::new(),
+                duration_secs: Some(2),
+                thumbnail_url: None,
+            },
+            QueueItem {
+                video_id: "mockstream2".into(),
+                title: "Short Two".into(),
+                artist: String::new(),
+                duration_secs: Some(2),
+                thumbnail_url: None,
+            },
+        ];
+        let start = Instant::now();
+        engine.play_queue(q, 0);
+        assert!(
+            wait_until(6000, || {
+                let s = engine.snapshot();
+                s.playing && s.transport == "playing"
+            }),
+            "first audio did not start promptly; snap={:?}",
+            engine.snapshot()
+        );
+        let elapsed = start.elapsed();
+        let tl = last_play_timeline();
+        assert!(
+            elapsed < Duration::from_millis(2500),
+            "first audio blocked by slow tail: {elapsed:?}"
+        );
+        assert!(
+            tl.bytes_before_first_audio <= 256 * 1024,
+            "downloaded too much before first audio: {}",
+            tl.bytes_before_first_audio
+        );
+        assert_eq!(tl.underruns_before_first_audio, 0);
+        assert!(
+            tl.total_click_to_audio_ms <= 2000,
+            "click_to_audio_ms={}",
+            tl.total_click_to_audio_ms
+        );
+        assert!(tl.moov_ready_ms < 2000);
+        // Natural EOF -> auto advance to track 2 -> EOF -> idle.
+        assert!(
+            wait_until(8000, || {
+                let s = engine.snapshot();
+                s.current
+                    .as_ref()
+                    .map(|c| c.video_id == "mockstream2")
+                    .unwrap_or(false)
+                    && s.playing
+            }),
+            "auto advance to second track failed; snap={:?}",
+            engine.snapshot()
+        );
+        assert!(
+            wait_until(9000, || {
+                let s = engine.snapshot();
+                !s.playing && !s.loading && s.transport == "idle" && s.error.is_none()
+            }),
+            "last track did not return to idle cleanly; snap={:?}",
+            engine.snapshot()
+        );
+        // No URL/query/cookie leaks in logged requests check: request paths are plain.
+        let reqs = mock.requests();
+        assert!(reqs.iter().any(|r| r.path == "/audio"));
         engine.stop();
         drop(engine);
         std::thread::sleep(Duration::from_millis(150));

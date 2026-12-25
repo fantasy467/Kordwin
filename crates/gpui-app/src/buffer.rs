@@ -197,20 +197,117 @@ impl SharedStream {
     }
 }
 
+/// Prefetched tail segment (typically contains the trailing MP4 `moov` box).
+#[derive(Clone, Debug)]
+pub struct TailPrefetch {
+    pub start: u64,
+    pub data: Vec<u8>,
+    pub total: u64,
+}
+
+impl TailPrefetch {
+    pub fn len(&self) -> u64 {
+        self.data.len() as u64
+    }
+    pub fn contains(&self, offset: u64) -> bool {
+        offset >= self.start && offset < self.start + self.len()
+    }
+}
+
+/// Check whether a tail buffer contains a complete top-level `moov` box.
+pub fn tail_contains_moov(data: &[u8], start: u64, total: u64) -> bool {
+    if data.len() < 8 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + 8 <= data.len() {
+        let size = u32::from_be_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]) as u64;
+        let typ = &data[i + 4..i + 8];
+        if typ == b"moov" && size >= 8 {
+            let box_start = start + i as u64;
+            let box_end = box_start + size;
+            if box_end <= total && box_end <= start + data.len() as u64 {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Fetch a trailing byte range (signed stream URL, no auth headers needed beyond UA)
+/// and keep it only when it contains a complete `moov` box. Falls back cleanly when
+/// Range is unsupported or the request fails; never logs the URL/query.
+pub async fn prefetch_tail_range(
+    client: &reqwest::Client,
+    url: &str,
+    host: &str,
+    content_length: u64,
+    window: u64,
+    user_agent: &str,
+) -> Option<TailPrefetch> {
+    if content_length < 16 || window < 16 {
+        return None;
+    }
+    let start = content_length.saturating_sub(window);
+    let end = content_length - 1;
+    let resp = client
+        .get(url)
+        .header("Range", format!("bytes={start}-{end}"))
+        .header("User-Agent", user_agent)
+        .send()
+        .await
+        .ok()?;
+    let status = resp.status().as_u16();
+    if status != 206 {
+        log::info!(
+            "moov_tail_probe host={host} total={content_length} status={status} range_supported=false"
+        );
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.len() as u64 > window || start + bytes.len() as u64 > content_length {
+        return None;
+    }
+    let start = content_length - bytes.len() as u64;
+    let found = tail_contains_moov(&bytes, start, content_length);
+    log::info!(
+        "moov_tail_probe host={host} total={content_length} tail_start={start} tail_bytes={} found={found}",
+        bytes.len()
+    );
+    if !found {
+        return None;
+    }
+    Some(TailPrefetch {
+        start,
+        data: bytes.to_vec(),
+        total: content_length,
+    })
+}
+
 pub struct StreamReader {
     shared: Arc<SharedStream>,
     pos: u64,
     bytes_per_sec: f64,
     low_log_at: Mutex<Option<Instant>>,
+    tail: Option<Arc<TailPrefetch>>,
 }
 
 impl StreamReader {
     pub fn new(shared: Arc<SharedStream>, bytes_per_sec: f64) -> Self {
+        Self::new_with_tail(shared, bytes_per_sec, None)
+    }
+    pub fn new_with_tail(
+        shared: Arc<SharedStream>,
+        bytes_per_sec: f64,
+        tail: Option<Arc<TailPrefetch>>,
+    ) -> Self {
         Self {
             shared,
             pos: 0,
             bytes_per_sec: bytes_per_sec.max(1.0),
             low_log_at: Mutex::new(None),
+            tail,
         }
     }
     pub fn position(&self) -> u64 {
@@ -222,6 +319,15 @@ impl Read for StreamReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
+        }
+        if let Some(tail) = &self.tail {
+            if tail.contains(self.pos) {
+                let off = (self.pos - tail.start) as usize;
+                let n = (tail.data.len() - off).min(buf.len());
+                buf[..n].copy_from_slice(&tail.data[off..off + n]);
+                self.pos += n as u64;
+                return Ok(n);
+            }
         }
         let mut waited_underrun = false;
         loop {
@@ -272,46 +378,58 @@ impl Seek for StreamReader {
             SeekFrom::Start(n) => n,
             SeekFrom::Current(d) => self.pos.saturating_add_signed(d),
             SeekFrom::End(d) => {
-                let mut waited = false;
-                loop {
-                    let g = self.shared.inner.lock().unwrap();
-                    if g.done || g.cancelled {
-                        break (g.data.len() as i64).saturating_add(d).max(0) as u64;
-                    }
-                    if let Some(cl) = g.content_length {
-                        if g.data.len() as u64 >= cl {
+                let total = self
+                    .tail
+                    .as_ref()
+                    .map(|t| t.total)
+                    .or_else(|| self.shared.inner.lock().unwrap().content_length);
+                if let Some(total) = total {
+                    total.saturating_add_signed(d)
+                } else {
+                    let mut waited = false;
+                    loop {
+                        let g = self.shared.inner.lock().unwrap();
+                        if g.done || g.cancelled {
                             break (g.data.len() as i64).saturating_add(d).max(0) as u64;
                         }
-                    } else if g.data.len() as u64 >= g.cap_bytes {
-                        break (g.data.len() as i64).saturating_add(d).max(0) as u64;
+                        if g.data.len() as u64 >= g.cap_bytes {
+                            break (g.data.len() as i64).saturating_add(d).max(0) as u64;
+                        }
+                        if !waited {
+                            waited = true;
+                            self.shared.stats.seek_waits.fetch_add(1, Ordering::Relaxed);
+                            log::info!("seek buffering target=end (waiting for stream tail)");
+                        }
+                        let (ng, _) = self
+                            .shared
+                            .cv
+                            .wait_timeout(g, Duration::from_millis(200))
+                            .unwrap();
+                        drop(ng);
                     }
-                    if !waited {
-                        waited = true;
-                        self.shared.stats.seek_waits.fetch_add(1, Ordering::Relaxed);
-                        log::info!("seek buffering target=end (waiting for stream tail)");
-                    }
-                    let (ng, _) = self
-                        .shared
-                        .cv
-                        .wait_timeout(g, Duration::from_millis(200))
-                        .unwrap();
-                    drop(ng);
                 }
             }
         };
+        // Tail-prefetched bytes are immediately addressable (moov at EOF, no full-file wait).
+        if let Some(tail) = &self.tail {
+            if tail.contains(target) || target == tail.start + tail.len() {
+                self.pos = target;
+                return Ok(target);
+            }
+        }
         // Wait until target is downloaded (or stream finished/cancelled).
         let mut logged = false;
         loop {
             let mut g = self.shared.inner.lock().unwrap();
             if g.data.len() as u64 >= target || g.done || g.cancelled {
-                self.pos = target.min(g.data.len() as u64);
-                return Ok(self.pos);
+                self.pos = target;
+                return Ok(target);
             }
             if !logged {
                 logged = true;
                 self.shared.stats.seek_waits.fetch_add(1, Ordering::Relaxed);
                 log::info!(
-                    "seek buffering target_bytes={} buffered_bytes={} (sequential stream)",
+                    "seek buffering target_bytes={} buffered_bytes={}",
                     target,
                     g.data.len()
                 );
@@ -532,5 +650,29 @@ mod tests {
         assert_eq!(shared.stats.underruns.load(Ordering::Relaxed), 1);
         let mut eof = [0u8; 1];
         assert_eq!(r.read(&mut eof).unwrap(), 0);
+    }
+    #[test]
+    fn tail_prefetch_moov_detection_and_ranged_seek() {
+        let mut data = vec![0u8; 2000];
+        data[0..4].copy_from_slice(&8u32.to_be_bytes());
+        data[4..8].copy_from_slice(b"mdat");
+        let moov_off = 1200usize;
+        data[moov_off..moov_off + 4].copy_from_slice(&(800u32).to_be_bytes());
+        data[moov_off + 4..moov_off + 8].copy_from_slice(b"moov");
+        let tail_start = 1000u64;
+        assert!(tail_contains_moov(&data[1000..], tail_start, 2000));
+        assert!(!tail_contains_moov(&data[1000..1400], tail_start, 2000));
+        let shared = SharedStream::new(4096, Some(2000));
+        let tail = Arc::new(TailPrefetch {
+            start: tail_start,
+            data: data[1000..].to_vec(),
+            total: 2000,
+        });
+        let mut r = StreamReader::new_with_tail(shared, 100.0, Some(tail));
+        r.seek(SeekFrom::End(-800)).unwrap();
+        assert_eq!(r.position(), moov_off as u64);
+        let mut buf = [0u8; 8];
+        r.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf[4..8], b"moov");
     }
 }

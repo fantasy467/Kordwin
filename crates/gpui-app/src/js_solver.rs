@@ -42,7 +42,8 @@ fn bootstrap_script() -> String {
 function require(name) {{\n  const result = (lib?.lib ?? lib)[name];\n  if (!result) {{\n    throw `Missing library: ${{name}}`;\n  }}\n  return result;\n}}\n\
 if (typeof globalThis.structuredClone !== \"function\") {{\n  globalThis.structuredClone = function(x) {{ return JSON.parse(JSON.stringify(x)); }};\n}}\n\
 {SOLVER_CORE}\n\
-globalThis.__kwSolvePre = function(kind, raw) {{\n  try {{\n    return JSON.stringify({{ ok: true, data: jsc.default({{ type: \"preprocessed\", preprocessed_player: globalThis.__kwPre, requests: [{{ type: kind, challenges: [raw] }}] }}) }});\n  }} catch (e) {{ return JSON.stringify({{ ok: false, error: String(e), stack: e && e.stack ? String(e.stack) : \"\" }}); }}\n}};"
+globalThis.__kwPrepare = function() {{\n  globalThis.__kwFns = {{ n: null, sig: null }};\n  Function(\"_result\", globalThis.__kwPre)(globalThis.__kwFns);\n}};\n\
+globalThis.__kwSolvePre = function(kind, raw) {{\n  try {{\n    const fn = globalThis.__kwFns && globalThis.__kwFns[kind];\n    if (!fn) throw new Error(\"Failed to extract \" + kind + \" function\");\n    const data = {{}}; data[raw] = fn(raw);\n    return JSON.stringify({{ ok: true, data: {{ type: \"result\", responses: [{{ type: \"result\", data: data }}] }} }});\n  }} catch (e) {{ return JSON.stringify({{ ok: false, error: String(e), stack: e && e.stack ? String(e.stack) : \"\" }}); }}\n}};"
     )
 }
 
@@ -74,7 +75,11 @@ fn install_warm_pre(pre: &str) -> Result<()> {
     let warm = guard.as_mut().expect("warm js");
     let quoted = serde_json::to_string(pre)?;
     warm.ctx
-        .with(|ctx| ctx.eval::<(), _>(format!("globalThis.__kwPre = {quoted};")))
+        .with(|ctx| {
+            ctx.eval::<(), _>(format!(
+                "globalThis.__kwPre = {quoted}; globalThis.__kwPrepare();"
+            ))
+        })
         .map_err(|e| anyhow!("warm_quickjs_pre: {}", summarize_js_error(&format!("{e}"))))?;
     warm.pre = pre.to_string();
     Ok(())

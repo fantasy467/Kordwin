@@ -87,9 +87,8 @@ struct Args {
     scroll_bottom: bool,
     lyrics_fixture: Option<String>,
     home_layout: Option<String>,
-    dump_ui_font: bool,
     self_check: bool,
-    set_ui_font: Option<String>,
+    set_follow_font: Option<bool>,
     player_state_fixture: Option<String>,
     viewport_smoke: bool,
     viewport_scroll: Option<usize>,
@@ -122,9 +121,8 @@ fn parse_args() -> Args {
         scroll_bottom: false,
         lyrics_fixture: None,
         home_layout: None,
-        dump_ui_font: false,
         self_check: false,
-        set_ui_font: None,
+        set_follow_font: None,
         player_state_fixture: None,
         viewport_smoke: false,
         viewport_scroll: None,
@@ -195,12 +193,11 @@ fn parse_args() -> Args {
                 i += 1;
                 a.home_layout = raw.get(i).map(|v| v.trim().to_ascii_lowercase());
             }
-            "--dump-ui-font" => a.dump_ui_font = true,
-            "--set-ui-font" => {
+            "--set-follow-system-font" => {
                 i += 1;
-                if i < raw.len() {
-                    a.set_ui_font = Some(raw[i].clone());
-                }
+                a.set_follow_font = raw.get(i).map(|v| {
+                    matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "on" | "yes")
+                });
             }
             "--self-check" => a.self_check = true,
             "--page" => {
@@ -352,14 +349,9 @@ struct App {
     diag_path: Option<String>,
     diag_msg: Option<String>,
     login_msg: Option<String>,
-    ui_font: String,
-    ui_font_res: fonts::UiFontResolution,
-    ui_font_weight: u16,
-    ui_font_mode: String,
-    ui_font_manual_family: String,
-    font_search: Entity<InputState>,
-    installed_fonts: Vec<String>,
-    font_msg: Option<String>,
+    follow_system_font: bool,
+    system_font_res: fonts::SystemFontResolution,
+    root_font_family: String,
     home_layout: String,
     cover_cache: Entity<cover_cache::LimitedImageCache>,
     #[cfg(windows)]
@@ -411,24 +403,20 @@ impl App {
             cx.new(move |_| SliderState::new().min(0.).max(100.).default_value(vol0));
         let new_rule_pattern =
             cx.new(|cx| InputState::new(window, cx).placeholder("规则，例如 music.youtube.com"));
-        let font_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索已安装字体…"));
-        let installed_fonts = cx.text_system().all_font_names();
-        let pref = fonts::pref_from_store(&svc.store);
-        let ui_font_res =
-            fonts::read_system_ui_font_resolution_for(pref.as_ref(), Some(&installed_fonts));
-        let ui_font = ui_font_res.actual_family.clone();
-        let ui_font_weight = ui_font_res.base_weight;
-        let ui_font_mode = if ui_font_res.manual {
-            "manual".to_string()
-        } else {
-            "system".to_string()
-        };
-        let ui_font_manual_family = pref
-            .as_ref()
-            .map(|p| p.family.clone())
-            .unwrap_or_else(|| ui_font_res.family.clone());
-        svc.set_ui_font_details(&ui_font_res, window.scale_factor());
-        fonts::set_runtime_font(cx, &ui_font, ui_font_weight);
+        let system_font_res = fonts::resolve_startup(&svc.store, &svc.data_dir);
+        let follow_system_font = system_font_res.config_follow_system_font;
+        let root_font_family = system_font_res
+            .injected_family()
+            .unwrap_or(fonts::APP_DEFAULT_FONT_FAMILY)
+            .to_string();
+        svc.set_ui_font_details(&system_font_res, window.scale_factor());
+        fonts::set_runtime_font(
+            cx,
+            system_font_res.injected_family(),
+            system_font_res.weight_floor(),
+        );
+        Theme::global_mut(cx).font_family = root_font_family.clone().into();
+        Theme::sync_base(cx);
         let home_layout = match args.home_layout.as_deref() {
             Some("a") => "a".to_string(),
             Some("b") => "b".to_string(),
@@ -441,7 +429,6 @@ impl App {
                 .filter(|v| v == "a" || v == "b")
                 .unwrap_or_else(|| "default".to_string()),
         };
-        fonts::log_ui_font_and_dpi(&ui_font_res, window.scale_factor());
         log::info!(
             "renderer clear_type_subpixel=true atlas_px=512 buffers=2 dpi_scale={:.2} gpu_backend=d3d11",
             window.scale_factor()
@@ -626,14 +613,9 @@ impl App {
             diag_path: None,
             diag_msg: None,
             login_msg: None,
-            ui_font,
-            ui_font_res,
-            ui_font_weight,
-            ui_font_mode,
-            ui_font_manual_family,
-            font_search,
-            installed_fonts,
-            font_msg: None,
+            follow_system_font,
+            system_font_res,
+            root_font_family,
             home_layout,
             cover_cache: cover_cache::LimitedImageCache::new(cx, 24),
             #[cfg(windows)]
@@ -1904,41 +1886,6 @@ impl App {
         .detach();
     }
 
-    fn refresh_ui_font(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.installed_fonts = cx.text_system().all_font_names();
-        let pref = fonts::pref_from_store(&self.svc.store);
-        let res =
-            fonts::read_system_ui_font_resolution_for(pref.as_ref(), Some(&self.installed_fonts));
-        self.ui_font_res = res.clone();
-        self.ui_font = res.actual_family.clone();
-        self.ui_font_weight = res.base_weight;
-        self.ui_font_mode = if res.manual {
-            "manual".to_string()
-        } else {
-            "system".to_string()
-        };
-        if let Some(p) = pref.as_ref() {
-            self.ui_font_manual_family = p.family.clone();
-        } else if !res.manual {
-            self.ui_font_manual_family = res.family.clone();
-        }
-        Theme::global_mut(cx).font_family = self.ui_font.clone().into();
-        Theme::sync_base(cx);
-        fonts::set_runtime_font(cx, &self.ui_font, self.ui_font_weight);
-        self.svc.set_ui_font_details(&res, window.scale_factor());
-        fonts::log_ui_font_and_dpi(&res, window.scale_factor());
-        if !res.installed {
-            self.font_msg = Some(format!(
-                "未找到字体「{}」，已回退到 {}",
-                res.requested_face, res.actual_family
-            ));
-        } else {
-            self.font_msg = None;
-        }
-        cx.refresh_windows();
-        cx.notify();
-    }
-
     fn apply_theme_pref(&mut self, pref: ThemePref, window: &mut Window, cx: &mut Context<Self>) {
         self.theme_pref = pref;
         self.svc.set_theme_pref(pref);
@@ -1956,9 +1903,6 @@ impl App {
             Some(window),
             cx,
         );
-        Theme::global_mut(cx).font_family = self.ui_font.clone().into();
-        Theme::sync_base(cx);
-        fonts::set_runtime_font(cx, &self.ui_font, self.ui_font_weight);
         cx.refresh_windows();
         log::info!(
             "theme changed pref={:?} dark={} transition=spring",
@@ -2025,11 +1969,11 @@ impl App {
                                 .child(
                                     div()
                                         .text_size(px(13.))
-                                        .font_weight(if active {
+                                        .font_weight(fonts::floor_weight(if active {
                                             FontWeight::SEMIBOLD
                                         } else {
                                             FontWeight::NORMAL
-                                        })
+                                        }))
                                         .text_color(if active { p.fg } else { p.muted })
                                         .child(label),
                                 )
@@ -2069,7 +2013,18 @@ impl App {
                     .text_size(px(11.))
                     .text_color(p.muted)
                     .child("单进程 · 零遥测")
-                    .child(format!("界面字体：{}", self.ui_font)),
+                    .child(if cfg!(windows) {
+                        format!(
+                            "跟随系统字体：{}",
+                            if self.follow_system_font {
+                                "开（重启生效）"
+                            } else {
+                                "关"
+                            }
+                        )
+                    } else {
+                        "界面字体：默认".to_string()
+                    }),
             )
     }
 
@@ -2109,7 +2064,7 @@ impl App {
                                 div()
                                     .text_color(p.fg)
                                     .text_size(px(21.))
-                                    .font_weight(FontWeight::BOLD)
+                                    .font_weight(fonts::floor_weight(FontWeight::BOLD))
                                     .line_height(px(22.))
                                     .child("Kordwin"),
                             )
@@ -2489,7 +2444,7 @@ impl App {
                             .text_color(if playing { p.accent } else { p.fg })
                             .text_size(px(13.))
                             .line_height(px(18.))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(fonts::floor_weight(FontWeight::SEMIBOLD))
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .child(title),
@@ -2638,11 +2593,11 @@ impl App {
                                         div()
                                             .text_color(if playing { p.accent } else { p.fg })
                                             .text_size(px(13.))
-                                            .font_weight(if playing {
+                                            .font_weight(fonts::floor_weight(if playing {
                                                 FontWeight::BOLD
                                             } else {
                                                 FontWeight::NORMAL
-                                            })
+                                            }))
                                             .child(title),
                                     )
                                     .child(div().text_color(p.muted).text_size(px(11.)).child(sub)),
@@ -2707,11 +2662,11 @@ impl App {
                         div()
                             .text_color(if playing { p.accent } else { p.fg })
                             .text_size(px(13.))
-                            .font_weight(if playing {
+                            .font_weight(fonts::floor_weight(if playing {
                                 FontWeight::BOLD
                             } else {
                                 FontWeight::NORMAL
-                            })
+                            }))
                             .child(title),
                     )
                     .child(div().text_color(p.muted).text_size(px(11.)).child(sub)),
@@ -2838,7 +2793,7 @@ impl App {
                         div()
                             .text_color(if playing { p.accent } else { p.fg })
                             .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(fonts::floor_weight(FontWeight::SEMIBOLD))
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .child(title),
@@ -2929,7 +2884,7 @@ impl App {
                             .text_color(if playing { p.accent } else { p.fg })
                             .text_size(px(14.))
                             .line_height(px(19.))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(fonts::floor_weight(FontWeight::SEMIBOLD))
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .child(title),
@@ -3018,7 +2973,7 @@ impl App {
                             .bg(p.accent.opacity(0.16))
                             .text_color(p.accent)
                             .text_size(px(11.))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_weight(fonts::floor_weight(FontWeight::SEMIBOLD))
                             .child("编辑精选"),
                     )
                     .child(
@@ -3026,7 +2981,7 @@ impl App {
                             .text_color(p.fg)
                             .text_size(px(24.))
                             .line_height(px(30.))
-                            .font_weight(FontWeight::BOLD)
+                            .font_weight(fonts::floor_weight(FontWeight::BOLD))
                             .child(title),
                     )
                     .child(
@@ -3115,7 +3070,7 @@ impl App {
                     div()
                         .text_color(p.fg)
                         .text_size(px(27.))
-                        .font_weight(FontWeight::BOLD)
+                        .font_weight(fonts::floor_weight(FontWeight::BOLD))
                         .child("首页"),
                 )
                 .child(div().text_color(p.muted).text_size(px(12.)).child(subtitle)),
@@ -3157,7 +3112,7 @@ impl App {
                                     div()
                                         .text_color(p.fg)
                                         .text_size(px(19.))
-                                        .font_weight(FontWeight::BOLD)
+                                        .font_weight(fonts::floor_weight(FontWeight::BOLD))
                                         .child(sec.title.clone()),
                                 )
                                 .when(!all.is_empty(), |r| {
@@ -3218,7 +3173,7 @@ impl App {
                                     div()
                                         .text_color(p.fg)
                                         .text_size(px(17.))
-                                        .font_weight(FontWeight::BOLD)
+                                        .font_weight(fonts::floor_weight(FontWeight::BOLD))
                                         .child("编辑精选"),
                                 )
                                 .child(
@@ -3270,7 +3225,7 @@ impl App {
                                         div()
                                             .text_color(p.fg)
                                             .text_size(px(17.))
-                                            .font_weight(FontWeight::BOLD)
+                                            .font_weight(fonts::floor_weight(FontWeight::BOLD))
                                             .child(shelf_title),
                                     )
                                     .when(!all.is_empty(), |r| {
@@ -3330,7 +3285,7 @@ impl App {
                                 div()
                                     .text_color(p.fg)
                                     .text_size(px(17.))
-                                    .font_weight(FontWeight::BOLD)
+                                    .font_weight(fonts::floor_weight(FontWeight::BOLD))
                                     .child(sec.title.clone()),
                             )
                             .when(!all.is_empty(), |r| {
@@ -3379,7 +3334,7 @@ impl App {
                     div()
                         .text_color(p.fg)
                         .text_size(px(27.))
-                        .font_weight(FontWeight::BOLD)
+                        .font_weight(fonts::floor_weight(FontWeight::BOLD))
                         .child("探索"),
                 )
                 .child(
@@ -3410,7 +3365,7 @@ impl App {
                         div()
                             .text_color(p.fg)
                             .text_size(px(18.))
-                            .font_weight(FontWeight::BOLD)
+                            .font_weight(fonts::floor_weight(FontWeight::BOLD))
                             .child(view.title.clone()),
                     ),
             );
@@ -3454,7 +3409,7 @@ impl App {
                                 div()
                                     .text_color(p.fg)
                                     .text_size(px(17.))
-                                    .font_weight(FontWeight::BOLD)
+                                    .font_weight(fonts::floor_weight(FontWeight::BOLD))
                                     .child(sec.title.clone()),
                             )
                             .child(
@@ -3521,7 +3476,7 @@ impl App {
                         div()
                             .text_color(p.fg)
                             .text_size(px(17.))
-                            .font_weight(FontWeight::BOLD)
+                            .font_weight(fonts::floor_weight(FontWeight::BOLD))
                             .child(sec.title.clone()),
                     )
                     .child(
@@ -3564,7 +3519,7 @@ impl App {
                     div()
                         .text_color(p.fg)
                         .text_size(px(27.))
-                        .font_weight(FontWeight::BOLD)
+                        .font_weight(fonts::floor_weight(FontWeight::BOLD))
                         .child(if self.query.trim().is_empty() {
                             "搜索".to_string()
                         } else {
@@ -3656,7 +3611,7 @@ impl App {
                 div()
                     .text_color(p.fg)
                     .text_size(px(16.))
-                    .font_weight(FontWeight::BOLD)
+                    .font_weight(fonts::floor_weight(FontWeight::BOLD))
                     .child("歌曲"),
             );
             let list = self.track_viewport_list(p, "search-tracks", &songs, cx);
@@ -3675,7 +3630,7 @@ impl App {
                     .mt(px(8.))
                     .text_color(p.fg)
                     .text_size(px(16.))
-                    .font_weight(FontWeight::BOLD)
+                    .font_weight(fonts::floor_weight(FontWeight::BOLD))
                     .child(title),
             );
             root = root.child(
@@ -3704,12 +3659,12 @@ impl App {
                 .p(px(20.))
                 .child(
                     v_flex().gap(px(3.))
-                        .child(div().text_color(p.fg).text_size(px(27.)).font_weight(FontWeight::BOLD).child("曲库"))
+                        .child(div().text_color(p.fg).text_size(px(27.)).font_weight(fonts::floor_weight(FontWeight::BOLD)).child("曲库"))
                         .child(div().text_color(p.muted).text_size(px(12.)).child("你的歌单与赞过的音乐")),
                 )
                 .child(
                     v_flex().gap(px(12.)).p(px(18.)).w_full().max_w(px(560.)).rounded(px(16.)).bg(p.card).border_1().border_color(p.border)
-                        .child(h_flex().gap(px(10.)).items_center().child(Icon::new(IconName::Library).with_size(px(20.)).text_color(p.accent)).child(div().text_color(p.fg).text_size(px(16.)).font_weight(FontWeight::BOLD).child("登录后查看你的音乐库")))
+                        .child(h_flex().gap(px(10.)).items_center().child(Icon::new(IconName::Library).with_size(px(20.)).text_color(p.accent)).child(div().text_color(p.fg).text_size(px(16.)).font_weight(fonts::floor_weight(FontWeight::BOLD)).child("登录后查看你的音乐库")))
                         .child(div().text_color(p.muted).text_size(px(12.)).child("登录可同步你的歌单和赞过的音乐。我们不会保存你的密码，也不会读取或上传你的其他数据。"))
                         .child(Button::new("library-login").primary().rounded(px(18.)).icon(Icon::new(IconName::LogIn).with_size(px(15.))).label("去登录").on_click(cx.listener(|this, _, _window, cx| { this.page = 3; cx.notify(); })))
                 )
@@ -3751,7 +3706,7 @@ impl App {
                     div()
                         .text_color(p.fg)
                         .text_size(px(27.))
-                        .font_weight(FontWeight::BOLD)
+                        .font_weight(fonts::floor_weight(FontWeight::BOLD))
                         .child("曲库"),
                 )
                 .child(
@@ -3769,7 +3724,7 @@ impl App {
                     div()
                         .text_color(p.fg)
                         .text_size(px(17.))
-                        .font_weight(FontWeight::BOLD)
+                        .font_weight(fonts::floor_weight(FontWeight::BOLD))
                         .child("你的歌单"),
                 )
                 .child(
@@ -3800,7 +3755,7 @@ impl App {
             div()
                 .text_color(p.fg)
                 .text_size(px(17.))
-                .font_weight(FontWeight::BOLD)
+                .font_weight(fonts::floor_weight(FontWeight::BOLD))
                 .child("赞过的音乐"),
         );
         if lib.liked_songs.is_empty() {
@@ -3834,7 +3789,7 @@ impl App {
                     div()
                         .text_color(p.fg)
                         .text_size(px(20.))
-                        .font_weight(FontWeight::BOLD)
+                        .font_weight(fonts::floor_weight(FontWeight::BOLD))
                         .child(d.title.clone()),
                 )
                 .when(!d.loading && !d.tracks.is_empty(), |r| {
@@ -3967,11 +3922,11 @@ impl App {
                                             div()
                                                 .text_color(if playing { p.accent } else { p.fg })
                                                 .text_size(px(13.))
-                                                .font_weight(if playing {
+                                                .font_weight(fonts::floor_weight(if playing {
                                                     FontWeight::BOLD
                                                 } else {
                                                     FontWeight::NORMAL
-                                                })
+                                                }))
                                                 .child(title),
                                         )
                                         .child(
@@ -4007,15 +3962,6 @@ impl App {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut root = v_flex().gap(px(14.)).p(px(20.)).w_full().max_w(px(980.));
-        let font_filter = self.font_search.read(cx).value().to_lowercase();
-        let font_matches: Vec<String> = self
-            .installed_fonts
-            .iter()
-            .filter(|f| font_filter.is_empty() || f.to_lowercase().contains(&font_filter))
-            .take(120)
-            .cloned()
-            .collect();
-        let font_mode_manual = self.ui_font_mode == "manual";
         root = root.child(
             v_flex()
                 .gap(px(3.))
@@ -4024,7 +3970,7 @@ impl App {
                     div()
                         .text_color(p.fg)
                         .text_size(px(27.))
-                        .font_weight(FontWeight::BOLD)
+                        .font_weight(fonts::floor_weight(FontWeight::BOLD))
                         .child("设置"),
                 )
                 .child(
@@ -4212,137 +4158,51 @@ impl App {
                                 })),
                         ),
                 )
-                .child(
-                    v_flex()
-                        .gap(px(10.))
-                        .p(px(12.))
-                        .rounded(px(12.))
-                        .bg(p.bg)
-                        .border_1()
-                        .border_color(p.border)
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .items_center()
-                                .child(
-                                    v_flex()
-                                        .gap(px(2.))
-                                        .child(div().text_color(p.fg).text_size(px(13.)).child("界面字体"))
-                                        .child(
-                                            div()
-                                                .text_color(p.muted)
-                                                .text_size(px(11.))
-                                                .child("跟随系统读取 HKCU/HKLM WindowMetrics、FontSubstitutes 与 SPI；手动选择即时生效并持久化"),
-                                        ),
-                                )
-                                .child(
-                                    ButtonGroup::new("ui-font-mode")
-                                        .small()
-                                        .outline()
-                                        .child(
-                                            Button::new("ui-font-system")
-                                                .label("跟随系统（noMeiryoUI）")
-                                                .selected(!font_mode_manual),
-                                        )
-                                        .child(
-                                            Button::new("ui-font-manual")
-                                                .label("手动选择字体")
-                                                .selected(font_mode_manual),
-                                        )
-                                        .on_click(cx.listener(|this, clicks: &Vec<usize>, window, cx| {
-                                            if clicks.contains(&0) {
-                                                fonts::clear_manual_pref(&this.svc.store);
-                                            } else {
-                                                fonts::save_manual_pref(
-                                                    &this.svc.store,
-                                                    &this.ui_font_manual_family,
-                                                    this.ui_font_weight,
-                                                );
-                                            }
-                                            this.refresh_ui_font(window, cx);
-                                        })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_color(p.fg)
-                                .text_size(px(12.))
-                                .child(format!(
-                                    "当前生效：{} · 字重 {}（{}） · 来源 {} · 请求字体：{} · {}",
-                                    self.ui_font,
-                                    self.ui_font_weight,
-                                    fonts::weight_name(self.ui_font_weight),
-                                    self.ui_font_res.display_source(),
-                                    self.ui_font_res.requested_face,
-                                    if self.ui_font_res.installed { "已安装" } else { "未找到，已回退" }
-                                )),
-                        )
-                        .when_some(self.font_msg.clone(), |r, msg| {
-                            r.child(div().text_color(p.accent).text_size(px(11.)).child(msg))
-                        })
-                        .when(font_mode_manual, |r| {
-                            r.child(
+                .when(cfg!(windows), |r| {
+                    let app_follow = cx.entity().downgrade();
+                    r.child(
+                        v_flex()
+                            .gap(px(10.))
+                            .p(px(12.))
+                            .rounded(px(12.))
+                            .bg(p.bg)
+                            .child(
                                 h_flex()
-                                    .gap(px(8.))
+                                    .justify_between()
                                     .items_center()
                                     .child(
-                                        Input::new(&self.font_search)
-                                            .w(px(240.))
-                                            .h(px(32.))
-                                            .cleanable(true),
+                                        v_flex()
+                                            .gap(px(2.))
+                                            .child(div().text_color(p.fg).text_size(px(13.)).child("跟随系统界面字体（兼容 noMeiryoUI）"))
+                                            .child(
+                                                div()
+                                                    .text_color(p.muted)
+                                                    .text_size(px(11.))
+                                                    .child("开启后读取 Windows 系统消息字体，重启应用生效；图标字体与等宽字体不受影响。"),
+                                            ),
                                     )
                                     .child(
-                                        ButtonGroup::new("ui-font-weight")
-                                            .small()
-                                            .outline()
-                                            .child(Button::new("ui-font-weight-400").label("Regular").selected(self.ui_font_weight == 400))
-                                            .child(Button::new("ui-font-weight-500").label("Medium").selected(self.ui_font_weight == 500))
-                                            .child(Button::new("ui-font-weight-600").label("Semibold").selected(self.ui_font_weight == 600))
-                                            .child(Button::new("ui-font-weight-700").label("Bold").selected(self.ui_font_weight == 700))
-                                            .on_click(cx.listener(|this, clicks: &Vec<usize>, window, cx| {
-                                                let w = if clicks.contains(&1) { 500 } else if clicks.contains(&2) { 600 } else if clicks.contains(&3) { 700 } else { 400 };
-                                                fonts::save_manual_pref(&this.svc.store, &this.ui_font_manual_family, w);
-                                                this.refresh_ui_font(window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("ui-font-reset")
-                                            .small()
-                                            .outline()
-                                            .label("恢复跟随系统")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                fonts::clear_manual_pref(&this.svc.store);
-                                                this.refresh_ui_font(window, cx);
-                                            })),
+                                        Switch::new("follow-system-font")
+                                            .checked(self.follow_system_font)
+                                            .on_click(move |checked: &bool, _window, cx: &mut GpuiApp| {
+                                                let v = *checked;
+                                                let _ = app_follow.update(cx, |this, cx| {
+                                                    this.follow_system_font = v;
+                                                    let saved = fonts::write_follow_system_font_setting(&this.svc.store, v);
+                                                    log::info!("follow_system_font changed value={v} saved={saved} restart_required=true");
+                                                    cx.notify();
+                                                });
+                                            }),
                                     ),
                             )
                             .child(
-                                v_flex()
-                                    .id("ui-font-list")
-                                    .max_h(px(210.))
-                                    .overflow_y_scroll()
-                                    .gap(px(4.))
-                                    .children(font_matches.iter().map(|family| {
-                                        let fam = family.clone();
-                                        let selected = family.eq_ignore_ascii_case(&self.ui_font);
-                                        let fam_btn = family.clone();
-                                        Button::new(format!("ui-font-pick-{}", family))
-                                            .ghost()
-                                            .small()
-                                            .selected(selected)
-                                            .label(fam_btn)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                fonts::save_manual_pref(&this.svc.store, &fam, this.ui_font_weight);
-                                                this.ui_font_manual_family = fam.clone();
-                                                this.refresh_ui_font(window, cx);
-                                            }))
-                                    }))
-                                    .children(if font_matches.is_empty() {
-                                        vec![div().text_color(p.muted).text_size(px(11.)).child("没有匹配的已安装字体").into_any_element()]
-                                    } else { vec![] }),
-                            )
-                        }),
-                ),
+                                div()
+                                    .text_color(p.muted)
+                                    .text_size(px(11.))
+                                    .child(format!("当前状态（只读，重启生效）：{}", fonts::status_summary(&self.system_font_res))),
+                            ),
+                    )
+                }),
         );
         // Account card
         let mut acct = v_flex()
@@ -4843,7 +4703,7 @@ impl App {
                                 let dpi = window.scale_factor();
                                 match this.svc.export_diagnostics_with_env(
                                     target.as_deref(),
-                                    Some(&this.ui_font),
+                                    None,
                                     dpi,
                                 ) {
                                     Ok(p) => {
@@ -4938,7 +4798,7 @@ impl App {
                     div()
                         .text_color(p.fg)
                         .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(fonts::floor_weight(FontWeight::SEMIBOLD))
                         .child("登录与环境自检"),
                 )
                 .child(
@@ -5148,7 +5008,7 @@ impl App {
                                 div()
                                     .text_color(p.fg)
                                     .text_size(px(13.))
-                                    .font_weight(FontWeight::BOLD)
+                                    .font_weight(fonts::floor_weight(FontWeight::BOLD))
                                     .whitespace_nowrap()
                                     .overflow_hidden()
                                     .child(title),
@@ -5413,7 +5273,7 @@ impl App {
                     div()
                         .text_color(p.fg)
                         .text_size(px(13.))
-                        .font_weight(FontWeight::BOLD)
+                        .font_weight(fonts::floor_weight(FontWeight::BOLD))
                         .child("歌词"),
                 )
                 .child(div().text_color(p.muted).text_size(px(10.)).child(
@@ -5507,11 +5367,11 @@ impl App {
                                 .text_color(if active { p.fg } else { p.muted })
                                 .text_size(if active { px(13.) } else { px(12.) })
                                 .line_height(px(18.))
-                                .font_weight(if active {
+                                .font_weight(fonts::floor_weight(if active {
                                     FontWeight::SEMIBOLD
                                 } else {
                                     FontWeight::NORMAL
-                                })
+                                }))
                                 .child(line.text.clone())
                         })),
                 );
@@ -5549,7 +5409,7 @@ impl App {
                                 div()
                                     .text_color(p.fg)
                                     .text_size(px(13.))
-                                    .font_weight(FontWeight::BOLD)
+                                    .font_weight(fonts::floor_weight(FontWeight::BOLD))
                                     .child("播放队列"),
                             )
                             .child(
@@ -5645,11 +5505,11 @@ impl App {
                                         div()
                                             .text_color(if active { p.accent } else { p.fg })
                                             .text_size(px(12.))
-                                            .font_weight(if active {
+                                            .font_weight(fonts::floor_weight(if active {
                                                 FontWeight::SEMIBOLD
                                             } else {
                                                 FontWeight::NORMAL
-                                            })
+                                            }))
                                             .whitespace_nowrap()
                                             .overflow_hidden()
                                             .child(q.title.clone()),
@@ -5732,7 +5592,7 @@ impl App {
                                 div()
                                     .text_color(p.fg)
                                     .text_size(px(16.))
-                                    .font_weight(FontWeight::BOLD)
+                                    .font_weight(fonts::floor_weight(FontWeight::BOLD))
                                     .whitespace_nowrap()
                                     .overflow_hidden()
                                     .child(title),
@@ -5856,8 +5716,10 @@ impl Render for App {
             .size_full()
             .bg(p.bg)
             .text_color(p.fg)
-            .font_family(self.ui_font.clone())
-            .font_weight(FontWeight(self.ui_font_weight as f32))
+            .when(self.system_font_res.injected_family().is_some(), |r| {
+                r.font_family(self.root_font_family.clone())
+                    .font_weight(fonts::floor_weight(FontWeight(self.system_font_res.weight_floor().max(400) as f32)))
+            })
             .opacity(1.0 - 0.10 * (4.0 * theme_fade * (1.0 - theme_fade)).clamp(0.0, 1.0))
             .track_focus(&self.root_focus)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
@@ -5967,7 +5829,7 @@ impl Render for App {
                                     .child(div().w(px(430.)).p(px(22.)).rounded(px(18.)).bg(p.card).border_1().border_color(p.border)
                                         .child(v_flex().gap(px(10.))
                                             .child(h_flex().justify_between().items_center()
-                                                .child(div().text_size(px(18.)).font_weight(FontWeight::BOLD).text_color(p.fg).child("快捷键与帮助"))
+                                                .child(div().text_size(px(18.)).font_weight(fonts::floor_weight(FontWeight::BOLD)).text_color(p.fg).child("快捷键与帮助"))
                                                 .child(Button::new("help-close").ghost().small().icon(Icon::new(IconName::X)).on_click(cx.listener(|this,_,_,cx|{this.help_open=false; cx.notify();}))))
                                             .child(shortcut_row(&p, "Ctrl + K", "聚焦搜索框"))
                                             .child(shortcut_row(&p, "Space", "播放 / 暂停"))
@@ -6027,7 +5889,7 @@ fn section_header(p: &Palette, icon: IconName, title: &str, desc: &str) -> impl 
                     div()
                         .text_color(p.fg)
                         .text_size(px(15.))
-                        .font_weight(FontWeight::BOLD)
+                        .font_weight(fonts::floor_weight(FontWeight::BOLD))
                         .child(title.to_string()),
                 )
                 .child(
@@ -6064,7 +5926,7 @@ fn shortcut_row(p: &Palette, key: &str, desc: &str) -> impl IntoElement {
 
 fn run_diag_smoke(data_dir: &std::path::Path) {
     log::info!(
-        "diag smoke export env=fixture ui_font_source=window_metrics ui_font_family=Microsoft YaHei UI dpi_scale=1.50"
+        "diag smoke export env=fixture ui_font_source=system_font ui_font_family=Microsoft YaHei UI dpi_scale=1.50"
     );
     let out_dir = std::env::var_os("KORDWIN_DIAG_OUT")
         .map(PathBuf::from)
@@ -6075,10 +5937,10 @@ fn run_diag_smoke(data_dir: &std::path::Path) {
         ui_font_base_weight: 600,
         ui_font_actual_family: Some("Microsoft YaHei UI".into()),
         ui_font_installed: true,
-        ui_font_mode: Some("system".into()),
+        ui_font_mode: Some("gdi_interop".into()),
         dpi_scale: 1.5,
         proxy_mode: "Direct".into(),
-        ui_font_source: Some("window_metrics".into()),
+        ui_font_source: Some("system_font".into()),
         ui_font_source_key: Some("MessageFont".into()),
         session_status: "Anonymous".into(),
         last_validation: "not_attempted".into(),
@@ -6974,50 +6836,25 @@ fn main() {
         );
         return;
     }
-    if args.dump_ui_font {
-        let data_dir = kordwin_core::paths::data_dir();
-        let pref = Services::new_with_bootstrap(data_dir, false)
-            .ok()
-            .and_then(|s| fonts::pref_from_store(&s.store));
-        print!("{}", fonts::dump_ui_font_report_for(pref.as_ref()));
-        return;
-    }
     let data_dir = kordwin_core::paths::data_dir();
     let _ = std::fs::create_dir_all(&data_dir);
     let _ = kordwin_core::logging::init_gpui(&data_dir);
     crash::init_crash_hook(&data_dir);
     crash::set_crash_stage("main");
-    if let Some(spec) = args.set_ui_font.as_deref() {
+    if let Some(v) = args.set_follow_font {
         match Services::new_with_bootstrap(data_dir.clone(), false) {
             Ok(svc) => {
-                if spec.trim() == "system" {
-                    fonts::clear_manual_pref(&svc.store);
-                    println!("KORDWIN_UI_FONT_SET ok=true mode=system");
-                } else if let Some(rest) = spec.strip_prefix("manual:") {
-                    let mut parts = rest.rsplitn(2, ':');
-                    let weight_s = parts.next().unwrap_or("400");
-                    let family_s = parts.next().unwrap_or("");
-                    let weight = fonts::weight_from_name(weight_s)
-                        .or_else(|| weight_s.parse::<u16>().ok())
-                        .filter(|w| (100..=900).contains(w))
-                        .unwrap_or(400);
-                    if family_s.trim().is_empty() {
-                        eprintln!("KORDWIN_UI_FONT_SET ok=false error=empty_family");
-                        std::process::exit(2);
-                    }
-                    fonts::save_manual_pref(&svc.store, family_s.trim(), weight);
-                    println!(
-                        "KORDWIN_UI_FONT_SET ok=true mode=manual family={} weight={}",
-                        family_s.trim(),
-                        weight
-                    );
-                } else {
-                    eprintln!("KORDWIN_UI_FONT_SET ok=false error=usage");
+                let ok = fonts::write_follow_system_font_setting(&svc.store, v);
+                println!(
+                    "KORDWIN_FOLLOW_SYSTEM_FONT_SET ok={ok} key={} value={v}",
+                    fonts::FOLLOW_SYSTEM_FONT_KEY
+                );
+                if !ok {
                     std::process::exit(2);
                 }
             }
-            Err(e) => {
-                eprintln!("KORDWIN_UI_FONT_SET ok=false error=services");
+            Err(_) => {
+                eprintln!("KORDWIN_FOLLOW_SYSTEM_FONT_SET ok=false error=services");
                 std::process::exit(3);
             }
         }
@@ -7050,8 +6887,7 @@ fn main() {
     if args.self_check {
         match Services::new_with_bootstrap(data_dir.clone(), false) {
             Ok(svc) => {
-                let pref = fonts::pref_from_store(&svc.store);
-                let res = fonts::read_system_ui_font_resolution_for(pref.as_ref(), None);
+                let res = fonts::resolve_startup(&svc.store, &data_dir);
                 svc.set_ui_font_details(&res, 0.0);
                 print!("{}", svc.self_check_report());
             }
@@ -7082,17 +6918,20 @@ fn main() {
         let _ = kordwin_ytm_auth::login_window::cleanup_orphan_login_state(&data_dir);
     }
     log_mem("startup");
-    let ui_font_res = fonts::read_system_ui_font_resolution();
-    let ui_font = ui_font_res.family.clone();
+    let startup_font = Services::new_with_bootstrap(data_dir.clone(), false)
+        .map(|svc| fonts::resolve_startup(&svc.store, &data_dir))
+        .unwrap_or_else(|_| fonts::resolve_for_config(false));
+    fonts::set_weight_floor(startup_font.weight_floor());
     let (children, zero_wv2) = proc_stats();
     log::info!(
-        "app start stage={} ui_font_source={} ui_font_source_key={} ui_font_requested_face={} ui_font_family={} ui_font_base_weight={} zero_webview2={} child_processes={}",
+        "app start stage={} follow_system_font={} system_font_family={} system_font_weight={} system_font_method={} system_font_reason={} system_font_source={} zero_webview2={} child_processes={}",
         env!("APP_STAGE"),
-        ui_font_res.source,
-        ui_font_res.source_key,
-        ui_font_res.requested_face,
-        ui_font,
-        ui_font_res.base_weight,
+        startup_font.config_follow_system_font,
+        startup_font.resolved_family,
+        startup_font.resolved_weight,
+        startup_font.resolve_method,
+        startup_font.reason,
+        startup_font.font_source,
         zero_wv2,
         children
     );
@@ -7132,26 +6971,25 @@ fn main() {
                 None,
                 cx,
             );
-            let installed = cx.text_system().all_font_names();
-            let font_pref = Services::new(data_dir.clone())
-                .ok()
-                .and_then(|s| fonts::pref_from_store(&s.store));
-            let runtime_font = fonts::read_system_ui_font_resolution_for(font_pref.as_ref(), Some(&installed));
-            let ui_font = runtime_font.actual_family.clone();
-            fonts::set_runtime_font(cx, &ui_font, runtime_font.base_weight);
-            log::info!(
-                "ui_font_runtime_verified family={} requested_face={} weight={} installed={} installed_count={} mode={}",
-                ui_font,
-                runtime_font.requested_face,
-                runtime_font.base_weight,
-                runtime_font.installed,
-                installed.len(),
-                if runtime_font.manual { "manual" } else { "system" }
+            fonts::set_runtime_font(
+                cx,
+                startup_font.injected_family(),
+                startup_font.weight_floor(),
             );
-            Theme::global_mut(cx).font_family = ui_font.clone().into();
-            // Push the resolved family into the Base layer / text defaults so
-            // every official component uses it (not just gpui-component widgets).
+            let root_family = startup_font
+                .injected_family()
+                .unwrap_or(fonts::APP_DEFAULT_FONT_FAMILY)
+                .to_string();
+            Theme::global_mut(cx).font_family = root_family.into();
             Theme::sync_base(cx);
+            log::info!(
+                "system_font_startup_applied follow={} family={} weight_floor={} method={} reason={}",
+                startup_font.config_follow_system_font,
+                startup_font.injected_family().unwrap_or(fonts::APP_DEFAULT_FONT_FAMILY),
+                startup_font.weight_floor(),
+                startup_font.resolve_method,
+                startup_font.reason
+            );
             cx.refresh_windows();
             let args2 = args.clone();
             // Clamp persisted logical geometry into the primary display's usable area.

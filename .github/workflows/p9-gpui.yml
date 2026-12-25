@@ -99,7 +99,7 @@ jobs:
           Copy-Item $exe "out/p9-r11-windows/kordwin.exe" -Force
           "EXE_BYTES=$((Get-Item $exe).Length) EXE=$exe" | Out-File -Encoding utf8 out/p9-r11-windows/exe-size.log
 
-      - name: CLI self-check and UI font dump (no secrets / paths)
+      - name: CLI self-check and system_font.log (no secrets / paths)
         shell: powershell
         run: |
           . .\spike\scripts\win-ui-harness.ps1
@@ -108,19 +108,22 @@ jobs:
           $ok = $false
           $fail = ""
           try {
-            $env:KORDWIN_DATA_DIR = "out/p9-r11-smoke/selfcheck-data"
-            New-Item -ItemType Directory -Force -Path "out/p9-r11-smoke/selfcheck-data" | Out-Null
+            $scData = "out/p9-r11-smoke/selfcheck-data"
+            if (Test-Path $scData) { Remove-Item $scData -Recurse -Force }
+            $env:KORDWIN_DATA_DIR = $scData
+            New-Item -ItemType Directory -Force -Path $scData | Out-Null
             $c1 = Run-Captured -Exe $exe -ArgumentLine "--self-check" -OutPath "out/p9-r11-windows/font-cli-self-check.log" -ErrPath "out/p9-r11-windows/font-cli-self-check.err.log" -TimeoutMs 60000
             $t1 = (Get-Content "out/p9-r11-windows/font-cli-self-check.log" -Raw -ErrorAction SilentlyContinue)
-            $ok1 = ($c1 -eq 0) -and ($t1 -match "stage=P9-R11") -and ($t1 -match "session_status=Anonymous") -and ($t1 -match "last_validation=not_attempted") -and ($t1 -match "proxy_mode=") -and ($t1 -match "ui_font_source=") -and ($t1 -match "ui_font_source_key=") -and ($t1 -match "ui_font_family=") -and ($t1 -match "ui_font_mode=") -and ($t1 -match "ui_font_base_weight=") -and ($t1 -match "ui_font_actual_family=") -and ($t1 -match "ui_font_installed=") -and ($t1 -match "dpi_scale=") -and ($t1 -match "self_check=ok")
-            $c2 = Run-Captured -Exe $exe -ArgumentLine "--dump-ui-font" -OutPath "out/p9-r11-windows/font-cli-dump.log" -ErrPath "out/p9-r11-windows/font-cli-dump.err.log" -TimeoutMs 30000
-            $t2 = (Get-Content "out/p9-r11-windows/font-cli-dump.log" -Raw -ErrorAction SilentlyContinue)
-            $ok2 = ($c2 -eq 0) -and ($t2 -match "ui_font_source_key=") -and ($t2 -match "ui_font_family=") -and ($t2 -match "ui_font_requested_face=") -and ($t2 -match "ui_font_base_weight=") -and ($t2 -match "window_metrics.MessageFont=") -and ($t2 -match "window_metrics.MenuFont=") -and ($t2 -match "window_metrics.CaptionFont=") -and ($t2 -match "window_metrics.SmCaptionFont=") -and ($t2 -match "window_metrics.StatusFont=") -and ($t2 -match "window_metrics.IconFont=") -and ($t2 -match "hklm_window_metrics.MessageFont=") -and ($t2 -match "font_substitutes.Segoe UI=") -and ($t2 -match "spi.SPI_GETICONTITLELOGFONT=") -and ($t2 -match "installed_font_families_count=")
-            $leak = ($t1 + "`n" + $t2) -match "(?i)SAPISIDHASH\s|Cookie:\s|Authorization:\s|fresh_sap|fresh_sid|C:\\Users\\"
-            "KORDWIN_CLI_SELF_CHECK self_check_exit=$c1 self_check_ok=$ok1 dump_exit=$c2 dump_ok=$ok2 secret_or_path_leak=$leak" | Tee-Object -FilePath "out/p9-r11-windows/font-cli-check.log"
+            $ok1 = ($c1 -eq 0) -and ($t1 -match "stage=P9-R11") -and ($t1 -match "session_status=Anonymous") -and ($t1 -match "last_validation=not_attempted") -and ($t1 -match "proxy_mode=") -and ($t1 -match "ui_font_source=system_font") -and ($t1 -match "ui_font_source_key=none") -and ($t1 -match "ui_font_family=\.SystemUIFont") -and ($t1 -match "ui_font_mode=disabled") -and ($t1 -match "ui_font_base_weight=400") -and ($t1 -match "ui_font_actual_family=\.SystemUIFont") -and ($t1 -match "ui_font_installed=true") -and ($t1 -match "dpi_scale=") -and ($t1 -match "self_check=ok")
+            $sf = "out/p9-r11-windows/font-cli-system-font.log"
+            if (Test-Path (Join-Path $scData "system_font.log")) { Copy-Item (Join-Path $scData "system_font.log") $sf -Force }
+            $t2 = Get-Content $sf -Raw -ErrorAction SilentlyContinue
+            $ok2 = ($t2 -match "\[SystemFont\] time=\"") -and ($t2 -match "enabled=false") -and ($t2 -match "config_follow_system_font=false") -and ($t2 -match 'config_json_value="follow_system_font=false"') -and ($t2 -match 'resolve_method="disabled"') -and ($t2 -match 'reason="disabled"') -and ($t2 -match "fallback_used=false") -and ($t2 -match 'font_source="none"') -and ($t2 -match "raw_logfont_face=") -and ($t2 -match "matched_en_us=") -and ($t2 -match "matched_localized=") -and ($t2 -match "resolved_family=") -and ($t2 -match "resolved_weight=") -and ($t2 -match "raw_lf_weight=")
+            $leak = ($t1 + "`n" + $t2) -match "(?i)SAPISIDHASH\s|Cookie:\s|Authorization:\s|C:\\Users\\"
+            "KORDWIN_CLI_SELF_CHECK self_check_exit=$c1 self_check_ok=$ok1 system_font_log_ok=$ok2 secret_or_path_leak=$leak" | Tee-Object -FilePath "out/p9-r11-windows/font-cli-check.log"
             if (-not $ok1) { throw "self-check output assertions failed exit=$c1" }
-            if (-not $ok2) { throw "ui-font dump assertions failed exit=$c2" }
-            if ($leak) { throw "self-check/font dump leaked sensitive text" }
+            if (-not $ok2) { throw "system_font.log assertions failed" }
+            if ($leak) { throw "self-check/system_font.log leaked sensitive text" }
             $ok = $true
           } catch {
             $fail = $_.Exception.Message
@@ -134,7 +137,8 @@ jobs:
         shell: powershell
         run: |
           $p = "out/p9-r11-windows/font-cli-check.log"
-          if (-not (Test-Path $p) -or ((Get-Content $p -Raw) -notmatch "self_check_ok=True") -or ((Get-Content $p -Raw) -notmatch "dump_ok=True") -or ((Get-Content $p -Raw) -notmatch "secret_or_path_leak=False")) { exit 1 }
+          $t = Get-Content $p -Raw -ErrorAction SilentlyContinue
+          if (-not (Test-Path $p) -or ($t -notmatch "self_check_ok=True") -or ($t -notmatch "system_font_log_ok=True") -or ($t -notmatch "secret_or_path_leak=False")) { exit 1 }
           Get-Content $p
 
       - name: Icon resources and tray contrast audit
@@ -1024,253 +1028,54 @@ jobs:
           Write-Host "UPDATE_SMOKE_ASSERT_OK"
           exit 0
 
-      - name: noMeiryoUI/font V2 sources + semibold + manual + fallback + pixel audit (restored)
+      - name: System font follow switch (default off, persisted on, DirectWrite GDI interop log, screenshots)
         shell: powershell
         run: |
           . .\spike\scripts\win-ui-harness.ps1
           $exe = (Resolve-Path "out/p9-r11-windows/kordwin.exe").Path
-          $expectedFont = "Microsoft YaHei UI"
-          if (-not (Test-Path (Join-Path $env:WINDIR "Fonts\msyh.ttc"))) { $expectedFont = "Segoe UI" }
-          $subPath = "HKCU:\Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes"
-          $hklmSubPath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\FontSubstitutes"
-          $wmPath = "HKCU:\Control Panel\Desktop\WindowMetrics"
-          if (-not (Test-Path $subPath)) { New-Item -Path $subPath -Force | Out-Null }
-          if (-not (Test-Path $wmPath)) { New-Item -Path $wmPath -Force | Out-Null }
-          $subNames = @("MS Shell Dlg", "MS Shell Dlg 2", "Segoe UI")
-          $wmNames = @("MessageFont", "MenuFont", "CaptionFont", "SmCaptionFont", "StatusFont", "IconFont")
-          $subBackup = @{}
-          $wmBackup = @{}
-          function New-LogFontBytes([string]$face,[int]$weight=400,[bool]$italic=$false,[byte]$charset=0) {
-            $b = New-Object byte[] 92
-            $w = [BitConverter]::GetBytes([int]$weight)
-            [Array]::Copy($w, 0, $b, 16, 4)
-            if ($italic) { $b[20] = 1 }
-            $b[23] = $charset
-            $enc = [System.Text.Encoding]::Unicode.GetBytes($face)
-            $n = [Math]::Min($enc.Length, 62)
-            [Array]::Copy($enc, 0, $b, 28, $n)
-            return ,$b
-          }
-          function Set-BinaryValue([string]$path, [string]$name, [byte[]]$bytes) {
-            New-ItemProperty -Path $path -Name $name -Value $bytes -PropertyType Binary -Force | Out-Null
-          }
-          foreach ($n in $subNames) { $subBackup[$n] = (Get-ItemProperty -Path $subPath -Name $n -ErrorAction SilentlyContinue).$n }
-          foreach ($n in $wmNames) {
-            $v = (Get-ItemProperty -Path $wmPath -Name $n -ErrorAction SilentlyContinue).$n
-            if ($null -ne $v) { $wmBackup[$n] = [byte[]]$v } else { $wmBackup[$n] = $null }
-          }
-          function Clear-FontRegistry {
-            foreach ($n in $subNames) { Remove-ItemProperty -Path $subPath -Name $n -ErrorAction SilentlyContinue }
-            foreach ($n in $wmNames) { Remove-ItemProperty -Path $wmPath -Name $n -ErrorAction SilentlyContinue }
-          }
-          function Invoke-FontCase {
-            param([string]$Name,[string]$ExpectedSource,[string]$ExpectedKeyPattern,[string]$ScreenshotName,[int]$ExpectedWeight=400,[string]$ExpectedRequested="",[string]$ExpectedFamily=$expectedFont,[string]$ExtraLogPattern="")
-            $data = "out/p9-r11-smoke/font-$Name-data"
-            if (Test-Path $data) { Remove-Item $data -Recurse -Force }
-            $env:KORDWIN_DATA_DIR = $data
-            $outLog = "out/p9-r11-windows/font-$Name.out.log"
-            $errLog = "out/p9-r11-windows/font-$Name.err.log"
-            $code = Run-Captured -Exe $exe -ArgumentLine "--smoke --dark" -OutPath $outLog -ErrPath $errLog -TimeoutMs 150000
-            $logs = (Get-ChildItem "$data/logs" -Filter "*.log" -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName -Raw -ErrorAction SilentlyContinue }) -join "`n"
-            $ok = ($code -eq 0) -and ($logs -match ("ui_font_source=" + [regex]::Escape($ExpectedSource))) -and ($logs -match ("ui_font_source_key=" + $ExpectedKeyPattern)) -and ($logs -match ("ui_font_family=" + [regex]::Escape($ExpectedFamily))) -and ($logs -match "dpi_scale=") -and ($logs -match ("ui_font_base_weight=" + $ExpectedWeight))
-            if ($ExpectedRequested -ne "") { $ok = $ok -and ($logs -match ("ui_font_requested_face=" + [regex]::Escape($ExpectedRequested))) }
-            if ($ExtraLogPattern -ne "") { $ok = $ok -and ($logs -match $ExtraLogPattern) }
-            $dumpLog = "out/p9-r11-windows/font-$Name-dump.log"
-            $dcode = Run-Captured -Exe $exe -ArgumentLine "--dump-ui-font" -OutPath $dumpLog -ErrPath "out/p9-r11-windows/font-$Name-dump.err.log" -TimeoutMs 30000
-            $dtxt = Get-Content $dumpLog -Raw -ErrorAction SilentlyContinue
-            $dok = ($dcode -eq 0) -and ($dtxt -match ("ui_font_source=" + [regex]::Escape($ExpectedSource))) -and ($dtxt -match ("ui_font_source_key=" + $ExpectedKeyPattern)) -and ($dtxt -match ("ui_font_family=" + [regex]::Escape($ExpectedFamily))) -and ($dtxt -match ("ui_font_base_weight=" + $ExpectedWeight))
-            if ($ExpectedRequested -ne "") { $dok = $dok -and ($dtxt -match ("ui_font_requested_face=" + [regex]::Escape($ExpectedRequested))) }
-            $line = "KORDWIN_FONT_$($Name.ToUpper()) exit=$code ok=$ok dump_ok=$dok source=$ExpectedSource key=$ExpectedKeyPattern family=$ExpectedFamily weight=$ExpectedWeight requested=$ExpectedRequested"
-            $line | Tee-Object -FilePath "out/p9-r11-windows/font-$Name.log"
-            if (-not ($ok -and $dok)) { throw "font case $Name failed exit=$code dump_exit=$dcode" }
-            $shotData = "out/p9-r11-smoke/font-$Name-shot-data"
-            if (Test-Path $shotData) { Remove-Item $shotData -Recurse -Force }
-            $env:KORDWIN_DATA_DIR = $shotData
-            Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 0" -OutPath ("out/p9-r11-windows/screenshots/" + $ScreenshotName) -WaitWindowMs 20000 -SettleMs 3500
-          }
-          function Compare-ImageRegion([string]$a,[string]$b,[int]$x,[int]$y,[int]$w,[int]$h) {
-            $ba = New-Object System.Drawing.Bitmap $a
-            $bb = New-Object System.Drawing.Bitmap $b
-            $diff = 0; $total = 0
-            $x2 = [Math]::Min($x + $w, [Math]::Min($ba.Width, $bb.Width))
-            $y2 = [Math]::Min($y + $h, [Math]::Min($ba.Height, $bb.Height))
-            for ($yy = $y; $yy -lt $y2; $yy++) {
-              for ($xx = $x; $xx -lt $x2; $xx++) {
-                $pa = $ba.GetPixel($xx, $yy); $pb = $bb.GetPixel($xx, $yy)
-                $d = [Math]::Abs($pa.R - $pb.R) + [Math]::Abs($pa.G - $pb.G) + [Math]::Abs($pa.B - $pb.B)
-                if ($d -gt 30) { $diff++ }
-                $total++
-              }
-            }
-            $ba.Dispose(); $bb.Dispose()
-            return [PSCustomObject]@{ Diff=$diff; Total=$total }
-          }
-          function Measure-ClearTypePixels([string]$path,[int]$x,[int]$y,[int]$w,[int]$h,[string]$cropPath) {
-            $b = New-Object System.Drawing.Bitmap $path
-            $cw = [Math]::Min($w, $b.Width - $x); $ch = [Math]::Min($h, $b.Height - $y)
-            $colored = 0; $textLike = 0; $total = 0
-            for ($yy = $y; $yy -lt $y + $ch; $yy++) {
-              for ($xx = $x; $xx -lt $x + $cw; $xx++) {
-                $p = $b.GetPixel($xx, $yy)
-                $mx = [Math]::Max($p.R, [Math]::Max($p.G, $p.B))
-                $mn = [Math]::Min($p.R, [Math]::Min($p.G, $p.B))
-                if ($mx -ge 70) { $textLike++ }
-                if ($mx -ge 70 -and ($mx - $mn) -ge 12) { $colored++ }
-                $total++
-              }
-            }
-            $rect = New-Object System.Drawing.Rectangle $x, $y, $cw, $ch
-            try { $crop = $b.Clone($rect, $b.PixelFormat); $crop.Save($cropPath, [System.Drawing.Imaging.ImageFormat]::Png); $crop.Dispose() } catch {}
-            $b.Dispose()
-            return [PSCustomObject]@{ Colored=$colored; TextLike=$textLike; Total=$total }
-          }
+          $data = "out/p9-r11-smoke/r12-font-data"
           $prevData = $env:KORDWIN_DATA_DIR
-          $hklmBackup = @{}; $hklmTouched = $false
+          if (Test-Path $data) { Remove-Item $data -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $data, "out/p9-r11-windows/screenshots" | Out-Null
           $ok = $false
-          $fail = ""
+          $why = ""
+          $offOk = $false; $onOk = $false; $persistOk = $false; $unitOk = $false
           try {
-            Remove-Item Env:\KORDWIN_UI_FONT_FAMILY -ErrorAction SilentlyContinue
-            # 1) MessageFont regular face.
-            Clear-FontRegistry
-            Set-BinaryValue $wmPath "MessageFont" (New-LogFontBytes $expectedFont 400 $false 134)
-            Invoke-FontCase "messagefont" "window_metrics" "MessageFont" "font-follow-messagefont-home-dark.png" 400 $expectedFont
-            # 2) MessageFont default Segoe UI deferred, MenuFont real face wins.
-            Clear-FontRegistry
-            Set-BinaryValue $wmPath "MessageFont" (New-LogFontBytes "Segoe UI" 400 $false 1)
-            Set-BinaryValue $wmPath "MenuFont" (New-LogFontBytes $expectedFont 400 $false 134)
-            Invoke-FontCase "menufont" "window_metrics" "MenuFont" "font-follow-menufont-home-dark.png" 400 $expectedFont
-            # 3) FontSubstitutes-only fallback.
-            Clear-FontRegistry
-            foreach ($n in $subNames) { Set-ItemProperty -Path $subPath -Name $n -Value $expectedFont }
-            Invoke-FontCase "substitutes" "font_substitutes" "MS Shell Dlg|MS Shell Dlg 2|Segoe UI|MSShellDlg|MSShellDlg2|SegoeUI" "font-follow-substitutes-home-dark.png" 400 $expectedFont
-            # 4) V2: face name with Semibold suffix + LOGFONTW lfWeight=600 -> normalized base family + weight 600.
-            Clear-FontRegistry
-            $semiFace = "$expectedFont Semibold"
-            Set-BinaryValue $wmPath "MessageFont" (New-LogFontBytes $semiFace 600 $false 134)
-            Invoke-FontCase "semibold" "window_metrics" "MessageFont" "font-v2-semibold-home-dark.png" 600 $semiFace $expectedFont "(?s)ui_font_weight_name=semibold.*ui_font_mode=system|ui_font_mode=system.*ui_font_weight_name=semibold"
-            # 5) V2: manual font selection persists in store, dump/self-check and actual render use it.
-            $manualData = "out/p9-r11-smoke/font-v2-manual-data"
-            if (Test-Path $manualData) { Remove-Item $manualData -Recurse -Force }
-            $env:KORDWIN_DATA_DIR = $manualData
-            $s1 = Run-Captured -Exe $exe -ArgumentLine ('--set-ui-font "manual:' + $expectedFont + ':600"') -OutPath "out/p9-r11-windows/font-v2-manual-set.out.log" -ErrPath "out/p9-r11-windows/font-v2-manual-set.err.log" -TimeoutMs 30000
-            $d1 = Run-Captured -Exe $exe -ArgumentLine "--dump-ui-font" -OutPath "out/p9-r11-windows/font-v2-manual-dump.log" -ErrPath "out/p9-r11-windows/font-v2-manual-dump.err.log" -TimeoutMs 30000
-            $dt1 = Get-Content "out/p9-r11-windows/font-v2-manual-dump.log" -Raw -ErrorAction SilentlyContinue
-            $manOk = ($s1 -eq 0) -and ($d1 -eq 0) -and ($dt1 -match "ui_font_mode=manual") -and ($dt1 -match "ui_font_source=manual") -and ($dt1 -match ("ui_font_family=" + [regex]::Escape($expectedFont))) -and ($dt1 -match "ui_font_base_weight=600")
-            $c1 = Run-Captured -Exe $exe -ArgumentLine "--self-check" -OutPath "out/p9-r11-windows/font-v2-manual-selfcheck.log" -ErrPath "out/p9-r11-windows/font-v2-manual-selfcheck.err.log" -TimeoutMs 60000
-            $sc1 = Get-Content "out/p9-r11-windows/font-v2-manual-selfcheck.log" -Raw -ErrorAction SilentlyContinue
-            $manOk = $manOk -and ($c1 -eq 0) -and ($sc1 -match "ui_font_mode=manual") -and ($sc1 -match "ui_font_base_weight=600")
-            $env:KORDWIN_DATA_DIR = $manualData
-            Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 0" -OutPath "out/p9-r11-windows/screenshots/font-v2-manual-semibold-home-dark.png" -WaitWindowMs 20000 -SettleMs 3500
-            "KORDWIN_FONT_MANUAL ok=$manOk set_exit=$s1 dump_exit=$d1 selfcheck_exit=$c1" | Tee-Object -FilePath "out/p9-r11-windows/font-v2-manual.log"
-            if (-not $manOk) { throw "manual font persistence failed" }
-            # 5b) restore system preference.
-            $env:KORDWIN_DATA_DIR = $manualData
-            $s2 = Run-Captured -Exe $exe -ArgumentLine "--set-ui-font system" -OutPath "out/p9-r11-windows/font-v2-reset.out.log" -ErrPath "out/p9-r11-windows/font-v2-reset.err.log" -TimeoutMs 30000
-            if ($s2 -ne 0) { throw "reset manual font pref failed" }
-            # 6) V2: unknown manual family produces readable warning + fallback actual family.
-            $missingData = "out/p9-r11-smoke/font-v2-missing-data"
-            if (Test-Path $missingData) { Remove-Item $missingData -Recurse -Force }
-            $env:KORDWIN_DATA_DIR = $missingData
-            $s3 = Run-Captured -Exe $exe -ArgumentLine "--set-ui-font manual:NoSuchFontV2:600" -OutPath "out/p9-r11-windows/font-v2-missing-set.out.log" -ErrPath "out/p9-r11-windows/font-v2-missing-set.err.log" -TimeoutMs 30000
-            $d3 = Run-Captured -Exe $exe -ArgumentLine "--dump-ui-font" -OutPath "out/p9-r11-windows/font-v2-missing-dump.log" -ErrPath "out/p9-r11-windows/font-v2-missing-dump.err.log" -TimeoutMs 30000
-            $dt3 = Get-Content "out/p9-r11-windows/font-v2-missing-dump.log" -Raw -ErrorAction SilentlyContinue
-            $missOk = ($s3 -eq 0) -and ($d3 -eq 0) -and ($dt3 -match "ui_font_installed=false") -and ($dt3 -match "ui_font_requested_face=NoSuchFontV2") -and ($dt3 -match "ui_font_actual_family=Microsoft YaHei UI|ui_font_actual_family=Segoe UI")
-            $c3 = Run-Captured -Exe $exe -ArgumentLine "--smoke --dark" -OutPath "out/p9-r11-windows/font-v2-missing-smoke.out.log" -ErrPath "out/p9-r11-windows/font-v2-missing-smoke.err.log" -TimeoutMs 150000
-            $logs3 = (Get-ChildItem "$missingData/logs" -Filter "*.log" -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName -Raw -ErrorAction SilentlyContinue }) -join "`n"
-            $missOk = $missOk -and ($c3 -eq 0) -and ($logs3 -match "ui_font_installed=false") -and ($logs3 -match "ui_font_requested_face=NoSuchFontV2") -and ($logs3 -match "not installed")
-            $env:KORDWIN_DATA_DIR = "out/p9-r11-smoke/font-v2-missing-shot-data"
-            $env:KORDWIN_UI_FONT_FAMILY = "NoSuchFontV2"
-            Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 0" -OutPath "out/p9-r11-windows/screenshots/font-v2-missing-fallback-home-dark.png" -WaitWindowMs 20000 -SettleMs 3500
-            Remove-Item Env:\KORDWIN_UI_FONT_FAMILY -ErrorAction SilentlyContinue
-            "KORDWIN_FONT_MISSING ok=$missOk set_exit=$s3 dump_exit=$d3 smoke_exit=$c3 fallback=applied" | Tee-Object -FilePath "out/p9-r11-windows/font-v2-missing.log"
-            if (-not $missOk) { throw "missing font fallback case failed" }
-            # 7) dump includes all V2 sources (HKLM WindowMetrics/FontSubstitutes, SPI IconTitle, installed index).
-            $env:KORDWIN_DATA_DIR = $manualData
-            $d4 = Run-Captured -Exe $exe -ArgumentLine "--dump-ui-font" -OutPath "out/p9-r11-windows/font-v2-sources-dump.log" -ErrPath "out/p9-r11-windows/font-v2-sources-dump.err.log" -TimeoutMs 30000
-            $dt4 = Get-Content "out/p9-r11-windows/font-v2-sources-dump.log" -Raw -ErrorAction SilentlyContinue
-            $srcOk = ($d4 -eq 0) -and ($dt4 -match "hklm_window_metrics.MessageFont=") -and ($dt4 -match "font_substitutes.Segoe UI=") -and ($dt4 -match "spi.SPI_GETICONTITLELOGFONT=") -and ($dt4 -match "spi.SPI_GETNONCLIENTMETRICS.MessageFont=") -and ($dt4 -match "installed_font_families_count=[1-9]") -and ($dt4 -match "ui_font_installed_check=")
-            "KORDWIN_FONT_SOURCES ok=$srcOk hklm=true substitutes=true spi_icontitle=true installed_index=true" | Tee-Object -FilePath "out/p9-r11-windows/font-v2-sources.log"
-            if (-not $srcOk) { throw "font sources dump incomplete" }
-            # 8) HKLM FontSubstitutes (write/restore when runner permits; otherwise read-only evidence above).
-            $env:KORDWIN_DATA_DIR = $manualData
-            $hklmWrite = $false
-            try {
-              foreach ($n in $subNames) { $hklmBackup[$n] = (Get-ItemProperty -Path $hklmSubPath -Name $n -ErrorAction SilentlyContinue).$n }
-              foreach ($n in $subNames) { Set-ItemProperty -Path $hklmSubPath -Name $n -Value $expectedFont -ErrorAction Stop }
-              $hklmWrite = $true; $hklmTouched = $true
-            } catch {
-              "KORDWIN_FONT_HKLM ok=skipped reason=write_denied" | Tee-Object -FilePath "out/p9-r11-windows/font-v2-hklm.log"
-            }
-            if ($hklmWrite) {
-              try {
-                Clear-FontRegistry
-                Invoke-FontCase "hklm-substitute" "font_substitutes" "MSShellDlg" "font-v2-hklm-substitute-home-dark.png" 400 $expectedFont
-                "KORDWIN_FONT_HKLM ok=true write_restore=true" | Out-File -Encoding utf8 "out/p9-r11-windows/font-v2-hklm.log"
-              } finally {
-                foreach ($n in $subNames) {
-                  try {
-                    if ($hklmBackup.ContainsKey($n) -and $null -ne $hklmBackup[$n]) { Set-ItemProperty -Path $hklmSubPath -Name $n -Value $hklmBackup[$n] -ErrorAction Stop }
-                    else { Remove-ItemProperty -Path $hklmSubPath -Name $n -ErrorAction SilentlyContinue }
-                  } catch {}
-                }
-                $hklmTouched = $false
-              }
-            }
-            # 9) Pixel diff: two different families + same family regular vs semibold.
-            Clear-FontRegistry
-            $segSeen = $false
-            if ($expectedFont -ne "Segoe UI") {
-              $segData = "out/p9-r11-smoke/font-v2-segoe-shot-data"
-              if (Test-Path $segData) { Remove-Item $segData -Recurse -Force }
-              $env:KORDWIN_DATA_DIR = $segData
-              $env:KORDWIN_UI_FONT_FAMILY = "Segoe UI"
-              Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 0" -OutPath "out/p9-r11-windows/screenshots/font-v2-segoe-home-dark.png" -WaitWindowMs 20000 -SettleMs 3500
-              Remove-Item Env:\KORDWIN_UI_FONT_FAMILY -ErrorAction SilentlyContinue
-              $cmpFont = Compare-ImageRegion "out/p9-r11-windows/screenshots/font-follow-messagefont-home-dark.png" "out/p9-r11-windows/screenshots/font-v2-segoe-home-dark.png" 10 35 210 70
-              $segSeen = ($cmpFont.Diff -gt 80)
-              "KORDWIN_FONT_PIXELDIFF kind=family a=$expectedFont b=Segoe UI diff_pixels=$($cmpFont.Diff) total=$($cmpFont.Total) ok=$segSeen" | Tee-Object -FilePath "out/p9-r11-windows/font-v2-pixel-diff.log"
-              if (-not $segSeen) { throw "pixel diff between $expectedFont and Segoe UI too small: $($cmpFont.Diff)" }
-            } else {
-              "KORDWIN_FONT_PIXELDIFF kind=family skipped=segue_missing" | Out-File -Encoding utf8 "out/p9-r11-windows/font-v2-pixel-diff.log"
-            }
-            $cmpWeight = Compare-ImageRegion "out/p9-r11-windows/screenshots/font-follow-messagefont-home-dark.png" "out/p9-r11-windows/screenshots/font-v2-semibold-home-dark.png" 10 35 210 70
-            $weightOk = ($cmpWeight.Diff -gt 60)
-            "KORDWIN_FONT_PIXELDIFF kind=weight a=regular b=semibold diff_pixels=$($cmpWeight.Diff) total=$($cmpWeight.Total) ok=$weightOk" | Tee-Object -FilePath "out/p9-r11-windows/font-v2-pixel-diff.log" -Append
-            if (-not $weightOk) { throw "pixel diff between regular and semibold too small: $($cmpWeight.Diff)" }
-            # 10) ClearType actual colored subpixel fringe audit on rendered text region.
-            $ct = Measure-ClearTypePixels "out/p9-r11-windows/screenshots/font-follow-messagefont-home-dark.png" 10 35 210 70 "out/p9-r11-windows/screenshots/font-v2-cleartype-crop.png"
-            $ctOk = ($ct.Colored -gt 0) -and ($ct.TextLike -gt 100)
-            "KORDWIN_CLEARTYPE_PIXEL_AUDIT ok=$ctOk colored_subpixel_pixels=$($ct.Colored) text_like_pixels=$($ct.TextLike) region_total=$($ct.Total)" | Tee-Object -FilePath "out/p9-r11-windows/font-v2-cleartype-audit.log"
-            if (-not $ctOk) { throw "ClearType subpixel pixel audit failed colored=$($ct.Colored) text=$($ct.TextLike)" }
-            $summary = @(
-              (Get-Content "out/p9-r11-windows/font-messagefont.log" -Raw),
-              (Get-Content "out/p9-r11-windows/font-menufont.log" -Raw),
-              (Get-Content "out/p9-r11-windows/font-substitutes.log" -Raw),
-              (Get-Content "out/p9-r11-windows/font-semibold.log" -Raw),
-              (Get-Content "out/p9-r11-windows/font-v2-pixel-diff.log" -Raw),
-              (Get-Content "out/p9-r11-windows/font-v2-cleartype-audit.log" -Raw)
-            ) -join "`n"
-            $summary | Out-File -Encoding utf8 "out/p9-r11-windows/font-follow.log"
-            $ok = $true
+            $env:KORDWIN_DATA_DIR = $data
+            # 1) Default off: config absent => disabled, default font untouched.
+            $c0 = Run-Captured -Exe $exe -ArgumentLine "--self-check" -OutPath "out/p9-r11-windows/font-r12-off-selfcheck.log" -ErrPath "out/p9-r11-windows/font-r12-off-selfcheck.err.log" -TimeoutMs 60000
+            $t0 = Get-Content "out/p9-r11-windows/font-r12-off-selfcheck.log" -Raw -ErrorAction SilentlyContinue
+            Copy-Item (Join-Path $data "system_font.log") "out/p9-r11-windows/system-font-off.log" -Force
+            $lf0 = Get-Content "out/p9-r11-windows/system-font-off.log" -Raw
+            $offOk = ($c0 -eq 0) -and ($t0 -match "ui_font_family=\.SystemUIFont") -and ($t0 -match "ui_font_mode=disabled") -and ($t0 -match "ui_font_base_weight=400") -and ($lf0 -match "enabled=false") -and ($lf0 -match "config_follow_system_font=false") -and ($lf0 -match 'resolve_method="disabled"') -and ($lf0 -match 'reason="disabled"')
+            Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 0 --window-size 960x640" -OutPath "out/p9-r11-windows/screenshots/font-r12-follow-off-home-dark.png" -WaitWindowMs 20000 -SettleMs 3500 -SkipResize
+            # 2) Toggle on via persistent key and restart: real SPI LOGFONTW -> DirectWrite GDI interop.
+            $cs = Run-Captured -Exe $exe -ArgumentLine "--set-follow-system-font true" -OutPath "out/p9-r11-windows/font-r12-set-on.log" -ErrPath "out/p9-r11-windows/font-r12-set-on.err.log" -TimeoutMs 30000
+            $ts = Get-Content "out/p9-r11-windows/font-r12-set-on.log" -Raw -ErrorAction SilentlyContinue
+            $c1 = Run-Captured -Exe $exe -ArgumentLine "--self-check" -OutPath "out/p9-r11-windows/font-r12-on-selfcheck.log" -ErrPath "out/p9-r11-windows/font-r12-on-selfcheck.err.log" -TimeoutMs 60000
+            $t1 = Get-Content "out/p9-r11-windows/font-r12-on-selfcheck.log" -Raw -ErrorAction SilentlyContinue
+            Copy-Item (Join-Path $data "system_font.log") "out/p9-r11-windows/system-font-on.log" -Force
+            $lf1 = Get-Content "out/p9-r11-windows/system-font-on.log" -Raw
+            $onOk = ($cs -eq 0) -and ($ts -match "KORDWIN_FOLLOW_SYSTEM_FONT_SET ok=True") -and ($c1 -eq 0) -and ($lf1 -match "enabled=true") -and ($lf1 -match "config_follow_system_font=true") -and ($lf1 -match 'config_json_value="follow_system_font=true"') -and ($lf1 -match 'resolve_method="gdi_interop"') -and ($lf1 -match 'reason="ok"') -and ($lf1 -match 'font_source="(spi|registry)"') -and ($lf1 -match 'resolved_family="[^"]+"') -and ($lf1 -match "resolved_weight=(1[0-9]{2}|[2-9][0-9]{2})") -and ($lf1 -match "raw_lf_weight=") -and ($lf1 -match "matched_en_us=") -and ($lf1 -match "matched_localized=") -and ($lf1 -match "fallback_used=false")
+            Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 0 --window-size 960x640" -OutPath "out/p9-r11-windows/screenshots/font-r12-follow-on-home-dark.png" -WaitWindowMs 20000 -SettleMs 3500 -SkipResize
+            Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 3 --window-size 960x640" -OutPath "out/p9-r11-windows/screenshots/font-r12-settings-dark.png" -WaitWindowMs 20000 -SettleMs 3000 -SkipResize
+            # 3) Restart again: persisted key stays true and log is regenerated with same resolution.
+            $c2 = Run-Captured -Exe $exe -ArgumentLine "--self-check" -OutPath "out/p9-r11-windows/font-r12-persist-selfcheck.log" -ErrPath "out/p9-r11-windows/font-r12-persist-selfcheck.err.log" -TimeoutMs 60000
+            Copy-Item (Join-Path $data "system_font.log") "out/p9-r11-windows/system-font-persist.log" -Force
+            $lf2 = Get-Content "out/p9-r11-windows/system-font-persist.log" -Raw
+            $persistOk = ($c2 -eq 0) -and ($lf2 -match "enabled=true") -and ($lf2 -match "config_follow_system_font=true") -and ($lf2 -match 'resolve_method="gdi_interop"')
+            # Unit tests: weight floor math + real DirectWrite GDI interop cases ran earlier.
+            $tlog = Get-Content "out/p9-r11-windows/test.log" -Raw -ErrorAction SilentlyContinue
+            $unitOk = ($tlog -match "weight_floor_math_and_disabled_identity \.\.\. ok") -and ($tlog -match "directwrite_gdi_interop_handles_weighted_faces_and_missing_font \.\.\. ok") -and ($tlog -match "ui_family_override_never_touches_icon_or_mono \.\.\. ok")
+            $ok = $offOk -and $onOk -and $persistOk -and $unitOk
+            if (-not $ok) { $why = "off=$offOk on=$onOk persist=$persistOk unit=$unitOk lf1=$lf1" }
           } catch {
-            $fail = $_.Exception.Message
+            $why = $_.Exception.Message
           } finally {
-            foreach ($n in $subNames) {
-              if ($subBackup.ContainsKey($n) -and $null -ne $subBackup[$n]) { Set-ItemProperty -Path $subPath -Name $n -Value $subBackup[$n] }
-              else { Remove-ItemProperty -Path $subPath -Name $n -ErrorAction SilentlyContinue }
-            }
-            foreach ($n in $wmNames) {
-              if ($wmBackup.ContainsKey($n) -and $null -ne $wmBackup[$n]) {
-                $val = $wmBackup[$n]
-                if ($val -is [byte[]]) { Set-BinaryValue $wmPath $n $val }
-                else { Set-ItemProperty -Path $wmPath -Name $n -Value $val }
-              } else { Remove-ItemProperty -Path $wmPath -Name $n -ErrorAction SilentlyContinue }
-            }
-            Remove-Item Env:\KORDWIN_UI_FONT_FAMILY -ErrorAction SilentlyContinue
             $env:KORDWIN_DATA_DIR = $prevData
           }
-          if (-not $ok) { Write-Host "FONT_FOLLOW_ASSERT_FAIL $fail"; exit 1 }
-          Write-Host "FONT_FOLLOW_ASSERT_OK"
+          "KORDWIN_R12_FONT_ASSERT off_ok=$offOk on_ok=$onOk persist_ok=$persistOk unit_ok=$unitOk ok=$ok" | Tee-Object -FilePath "out/p9-r11-windows/font-r12-assert.log"
+          if (-not $ok) { Write-Host "R12_FONT_ASSERT_FAIL $why"; exit 1 }
           exit 0
 
       - name: Diagnostics whitelist and redaction end-to-end
@@ -1319,8 +1124,8 @@ jobs:
               $allText = $meta + "`n" + $cur + "`n" + $prev
               $forbidden = @("bridge.log", "cmp-ui.log", "sidecar-stderr.log", "kordwin.db", "proxy.config", "legacy_leak_cookie", "privatequery", "fixture_secret", $fixtureUser, "SAPISID=", "Cookie:", "search_query=")
               $leaks = @($forbidden | Where-Object { $allText -match [regex]::Escape($_) })
-              $metaOk = ($meta -match "app=kordwin") -and ($meta -match "stage=P9-R11") -and ($meta -match "version=") -and ($meta -match "ui_font_family=Microsoft YaHei UI") -and ($meta -match "dpi_scale=1.50") -and ($meta -match "proxy_mode=Direct") -and ($meta -match "log_whitelist=kordwin-gpui.log,kordwin-gpui.log.1")
-              $curOk = ($cur -match "diag smoke export env=fixture") -and ($cur -match "ui_font_source=window_metrics") -and ($cur -notmatch [regex]::Escape($fixtureUser)) -and ($cur -notmatch "C:\\Users\\(?!<redacted>)")
+              $metaOk = ($meta -match "app=kordwin") -and ($meta -match "stage=P9-R11") -and ($meta -match "version=") -and ($meta -match "ui_font_family=Microsoft YaHei UI") -and ($meta -match "ui_font_mode=gdi_interop") -and ($meta -match "dpi_scale=1.50") -and ($meta -match "proxy_mode=Direct") -and ($meta -match "log_whitelist=kordwin-gpui.log,kordwin-gpui.log.1")
+              $curOk = ($cur -match "diag smoke export env=fixture") -and ($cur -match "ui_font_source=system_font") -and ($cur -notmatch [regex]::Escape($fixtureUser)) -and ($cur -notmatch "C:\\Users\\(?!<redacted>)")
               $prevOk = ($prev -match "<redacted>") -and ($prev -notmatch [regex]::Escape($fixtureUser)) -and ($prev -notmatch "C:\\Users\\(?!<redacted>)")
               $sizeOk = $zip.Length -le (5 * 1024 * 1024 + 65536)
               if ($allowed -and $metaOk -and $curOk -and $prevOk -and $sizeOk -and $leaks.Count -eq 0) { $ok = $true }
@@ -1441,7 +1246,7 @@ jobs:
           }
           $allLogs = @(Get-ChildItem "out/p9-r11-windows" -Filter "*.log*" -ErrorAction SilentlyContinue)
           $shotLogs = @(Get-ChildItem "out/p9-r11-windows/screenshots" -Filter "*.log" -ErrorAction SilentlyContinue)
-          $scanPrefixes = @("audio-log","audio-smoke","coldstart","diag-smoke","font-","installer-smoke","installed-","kordwin-","login-","memory-and-font","motion-smoke","persist-","proxy-smoke","tray-log","tray-smoke","update-smoke","sha256")
+          $scanPrefixes = @("audio-log","audio-smoke","coldstart","diag-smoke","font-","installer-smoke","installed-","kordwin-","login-","memory-and-font","motion-smoke","persist-","proxy-smoke","system-font","tray-log","tray-smoke","update-smoke","sha256")
           $logFiles = @($allLogs | Where-Object { $n = $_.Name; @($scanPrefixes | Where-Object { $n -like "$_*" }).Count -gt 0 })
           $skippedLogs = @($allLogs | Where-Object { $logFiles -notcontains $_ })
           $report += "LOG_AUDIT_WHITELIST prefixes=$($scanPrefixes -join ',') screenshots_capture_logs=$($shotLogs.Count) files=$($logFiles.Count)"

@@ -1075,21 +1075,25 @@ impl Services {
         }
     }
 
-    pub fn set_ui_font_details(&self, res: &crate::fonts::UiFontResolution, dpi_scale: f32) {
+    pub fn set_ui_font_details(&self, res: &crate::fonts::SystemFontResolution, dpi_scale: f32) {
         if let Ok(mut ctx) = self.ui_context.lock() {
-            ctx.ui_font = res.actual_family.clone();
-            ctx.source = res.source.to_string();
-            ctx.source_key = res.source_key.clone();
+            let family = res
+                .injected_family()
+                .unwrap_or(crate::fonts::APP_DEFAULT_FONT_FAMILY)
+                .to_string();
+            ctx.ui_font = family.clone();
+            ctx.source = "system_font".into();
+            ctx.source_key = res.font_source.to_string();
             ctx.dpi_scale = dpi_scale;
-            ctx.requested_face = res.requested_face.clone();
-            ctx.base_weight = res.base_weight;
-            ctx.actual_family = res.actual_family.clone();
-            ctx.installed = res.installed;
-            ctx.mode = if res.manual {
-                "manual".into()
+            ctx.requested_face = if res.raw_logfont_face.is_empty() {
+                family.clone()
             } else {
-                "system".into()
+                res.raw_logfont_face.clone()
             };
+            ctx.base_weight = res.resolved_weight;
+            ctx.actual_family = family;
+            ctx.installed = !res.fallback_used;
+            ctx.mode = res.resolve_method.to_string();
         }
     }
 
@@ -2086,7 +2090,7 @@ mod mock_login_tests_p9r5 {
         seed_cookies(&dir, true);
         let mock = MockServer::start();
         let svc = Services::new_test_with_base(dir.clone(), Some(mock.base.clone())).unwrap();
-        svc.set_ui_context("Segoe UI", "window_metrics", "MessageFont", 1.25);
+        svc.set_ui_context("Segoe UI", "system_font", "spi", 1.25);
         let epoch = svc.session_epoch.load(Ordering::SeqCst);
         svc.complete_login_helper(0, epoch);
         let out = dir.join("out");
@@ -2097,8 +2101,8 @@ mod mock_login_tests_p9r5 {
             .find(|e| e.name == "meta.txt")
             .map(|e| String::from_utf8_lossy(&e.data).to_string())
             .unwrap();
-        assert!(meta.contains("ui_font_source=window_metrics"));
-        assert!(meta.contains("ui_font_source_key=MessageFont"));
+        assert!(meta.contains("ui_font_source=system_font"));
+        assert!(meta.contains("ui_font_source_key=spi"));
         assert!(meta.contains("session_status=Authenticated"));
         assert!(meta.contains("last_validation=valid"));
         for secret in [

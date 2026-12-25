@@ -195,6 +195,22 @@ function Save-WindowScreenshot {
     return [PSCustomObject]@{ Ok=$ok; Width=$m.Width; Height=$m.Height; Mean=$m.Mean; NonBlackPct=$m.NonBlackPct; Distinct=$m.Distinct }
 }
 
+function Save-ScreenWindowScreenshot {
+    param([Parameter(Mandatory=$true)][IntPtr]$Handle,[Parameter(Mandatory=$true)][string]$Path)
+    if ($Handle -eq [IntPtr]::Zero) { return $null }
+    $rect = New-Object -TypeName "WinShot+RECT"
+    [WinShot]::GetWindowRect($Handle, [ref]$rect) | Out-Null
+    $w = $rect.Right - $rect.Left; $ht = $rect.Bottom - $rect.Top
+    if ($w -lt 10 -or $ht -lt 10) { return $null }
+    $bmp = New-Object System.Drawing.Bitmap $w, $ht
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.CopyFromScreen($rect.Left, $rect.Top, 0, 0, (New-Object System.Drawing.Size $w, $ht))
+    $g.Dispose()
+    $bmp.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
+    $m = Get-ImageMetrics $Path
+    return [PSCustomObject]@{ Ok=$true; Width=$m.Width; Height=$m.Height; Mean=$m.Mean; NonBlackPct=$m.NonBlackPct; Distinct=$m.Distinct }
+}
+
 function Capture-AppScreenshot {
     param(
         [Parameter(Mandatory=$true)][string]$Exe,

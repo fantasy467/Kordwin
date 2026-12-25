@@ -298,8 +298,10 @@ mod windows_impl {
 
     fn read_spi() -> Option<LOGFONTW> {
         unsafe {
-            let mut ncm = NONCLIENTMETRICSW::default();
-            ncm.cbSize = std::mem::size_of::<NONCLIENTMETRICSW>() as u32;
+            let mut ncm = NONCLIENTMETRICSW {
+                cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
+                ..Default::default()
+            };
             SystemParametersInfoW(
                 SPI_GETNONCLIENTMETRICS,
                 ncm.cbSize,
@@ -312,25 +314,28 @@ mod windows_impl {
     }
 
     fn lf_from_bytes(bytes: &[u8]) -> Option<LOGFONTW> {
-        let info = parse_logfont_bytes(bytes)?;
-        let mut lf = LOGFONTW::default();
-        lf.lfHeight = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        lf.lfWidth = i32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-        lf.lfEscapement = i32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-        lf.lfOrientation = i32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
-        lf.lfWeight = i32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-        lf.lfItalic = bytes[20];
-        lf.lfUnderline = bytes[21];
-        lf.lfStrikeOut = bytes[22];
-        lf.lfCharSet = windows::Win32::Graphics::Gdi::FONT_CHARSET(bytes[23]);
+        let _info = parse_logfont_bytes(bytes)?;
         let mut units = [0u16; 32];
         for (i, u) in units.iter_mut().enumerate() {
             let o = 28 + i * 2;
             *u = u16::from_le_bytes([bytes[o], bytes[o + 1]]);
         }
-        lf.lfFaceName = units;
-        let _ = info;
-        Some(lf)
+        Some(LOGFONTW {
+            lfHeight: i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            lfWidth: i32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+            lfEscapement: i32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+            lfOrientation: i32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
+            lfWeight: i32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+            lfItalic: bytes[20],
+            lfUnderline: bytes[21],
+            lfStrikeOut: bytes[22],
+            lfCharSet: windows::Win32::Graphics::Gdi::FONT_CHARSET(bytes[23]),
+            lfOutPrecision: windows::Win32::Graphics::Gdi::FONT_OUTPUT_PRECISION(0),
+            lfClipPrecision: windows::Win32::Graphics::Gdi::FONT_CLIP_PRECISION(0),
+            lfQuality: windows::Win32::Graphics::Gdi::FONT_QUALITY(0),
+            lfPitchAndFamily: bytes[27],
+            lfFaceName: units,
+        })
     }
 
     fn read_registry() -> Option<LOGFONTW> {
@@ -650,18 +655,11 @@ mod windows_impl {
         }
         let lf = LOGFONTW {
             lfHeight: -12,
-            lfWidth: 0,
-            lfEscapement: 0,
-            lfOrientation: 0,
             lfWeight: weight as i32,
-            lfItalic: 0,
-            lfUnderline: 0,
-            lfStrikeOut: 0,
             lfCharSet: windows::Win32::Graphics::Gdi::FONT_CHARSET(134u8),
+            lfFaceName: units,
             ..Default::default()
         };
-        let mut lf = lf;
-        lf.lfFaceName = units;
         let raw_face = lf_face(&lf);
         let raw_weight = valid_weight(lf.lfWeight).unwrap_or(400);
         let factory: IDWriteFactory =

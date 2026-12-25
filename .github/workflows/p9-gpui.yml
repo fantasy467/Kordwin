@@ -486,12 +486,22 @@ jobs:
               Start-Sleep -Milliseconds 100
             }
             if (-not $shown) { throw "error page was not shown (exit=$($p.HasExited))" }
-            Start-Sleep -Milliseconds 700
+            # Wait until load_html has committed and painted the dark error card;
+            # capturing right after the log line catches WebView2's white first frame.
+            $pageDone = $false
+            for ($i = 0; $i -lt 80 -and -not $pageDone; $i++) {
+              $txt = Get-Content $appLog -Raw -ErrorAction SilentlyContinue
+              if ($txt -match "login page host=blank finished=true") { $pageDone = $true; break }
+              if ($p.HasExited) { break }
+              Start-Sleep -Milliseconds 100
+            }
+            if (-not $pageDone) { throw "error page html did not finish loading" }
+            Start-Sleep -Milliseconds 900
             $hwnd = [WinShot]::FindWindowByPid($p.Id)
             if ($hwnd -eq [IntPtr]::Zero) { throw "error page window not found" }
             $shot = "out/p9-r6-windows/screenshots/login-error-page-manual.png"
             $m = Save-WindowScreenshot -Handle $hwnd -Path $shot
-            if ($null -eq $m -or $m.NonBlackPct -lt 1.0) { throw "error page screenshot is blank" }
+            if ($null -eq $m -or $m.NonBlackPct -lt 20.0 -or $m.Distinct -lt 8) { throw "error page screenshot is blank nonblack=$($m.NonBlackPct) distinct=$($m.Distinct)" }
             "LOGIN_ERROR_PAGE_SCREENSHOT shown=true width=$($m.Width) height=$($m.Height) nonblack_pct=$($m.NonBlackPct) distinct=$($m.Distinct)" | Tee-Object -FilePath "out/p9-r6-windows/login-error-page.log"
             # Proxy starts working; the test-only timer invokes the same retry handler as the in-page button/F5.
             "ok" | Set-Content -Encoding ascii $state

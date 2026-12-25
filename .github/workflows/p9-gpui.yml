@@ -1027,7 +1027,7 @@ jobs:
             return [PSCustomObject]@{ Colored=$colored; TextLike=$textLike; Total=$total }
           }
           $prevData = $env:KORDWIN_DATA_DIR
-          $hklmBackup = $null; $hklmTouched = $false
+          $hklmBackup = @{}; $hklmTouched = $false
           $ok = $false
           $fail = ""
           try {
@@ -1097,8 +1097,8 @@ jobs:
             $env:KORDWIN_DATA_DIR = $manualData
             $hklmWrite = $false
             try {
-              $hklmBackup = (Get-ItemProperty -Path $hklmSubPath -Name "Segoe UI" -ErrorAction SilentlyContinue)."Segoe UI"
-              Set-ItemProperty -Path $hklmSubPath -Name "Segoe UI" -Value $expectedFont -ErrorAction Stop
+              foreach ($n in $subNames) { $hklmBackup[$n] = (Get-ItemProperty -Path $hklmSubPath -Name $n -ErrorAction SilentlyContinue).$n }
+              foreach ($n in $subNames) { Set-ItemProperty -Path $hklmSubPath -Name $n -Value $expectedFont -ErrorAction Stop }
               $hklmWrite = $true; $hklmTouched = $true
             } catch {
               "KORDWIN_FONT_HKLM ok=skipped reason=write_denied" | Tee-Object -FilePath "out/p9-r7-windows/font-v2-hklm.log"
@@ -1106,13 +1106,15 @@ jobs:
             if ($hklmWrite) {
               try {
                 Clear-FontRegistry
-                Invoke-FontCase "hklm-substitute" "font_substitutes" "Segoe UI" "font-v2-hklm-substitute-home-dark.png" 400 $expectedFont
+                Invoke-FontCase "hklm-substitute" "font_substitutes" "MSShellDlg" "font-v2-hklm-substitute-home-dark.png" 400 $expectedFont
                 "KORDWIN_FONT_HKLM ok=true write_restore=true" | Out-File -Encoding utf8 "out/p9-r7-windows/font-v2-hklm.log"
               } finally {
-                try {
-                  if ($null -ne $hklmBackup) { Set-ItemProperty -Path $hklmSubPath -Name "Segoe UI" -Value $hklmBackup -ErrorAction Stop }
-                  else { Remove-ItemProperty -Path $hklmSubPath -Name "Segoe UI" -ErrorAction SilentlyContinue }
-                } catch {}
+                foreach ($n in $subNames) {
+                  try {
+                    if ($hklmBackup.ContainsKey($n) -and $null -ne $hklmBackup[$n]) { Set-ItemProperty -Path $hklmSubPath -Name $n -Value $hklmBackup[$n] -ErrorAction Stop }
+                    else { Remove-ItemProperty -Path $hklmSubPath -Name $n -ErrorAction SilentlyContinue }
+                  } catch {}
+                }
                 $hklmTouched = $false
               }
             }

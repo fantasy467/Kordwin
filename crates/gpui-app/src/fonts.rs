@@ -266,11 +266,10 @@ pub fn resolve_for_config(config_follow: bool) -> SystemFontResolution {
 mod windows_impl {
     use super::*;
     use std::ffi::c_void;
-    use windows::core::BOOL;
+    use windows::Win32::Foundation::BOOL;
     use windows::Win32::Graphics::DirectWrite::{
         DWriteCreateFactory, IDWriteFactory, IDWriteFont, IDWriteFontCollection,
-        IDWriteLocalizedStrings, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
-        DWRITE_FONT_STYLE_NORMAL, DWRITE_INFORMATIONAL_STRING_FULL_NAME,
+        IDWriteLocalizedStrings, DWRITE_FACTORY_TYPE_SHARED, DWRITE_INFORMATIONAL_STRING_FULL_NAME,
         DWRITE_INFORMATIONAL_STRING_ID, DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES,
         DWRITE_INFORMATIONAL_STRING_WIN32_SUBFAMILY_NAMES,
     };
@@ -527,20 +526,13 @@ mod windows_impl {
         raw_weight: u16,
         source: &'static str,
     ) -> SystemFontResolution {
-        let col: IDWriteFontCollection = match unsafe { factory.GetSystemFontCollection(false) } {
-            Ok(c) => c,
-            Err(_) => {
-                return SystemFontResolution::failed(
-                    true,
-                    raw_face,
-                    raw_weight,
-                    source,
-                    "api_failed",
-                )
-            }
+        let mut collection: Option<IDWriteFontCollection> = None;
+        if unsafe { factory.GetSystemFontCollection(&mut collection, false) }.is_err() {
+            return SystemFontResolution::failed(true, raw_face, raw_weight, source, "api_failed");
+        }
+        let Some(col) = collection else {
+            return SystemFontResolution::failed(true, raw_face, raw_weight, source, "api_failed");
         };
-        let count = unsafe { col.GetFontFamilyCount() };
-        let base = strip_weight_suffix(raw_face);
         // 1) informational string comparison (FULL_NAME or WIN32 family + subfamily).
         for i in 0..count {
             let Ok(family) = (unsafe { col.GetFontFamily(i) }) else {
@@ -609,23 +601,24 @@ mod windows_impl {
         if raw_face.is_empty() {
             return SystemFontResolution::failed(true, &raw_face, raw_weight, source, "not_found");
         }
-        let factory: IDWriteFactory = match DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) {
-            Ok(f) => f,
-            Err(_) => {
-                return SystemFontResolution::failed(
-                    true,
-                    &raw_face,
-                    raw_weight,
-                    source,
-                    "api_failed",
-                )
-            }
-        };
+        let factory: IDWriteFactory =
+            match unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) } {
+                Ok(f) => f,
+                Err(_) => {
+                    return SystemFontResolution::failed(
+                        true,
+                        &raw_face,
+                        raw_weight,
+                        source,
+                        "api_failed",
+                    )
+                }
+            };
         // First priority: official GDI interop LOGFONTW -> IDWriteFont.
         let interop = unsafe { factory.GetGdiInterop() };
         if let Ok(gdi) = interop {
-            if let Ok(font) = (unsafe { gdi.CreateFontFromLOGFONT(&lf) }) {
-                if let Ok(family) = (unsafe { font.GetFontFamily() }) {
+            if let Ok(font) = unsafe { gdi.CreateFontFromLOGFONT(&lf) } {
+                if let Ok(family) = unsafe { font.GetFontFamily() } {
                     let (en, loc) = family_names(&family);
                     let weight = unsafe { font.GetWeight().0 };
                     if !en.is_empty() || !loc.is_empty() {
@@ -669,18 +662,19 @@ mod windows_impl {
         lf.lfFaceName = units;
         let raw_face = lf_face(&lf);
         let raw_weight = valid_weight(lf.lfWeight).unwrap_or(400);
-        let factory: IDWriteFactory = match DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) {
-            Ok(f) => f,
-            Err(_) => {
-                return SystemFontResolution::failed(
-                    true,
-                    &raw_face,
-                    raw_weight,
-                    "test",
-                    "api_failed",
-                )
-            }
-        };
+        let factory: IDWriteFactory =
+            match unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) } {
+                Ok(f) => f,
+                Err(_) => {
+                    return SystemFontResolution::failed(
+                        true,
+                        &raw_face,
+                        raw_weight,
+                        "test",
+                        "api_failed",
+                    )
+                }
+            };
         if let Ok(gdi) = unsafe { factory.GetGdiInterop() } {
             if let Ok(font) = unsafe { gdi.CreateFontFromLOGFONT(&lf) } {
                 if let Ok(family) = unsafe { font.GetFontFamily() } {

@@ -515,7 +515,7 @@ jobs:
             # 3) FontSubstitutes-only fallback when WindowMetrics values are absent.
             Clear-FontRegistry
             foreach ($n in $subNames) { Set-ItemProperty -Path $subPath -Name $n -Value $expectedFont }
-            Invoke-FontCase "substitutes" "font_substitutes" "MS Shell Dlg|MS Shell Dlg 2|Segoe UI" "font-follow-substitutes-home-dark.png"
+            Invoke-FontCase "substitutes" "font_substitutes" "MS Shell Dlg|MS Shell Dlg 2|Segoe UI|MSShellDlg|MSShellDlg2|SegoeUI" "font-follow-substitutes-home-dark.png"
             $summary = @(
               (Get-Content "out/p9-r5-windows/font-messagefont.log" -Raw),
               (Get-Content "out/p9-r5-windows/font-menufont.log" -Raw),

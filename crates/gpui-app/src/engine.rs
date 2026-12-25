@@ -675,14 +675,14 @@ async fn play_from_index(
         let stop2 = stop_dl.clone();
         let client = egress.client_for(&stream.host).clone();
         // Fragmented MP4 (YouTube DASH: moov in front + moof/mdat fragments). Fetch
-        // the first <=512 KiB head once, parse init + first fragment, then let the
-        // background Range downloader continue from head_len.
+        // a compact first head once (init + first fragments fit in 192 KiB), parse
+        // init, then let the background Range downloader continue from head_len.
         let mut frag_init: Option<crate::frag_mp4::FragInit> = None;
         let mut frag_head_len = 0u64;
         let mut frag_first_ms = 0u64;
         if stream.format.init_range.is_some() || stream.format.index_range.is_some() {
             if let Some(total) = cl {
-                let end = 524_288u64.min(total).saturating_sub(1);
+                let end = 196_608u64.min(total).saturating_sub(1);
                 let fetch_start = Instant::now();
                 if let Some(head) = tokio::time::timeout(
                     Duration::from_secs(4),

@@ -926,6 +926,9 @@ impl App {
                 Err(_) => break,
             };
             if state_fixture_active {
+                // Keep repainting while presenting a static state fixture so window
+                // resize/paint completes before CI captures the screenshot.
+                let _ = this.update(cx, |_app, cx| cx.notify());
                 continue;
             }
             let changed = this.update(cx, |app, cx| {

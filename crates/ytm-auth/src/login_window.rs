@@ -40,8 +40,11 @@ pub enum LoginOutcome {
     /// WebKitGTK / WebView2 could not start (sandbox BLOCKED case).
     Unavailable(String),
     /// Login page stayed blank/failed to load (offline, proxy error, DNS).
-    /// The main window shows a readable retry hint; never saves cookies.
+    /// The helper shows an in-window error page (retry/close) instead of
+    /// silently disappearing; never saves cookies unless a retry succeeds.
     LoadFailed(String),
+    /// The parent Kordwin process disappeared while the login window was open.
+    ParentGone,
 }
 
 /// Legacy shared persistent WebView2 profile directory (kept only for
@@ -91,6 +94,16 @@ pub struct LoginOptions {
     pub allow_local_fixture: bool,
     /// Test-only: simulate the user closing the window after N milliseconds.
     pub test_cancel_after_ms: Option<u64>,
+    /// Safe enum label shown on the in-window error page (`direct`/`system`/`manual`).
+    pub proxy_mode_label: String,
+    /// Parent process to watch; if it disappears the helper exits and cleans up.
+    pub parent_pid: Option<u32>,
+    /// Grace period before a blank/error navigation counts as a load failure.
+    pub failure_grace: Duration,
+    /// Automatic reload attempts before showing the visible error page.
+    pub auto_retries: u32,
+    /// Test-only: invoke the same retry action after the error page is shown.
+    pub test_retry_after_error_ms: Option<u64>,
 }
 
 impl Default for LoginOptions {
@@ -104,6 +117,11 @@ impl Default for LoginOptions {
             show_window: true,
             allow_local_fixture: false,
             test_cancel_after_ms: None,
+            proxy_mode_label: "direct".to_string(),
+            parent_pid: None,
+            failure_grace: Duration::from_secs(10),
+            auto_retries: 1,
+            test_retry_after_error_ms: None,
         }
     }
 }
@@ -264,23 +282,200 @@ pub fn page_load_failed(
     ever_ready: bool,
     allow_local_fixture: bool,
 ) -> bool {
-    if ever_ready || elapsed < Duration::from_secs(15) {
+    page_load_failed_with_grace(
+        elapsed,
+        last_host,
+        ever_ready,
+        allow_local_fixture,
+        Duration::from_secs(15),
+    )
+}
+
+pub fn page_load_failed_with_grace(
+    elapsed: Duration,
+    last_host: &str,
+    ever_ready: bool,
+    allow_local_fixture: bool,
+    grace: Duration,
+) -> bool {
+    if ever_ready || elapsed < grace {
         return false;
     }
     let h = last_host.trim().to_ascii_lowercase();
-    let allowed = matches!(
-        h.as_str(),
-        "music.youtube.com"
-            | "accounts.google.com"
-            | "accounts.youtube.com"
-            | "myaccount.google.com"
-            | "consent.youtube.com"
-            | "google.com"
-            | "www.google.com"
-            | "g.co"
-    ) || (allow_local_fixture && (h == "127.0.0.1" || h == "localhost"));
+    let allowed = h == "google.com"
+        || h.ends_with(".google.com")
+        || h == "youtube.com"
+        || h.ends_with(".youtube.com")
+        || h == "g.co"
+        || (allow_local_fixture && (h == "127.0.0.1" || h == "localhost"));
     !allowed
 }
+
+/// Visible in-window error page. Never includes proxy address/credentials or
+/// personal paths; only the safe proxy mode enum and retry/close actions.
+pub fn error_page_html(proxy_mode: &str, detail: &str) -> String {
+    let safe_mode: String = proxy_mode
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(24)
+        .collect();
+    let safe_detail: String = detail
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(160)
+        .collect::<String>()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    r#"<!doctype html><html><head><meta charset="utf-8"><title>Kordwin 登录 · 页面加载失败</title>
+<style>
+body{font-family:"Microsoft YaHei UI","Segoe UI",sans-serif;background:#111214;color:#f2f3f5;margin:0;padding:48px;}
+.card{max-width:760px;margin:40px auto;background:#1b1d21;border:1px solid #33363c;border-radius:18px;padding:32px;}
+h1{font-size:26px;margin:0 0 14px;}
+p{font-size:15px;line-height:1.7;color:#c9cdd4;margin:8px 0;}
+.mode{display:inline-block;margin-top:10px;padding:4px 10px;border-radius:10px;background:#2a2d33;color:#ff9a9a;font-size:13px;}
+.actions{display:flex;gap:12px;margin-top:26px;}
+button{font-size:15px;padding:11px 22px;border-radius:22px;border:0;cursor:pointer;}
+#retry{background:#ff5c5c;color:#fff;} #close{background:#2a2d33;color:#e6e8eb;}
+.hint{font-size:12px;color:#8b9099;margin-top:18px;}
+</style></head><body><div class="card">
+<h1>登录页加载失败</h1>
+<p>页面加载失败，请检查设置→网络与代理是否可用。</p>
+<p>__DETAIL__</p>
+<p class="mode">代理模式：__MODE__（不显示地址与凭据）</p>
+<div class="actions">
+<button id="retry" onclick="doRetry()">重试</button>
+<button id="close" onclick="doClose()">关闭</button>
+</div>
+<p class="hint">按 F5 也可以重试；关闭后可在主窗口重新打开登录。</p>
+</div>
+<script>
+function doRetry(){ try{ if(window.ipc && window.ipc.postMessage){ window.ipc.postMessage('retry'); return; } }catch(e){} location.href='https://music.youtube.com/'; }
+function doClose(){ try{ if(window.ipc && window.ipc.postMessage){ window.ipc.postMessage('close'); return; } }catch(e){} window.close(); }
+document.addEventListener('keydown', function(e){ if(e.key==='F5'){ e.preventDefault(); doRetry(); } }, true);
+</script></body></html>"#
+    .to_string()
+    .replace("__DETAIL__", &safe_detail)
+    .replace("__MODE__", &safe_mode)
+}
+
+/// Initialization script injected into every login page: F5 triggers the same
+/// retry IPC action, and `target=_blank`/`window.open` links navigate in this
+/// same login window (Google sign-in popups otherwise have no visible effect).
+pub fn login_init_script() -> &'static str {
+    r#"(function(){
+try {
+  window.open = function(u){ if (u) { window.location.href = String(u); } return window; };
+  document.addEventListener('keydown', function(e){
+    if (e.key === 'F5') { e.preventDefault(); try { window.ipc && window.ipc.postMessage('retry'); } catch(_){} }
+  }, true);
+  document.addEventListener('click', function(e){
+    var a = e.target && e.target.closest ? e.target.closest('a[target="_blank"]') : null;
+    if (a && a.href) { e.preventDefault(); window.location.href = a.href; }
+  }, true);
+} catch (_) {}
+})();"#
+}
+
+/// Check whether the parent process is still alive (used as a fallback when
+/// Windows Job Objects are unavailable, and for direct helper tests).
+#[cfg(windows)]
+pub fn parent_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+    if pid == 0 {
+        return true;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let rc = WaitForSingleObject(h, 0);
+        CloseHandle(h);
+        rc == WAIT_TIMEOUT
+    }
+}
+
+#[cfg(not(windows))]
+pub fn parent_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[cfg(windows)]
+fn terminate_pid_tree(pid: u32) {
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+}
+
+/// Clean leftover login profiles and a stale helper PID file from a previous
+/// app/helper generation. Called on normal app startup and before spawning a
+/// new helper. The lock file itself is left for the OS/fs2 lock to manage.
+pub fn cleanup_orphan_login_state(data_dir: &Path) -> bool {
+    let mut cleaned = false;
+    let pid_file = data_dir.join("login-helper.pid");
+    if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+        if let Ok(pid) = raw.trim().parse::<u32>() {
+            if pid != std::process::id() {
+                #[cfg(windows)]
+                {
+                    if parent_alive(pid) {
+                        terminate_pid_tree(pid);
+                        log::info!("stale login helper terminated=true");
+                    }
+                }
+                let _ = std::fs::remove_file(&pid_file);
+                cleaned = true;
+            }
+        }
+    }
+    let profiles = data_dir.join("login-profiles");
+    if profiles.exists() {
+        for _ in 0..8 {
+            let _ = std::fs::remove_dir_all(&profiles);
+            if !profiles.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if profiles.exists() {
+            if let Ok(rd) = std::fs::read_dir(&profiles) {
+                for e in rd.flatten() {
+                    let _ = std::fs::remove_dir_all(e.path());
+                }
+            }
+        }
+        cleaned = true;
+    }
+    cleaned
+}
+
+/// Detect Chromium/WebView2 error pages (which may still report the target URL
+/// on NavigationCompleted). Uses ASCII markers plus common Chinese error text.
+pub fn probe_error_from_text(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    low.contains("err_")
+        || low.contains("http error")
+        || low.contains("this page isn")
+        || text.contains("网页无法访问")
+        || text.contains("无法访问此网站")
+        || text.contains("连接已中断")
+        || text.contains("页面加载失败")
+}
+
+const PROBE_JS: &str = "(function(){try{return ((document.body&&document.body.innerText)?document.body.innerText.slice(0,500):'')+' | '+(document.title||'');}catch(e){return 'probe-error '+String(e);}})()";
 
 /// Run the REAL login window (Google / YouTube Music sign-in) with an isolated
 /// fresh WebView profile and local relay proxy. On success the fresh jar is
@@ -326,14 +521,33 @@ pub fn run_login_window(store: Arc<dyn CookieStore>, opts: LoginOptions) -> Resu
     let page_state = Arc::new(Mutex::new(PageState::default()));
     let page_state_load = page_state.clone();
     let allow_local_fixture = opts.allow_local_fixture;
+    let start_url = opts.start_url.clone();
+    let proxy_mode_label = opts.proxy_mode_label.clone();
+    let parent_pid = opts.parent_pid;
+    let failure_grace = opts.failure_grace.max(Duration::from_millis(400));
+    let auto_retries_limit = opts.auto_retries;
+    let test_retry_after_error_ms = opts.test_retry_after_error_ms;
+    let (ipc_tx, ipc_rx) = std::sync::mpsc::channel::<String>();
+    let (probe_tx, probe_rx) = std::sync::mpsc::channel::<(u64, bool)>();
+    let mut probe_gen = 0u64;
+    let mut probe_error = false;
+    let mut probe_pending = false;
     let started_at = Instant::now();
+    let mut nav_started_at = started_at;
+    let proxy_host = proxy.ip().to_string();
+    let proxy_port = proxy.port().to_string();
 
     let builder = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_visible(opts.show_window)
         .with_proxy_config(ProxyConfig::Socks5(ProxyEndpoint {
-            host: proxy.ip().to_string(),
-            port: proxy.port().to_string(),
+            host: proxy_host.clone(),
+            port: proxy_port.clone(),
         }))
+        .with_initialization_script(login_init_script())
+        .with_ipc_handler(move |msg| {
+            let _ = ipc_tx.send(msg.body().clone());
+        })
+        .with_new_window_req_handler(|_url, _features| wry::NewWindowResponse::Deny)
         .with_on_page_load_handler(move |event, url| {
             let host = host_of_url(&url);
             let mut st = page_state_load.lock().unwrap();
@@ -365,7 +579,20 @@ pub fn run_login_window(store: Arc<dyn CookieStore>, opts: LoginOptions) -> Resu
                 }
             }
         })
-        .with_url(&opts.start_url);
+        .with_url(&start_url);
+
+    // Force every login page request (including loopback fixtures) through the
+    // explicit local SOCKS5 relay. Direct browser args keep the previous wry
+    // defaults while overriding any OS/system proxy settings.
+    #[cfg(windows)]
+    let builder = {
+        use wry::WebViewBuilderExtWindows;
+        builder.with_additional_browser_args(format!(
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+             --proxy-server=socks5://{proxy_host}:{proxy_port} \
+             --proxy-bypass-list=<-loopback>"
+        ))
+    };
 
     let webview = builder
         .build(&window)
@@ -379,21 +606,28 @@ pub fn run_login_window(store: Arc<dyn CookieStore>, opts: LoginOptions) -> Resu
     let cancel_at = opts
         .test_cancel_after_ms
         .map(|ms| started_at + Duration::from_millis(ms));
-    let mut next_poll = Instant::now() + Duration::from_millis(700);
+    let mut next_poll = Instant::now() + Duration::from_millis(600);
+    let mut next_housekeeping = Instant::now() + Duration::from_millis(150);
     let mut fresh_polls = 0u32;
     let mut exiting = false;
+    let mut error_shown = false;
+    let mut error_retry_at: Option<Instant> = None;
+    let mut auto_retries_left = auto_retries_limit;
     let outcome_loop = outcome.clone();
     let store_loop = store.clone();
     let _keep_context = web_context;
 
     event_loop.run_return(move |event, _, control_flow| {
         let now = Instant::now();
-        let mut next_wake = next_poll;
+        let mut next_wake = next_poll.min(next_housekeeping);
         if let Some(dl) = deadline {
             next_wake = next_wake.min(dl);
         }
         if let Some(ca) = cancel_at {
             next_wake = next_wake.min(ca);
+        }
+        if let Some(ra) = error_retry_at {
+            next_wake = next_wake.min(ra);
         }
         *control_flow = ControlFlow::WaitUntil(next_wake);
         #[cfg(target_os = "linux")]
@@ -411,25 +645,21 @@ pub fn run_login_window(store: Arc<dyn CookieStore>, opts: LoginOptions) -> Resu
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                // Manual close: save only if the fresh profile holds a complete
-                // auth cookie set and the real page had loaded.
-                let jar = harvest_cookies(&webview, allow_local_fixture);
-                let ready = page_state.lock().map(|s| s.ready).unwrap_or(false);
-                if is_fresh_login_ready(ready, &jar) {
-                    match save_fresh(store_loop.as_ref(), &jar) {
-                        Ok(count) => {
-                            log::info!("login window closed after fresh login; cookies saved count={count}");
-                            *outcome_loop.lock().unwrap() = LoginOutcome::Saved { cookie_count: count };
-                        }
-                        Err(e) => {
-                            log::warn!("login window save failed: {e:#}");
-                            *outcome_loop.lock().unwrap() = LoginOutcome::Cancelled;
-                        }
-                    }
+                // Never call WebView COM/cookie APIs inside the close handler:
+                // synchronous harvest here deadlocked the event loop and made
+                // X/Alt+F4 appear unresponsive. Saving only happens in the
+                // periodic poll path; closing immediately reports cancel/error.
+                log::info!(
+                    "login window close_requested immediate=true harvest=false error_page={} saved=false",
+                    error_shown
+                );
+                *outcome_loop.lock().unwrap() = if error_shown {
+                    LoginOutcome::LoadFailed(
+                        "登录页加载失败，请检查设置→网络与代理是否可用".into(),
+                    )
                 } else {
-                    log::info!("login window closed without fresh login; outcome=Cancelled saved=false");
-                    *outcome_loop.lock().unwrap() = LoginOutcome::Cancelled;
-                }
+                    LoginOutcome::Cancelled
+                };
                 exiting = true;
                 *control_flow = ControlFlow::Exit;
             }
@@ -453,70 +683,189 @@ pub fn run_login_window(store: Arc<dyn CookieStore>, opts: LoginOptions) -> Resu
                         return;
                     }
                 }
-                if now >= next_poll {
-                    next_poll = Instant::now() + Duration::from_secs(1);
-                    let (st_host, st_ever_ready) = page_state
-                        .lock()
-                        .map(|s| (s.last_host.clone(), s.ever_ready))
-                        .unwrap_or_default();
-                    if page_load_failed(
-                        now.duration_since(started_at),
-                        &st_host,
-                        st_ever_ready,
-                        allow_local_fixture,
-                    ) {
-                        log::warn!(
-                            "login page load_failed=true host={} elapsed_secs={} saved=false retry_hint=check_network_or_proxy",
-                            if st_host.is_empty() { "blank" } else { &st_host },
-                            now.duration_since(started_at).as_secs()
-                        );
-                        window.set_title("Kordwin 登录 · 页面加载失败，请检查网络或代理后关闭重试");
-                        *outcome_loop.lock().unwrap() = LoginOutcome::LoadFailed(
-                            "登录页加载失败，请检查网络或代理后重试".into(),
-                        );
-                        exiting = true;
-                        *control_flow = ControlFlow::Exit;
-                        return;
-                    }
-                    let jar = harvest_cookies(&webview, allow_local_fixture);
-                    let (ready, ready_long_enough) = page_state
-                        .lock()
-                        .map(|s| {
-                            (
-                                s.ready,
-                                s.ready_since
-                                    .map(|t| t.elapsed() >= Duration::from_millis(1200))
-                                    .unwrap_or(false),
-                            )
-                        })
-                        .unwrap_or((false, false));
-                    let fresh = is_fresh_login_ready(ready, &jar);
-                    log::info!(
-                        "login poll page_ready={} fresh_cookies={} complete_auth={} saved=false",
-                        ready,
-                        fresh,
-                        has_complete_youtube_auth(&jar)
-                    );
-                    if fresh {
-                        fresh_polls += 1;
-                        if fresh_polls >= 2 && ready_long_enough {
-                            match save_fresh(store_loop.as_ref(), &jar) {
-                                Ok(count) => {
-                                    log::info!(
-                                        "login window fresh login detected after page load; cookies saved count={count}"
-                                    );
-                                    *outcome_loop.lock().unwrap() =
-                                        LoginOutcome::Saved { cookie_count: count };
-                                }
-                                Err(e) => {
-                                    log::warn!("login window fresh save failed: {e:#}");
-                                }
-                            }
+                let mut request_retry = false;
+                while let Ok(msg) = ipc_rx.try_recv() {
+                    match msg.trim() {
+                        "retry" => {
+                            request_retry = true;
+                            log::info!("login error_page retry_requested=true source=ipc");
+                        }
+                        "close" => {
+                            log::info!("login error_page close_requested=true");
+                            *outcome_loop.lock().unwrap() = LoginOutcome::LoadFailed(
+                                "登录页加载失败，请检查设置→网络与代理是否可用".into(),
+                            );
                             exiting = true;
                             *control_flow = ControlFlow::Exit;
+                            return;
                         }
-                    } else {
-                        fresh_polls = 0;
+                        other => {
+                            log::debug!("login ipc message ignored len={}", other.len());
+                        }
+                    }
+                }
+                if error_shown {
+                    if let Some(ra) = error_retry_at {
+                        if now >= ra {
+                            request_retry = true;
+                            error_retry_at = None;
+                            log::info!("login error_page retry_requested=true source=test_auto");
+                        }
+                    }
+                }
+                if request_retry {
+                    log::info!(
+                        "login retry action=reload host={} was_error_page={} saved=false",
+                        host_of_url(&start_url),
+                        error_shown
+                    );
+                    if let Ok(mut st) = page_state.lock() {
+                        *st = PageState::default();
+                    }
+                    nav_started_at = Instant::now();
+                    error_shown = false;
+                    error_retry_at = None;
+                    fresh_polls = 0;
+                    auto_retries_left = auto_retries_limit;
+                    probe_gen += 1;
+                    probe_error = false;
+                    probe_pending = false;
+                    let _ = webview.load_url(&start_url);
+                    next_poll = Instant::now() + Duration::from_millis(500);
+                    next_housekeeping = Instant::now() + Duration::from_millis(150);
+                    window.set_title(&opts.title);
+                    return;
+                }
+                if now >= next_housekeeping {
+                    next_housekeeping = Instant::now() + Duration::from_millis(250);
+                    if let Some(pid) = parent_pid {
+                        if !parent_alive(pid) {
+                            log::warn!("login helper parent_gone=true saved=false");
+                            *outcome_loop.lock().unwrap() = LoginOutcome::ParentGone;
+                            exiting = true;
+                            *control_flow = ControlFlow::Exit;
+                            return;
+                        }
+                    }
+                }
+                if now >= next_poll {
+                    next_poll = Instant::now() + Duration::from_secs(1);
+                    if !error_shown {
+                        let (st_host, st_ever_ready) = page_state
+                            .lock()
+                            .map(|s| (s.last_host.clone(), s.ever_ready))
+                            .unwrap_or_default();
+                        if st_ever_ready && !probe_pending {
+                            probe_pending = true;
+                            let gen = probe_gen;
+                            let tx = probe_tx.clone();
+                            let _ = webview.evaluate_script_with_callback(
+                                PROBE_JS,
+                                move |res| {
+                                    let _ = tx.send((gen, probe_error_from_text(&res)));
+                                },
+                            );
+                        }
+                        while let Ok((gen, err)) = probe_rx.try_recv() {
+                            if gen == probe_gen {
+                                probe_pending = false;
+                                probe_error = err;
+                                log::info!("login page probe error={} saved=false", err);
+                            }
+                        }
+                        let host_failed = page_load_failed_with_grace(
+                            now.duration_since(nav_started_at),
+                            &st_host,
+                            st_ever_ready,
+                            allow_local_fixture,
+                            failure_grace,
+                        );
+                        let failed = host_failed
+                            || (probe_error
+                                && now.duration_since(nav_started_at) >= failure_grace);
+                        if failed {
+                            let host_shown = if st_host.is_empty() {
+                                "blank"
+                            } else {
+                                &st_host
+                            };
+                            if auto_retries_left > 0 {
+                                auto_retries_left -= 1;
+                                log::warn!(
+                                    "login page load failure auto_retry=true left={} host={} elapsed_secs={} saved=false",
+                                    auto_retries_left,
+                                    host_shown,
+                                    now.duration_since(nav_started_at).as_secs()
+                                );
+                                if let Ok(mut st) = page_state.lock() {
+                                    *st = PageState::default();
+                                }
+                                nav_started_at = Instant::now();
+                                probe_gen += 1;
+                                probe_error = false;
+                                probe_pending = false;
+                                let _ = webview.load_url(&start_url);
+                            } else {
+                                let detail = format!(
+                                    "未能加载 {}（可能是代理不可用、DNS 失败或网络变化）。",
+                                    host_of_url(&start_url)
+                                );
+                                let html = error_page_html(&proxy_mode_label, &detail);
+                                log::warn!(
+                                    "login error_page shown=true host={} elapsed_secs={} proxy_mode={} auto_retries=0 saved=false retry_hint=click_retry_or_f5",
+                                    host_shown,
+                                    now.duration_since(nav_started_at).as_secs(),
+                                    proxy_mode_label
+                                );
+                                let _ = webview.load_html(&html);
+                                error_shown = true;
+                                window.set_title("Kordwin 登录 · 页面加载失败，检查网络或代理后点重试");
+                                error_retry_at = test_retry_after_error_ms
+                                    .map(|ms| Instant::now() + Duration::from_millis(ms));
+                                next_poll = Instant::now() + Duration::from_millis(700);
+                            }
+                        } else {
+                            let jar = harvest_cookies(&webview, allow_local_fixture);
+                            let (ready, ready_long_enough) = page_state
+                                .lock()
+                                .map(|s| {
+                                    (
+                                        s.ready,
+                                        s.ready_since
+                                            .map(|t| t.elapsed() >= Duration::from_millis(1200))
+                                            .unwrap_or(false),
+                                    )
+                                })
+                                .unwrap_or((false, false));
+                            let fresh = is_fresh_login_ready(ready, &jar);
+                            log::info!(
+                                "login poll page_ready={} fresh_cookies={} complete_auth={} saved=false",
+                                ready,
+                                fresh,
+                                has_complete_youtube_auth(&jar)
+                            );
+                            if fresh {
+                                fresh_polls += 1;
+                                if fresh_polls >= 2 && ready_long_enough {
+                                    match save_fresh(store_loop.as_ref(), &jar) {
+                                        Ok(count) => {
+                                            log::info!(
+                                                "login window fresh login detected after page load; cookies saved count={count}"
+                                            );
+                                            *outcome_loop.lock().unwrap() =
+                                                LoginOutcome::Saved { cookie_count: count };
+                                        }
+                                        Err(e) => {
+                                            log::warn!("login window fresh save failed: {e:#}");
+                                        }
+                                    }
+                                    exiting = true;
+                                    *control_flow = ControlFlow::Exit;
+                                }
+                            } else {
+                                fresh_polls = 0;
+                            }
+                        }
                     }
                 }
             }
@@ -527,7 +876,6 @@ pub fn run_login_window(store: Arc<dyn CookieStore>, opts: LoginOptions) -> Resu
     let result = outcome.lock().unwrap().clone();
     Ok(result)
 }
-
 // ---------------------------------------------------------------------------
 // DEV-ONLY fixture login page (cfg(test) or feature `dev-fixtures`).
 // Release builds do not compile this module section at all.
@@ -775,5 +1123,81 @@ mod tests {
         assert!(!page_load_failed(later, "127.0.0.1", false, true));
         // Without fixture mode a loopback page is not a real login page.
         assert!(page_load_failed(later, "127.0.0.1", false, false));
+    }
+
+    #[test]
+    fn grace_override_controls_failure_detection_without_shortening_default() {
+        assert!(!page_load_failed_with_grace(
+            Duration::from_secs(5),
+            "",
+            false,
+            false,
+            Duration::from_secs(2)
+        ));
+        assert!(page_load_failed_with_grace(
+            Duration::from_secs(3),
+            "",
+            false,
+            false,
+            Duration::from_secs(2)
+        ));
+        assert!(!page_load_failed(Duration::from_secs(5), "", false, false));
+    }
+
+    #[test]
+    fn probe_detects_chromium_error_markers_but_not_normal_pages() {
+        assert!(probe_error_from_text(
+            "ERR_TUNNEL_CONNECTION_FAILED | 127.0.0.1"
+        ));
+        assert!(probe_error_from_text("网页无法访问 | 127.0.0.1"));
+        assert!(probe_error_from_text("HTTP ERROR 502 | kordwin"));
+        assert!(!probe_error_from_text("YouTube Music | Listen Now"));
+        assert!(!probe_error_from_text("fixture | Kordwin Login Fixture"));
+    }
+
+    #[test]
+    fn error_page_is_visible_safe_and_has_retry_close() {
+        let html = error_page_html("manual", "加载失败 <script>alert(1)</script>");
+        assert!(html.contains("登录页加载失败"));
+        assert!(html.contains("请检查设置→网络与代理是否可用"));
+        assert!(html.contains("代理模式：manual"));
+        assert!(html.contains("id=\"retry\""));
+        assert!(html.contains("id=\"close\""));
+        assert!(html.contains("postMessage('retry')"));
+        assert!(html.contains("F5"));
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(!html.contains("http://127.0.0.1"));
+    }
+
+    #[test]
+    fn init_script_handles_popup_links_and_f5() {
+        let js = login_init_script();
+        assert!(js.contains("a[target=\"_blank\"]"));
+        assert!(js.contains("window.open"));
+        assert!(js.contains("F5"));
+        assert!(js.contains("postMessage('retry')"));
+    }
+
+    #[test]
+    fn orphan_cleanup_removes_stale_profile_and_pid_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "kordwin-orphan-clean-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let profile = dir.join("login-profiles").join("profile-old");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join("stale"), b"x").unwrap();
+        std::fs::write(dir.join("login-helper.pid"), b"999999\n").unwrap();
+        assert!(cleanup_orphan_login_state(&dir));
+        assert!(!dir.join("login-profiles").exists());
+        assert!(!dir.join("login-helper.pid").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parent_probe_detects_current_and_missing_pid() {
+        assert!(parent_alive(std::process::id()));
+        assert!(!parent_alive(u32::MAX - 1));
     }
 }

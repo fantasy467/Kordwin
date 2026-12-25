@@ -140,10 +140,149 @@ async fn handle_socks5(mut client: TcpStream) -> Result<()> {
     Ok(())
 }
 
+/// Relay running on its own dedicated multi-thread Tokio runtime/thread.
+///
+/// The login helper blocks its calling thread in the tao event loop, so the
+/// relay must never share a current-thread runtime with it: tasks spawned on
+/// that runtime would never be polled while the event loop runs.
+pub struct RelayThread {
+    addr: SocketAddr,
+    mode: &'static str,
+    stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    join: Option<std::thread::JoinHandle<Result<usize>>>,
+}
+
+impl RelayThread {
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+    pub fn mode(&self) -> &'static str {
+        self.mode
+    }
+    /// Stop accepting and wait for the runtime thread to report total served.
+    pub fn stop(mut self) -> usize {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        self.join
+            .take()
+            .and_then(|j| j.join().ok())
+            .and_then(|r| r.ok())
+            .unwrap_or(0)
+    }
+}
+
+impl Drop for RelayThread {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+/// Start the relay on a dedicated OS thread with a multi-thread runtime.
+/// Returns only after the listener is bound and ready to accept.
+pub fn start_on_thread(
+    upstream: Option<kordwin_proxy::relay::UpstreamProxy>,
+) -> Result<RelayThread> {
+    let (start_tx, start_rx) =
+        std::sync::mpsc::channel::<std::result::Result<(SocketAddr, &'static str), String>>();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let join = std::thread::Builder::new()
+        .name("kordwin-login-relay".into())
+        .spawn(move || -> Result<usize> {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()?;
+            rt.block_on(async move {
+                let rel = match start(upstream).await {
+                    Ok(rel) => rel,
+                    Err(e) => {
+                        let _ = start_tx.send(Err(format!("{e:#}")));
+                        return Err(e);
+                    }
+                };
+                let _ = start_tx.send(Ok((rel.addr(), rel.mode())));
+                let _ = stop_rx.await;
+                let served = rel.served();
+                drop(rel);
+                Ok(served)
+            })
+        })
+        .context("spawn login relay thread")?;
+    match start_rx.recv() {
+        Ok(Ok((addr, mode))) => Ok(RelayThread {
+            addr,
+            mode,
+            stop_tx: Some(stop_tx),
+            join: Some(join),
+        }),
+        Ok(Err(msg)) => {
+            let _ = join.join();
+            Err(anyhow!("start login relay: {msg}"))
+        }
+        Err(_) => {
+            let _ = join.join();
+            Err(anyhow!("login relay thread exited before ready"))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn relay_thread_serves_while_calling_thread_is_blocked() {
+        // Regression: the login helper calls the blocking tao event loop right
+        // after starting the relay. If the relay shared a current-thread
+        // runtime with that thread, it would never accept connections.
+        let echo = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let echo_addr = echo.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut s in echo.incoming().flatten() {
+                let mut buf = [0u8; 8];
+                if let Ok(n) = std::io::Read::read(&mut s, &mut buf) {
+                    let _ = std::io::Write::write_all(&mut s, &buf[..n]);
+                }
+            }
+        });
+        let relay = start_on_thread(None).unwrap();
+        let addr = relay.addr();
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let ok = rt.block_on(async move {
+                let mut c = TcpStream::connect(addr).await.ok()?;
+                c.write_all(&[5, 1, 0]).await.ok()?;
+                let mut rep = [0u8; 2];
+                c.read_exact(&mut rep).await.ok()?;
+                let port = echo_addr.port().to_be_bytes();
+                c.write_all(&[5, 1, 0, 1, 127, 0, 0, 1, port[0], port[1]])
+                    .await
+                    .ok()?;
+                let mut reply = [0u8; 10];
+                c.read_exact(&mut reply).await.ok()?;
+                c.write_all(b"ping").await.ok()?;
+                let mut buf = [0u8; 4];
+                c.read_exact(&mut buf).await.ok()?;
+                Some(buf == *b"ping")
+            });
+            let _ = tx.send(ok.unwrap_or(false));
+        });
+        // Mimic the blocked tao event-loop thread: no polling/yield here.
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false));
+        assert_eq!(relay.mode(), "direct_loopback");
+        assert!(relay.stop() >= 1);
+    }
 
     #[tokio::test]
     async fn direct_relay_tunnels_socks5_connect() {

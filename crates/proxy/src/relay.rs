@@ -354,3 +354,49 @@ async fn http_connect(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+    use crate::config::{AuthRef, ProxyConfig, ProxyMode};
+
+    struct MapCreds;
+    impl CredStore for MapCreds {
+        fn set(&self, _target: &str, _secret: &str) -> Result<()> {
+            Ok(())
+        }
+        fn get(&self, target: &str) -> Result<Option<String>> {
+            if target == "Kordwin/proxy" {
+                Ok(Some(
+                    serde_json::json!({"username":"creduser","password":"credpass"}).to_string(),
+                ))
+            } else {
+                Ok(None)
+            }
+        }
+        fn delete(&self, _target: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn manual_proxy_loads_credentials_from_credstore_without_url_userinfo() {
+        let cfg = ProxyConfig {
+            mode: ProxyMode::Manual,
+            url: Some("http://127.0.0.1:18080".into()),
+            auth: Some(AuthRef {
+                kind: "credstore".into(),
+                target: "Kordwin/proxy".into(),
+            }),
+            ..Default::default()
+        };
+        let up = UpstreamProxy::resolve(&cfg, &MapCreds, &SystemProxySnapshot::default())
+            .unwrap()
+            .expect("manual upstream");
+        assert_eq!(up.scheme, "http");
+        assert_eq!(up.host, "127.0.0.1");
+        assert_eq!(up.port, 18080);
+        assert_eq!(up.username.as_deref(), Some("creduser"));
+        assert_eq!(up.password.as_deref(), Some("credpass"));
+    }
+}

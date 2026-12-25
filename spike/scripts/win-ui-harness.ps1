@@ -18,6 +18,19 @@ public class WinShot {
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern IntPtr GetConsoleWindow();
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+    public static IntPtr FindWindowByPid(int pid) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((h, l) => {
+            uint p; GetWindowThreadProcessId(h, out p);
+            if (p == (uint)pid && IsWindowVisible(h)) { found = h; return false; }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
 }
 "@
 }
@@ -163,6 +176,23 @@ function Measure-ColdStart {
         $lines += "cold_start_summary method=process_create_to_MainWindowHandle visible_runs=0 median_ms=BLOCKED"
     }
     $lines | Tee-Object -FilePath $LogPath
+}
+
+function Save-WindowScreenshot {
+    param([Parameter(Mandatory=$true)][IntPtr]$Handle,[Parameter(Mandatory=$true)][string]$Path)
+    if ($Handle -eq [IntPtr]::Zero) { return $null }
+    $rect = New-Object -TypeName "WinShot+RECT"
+    [WinShot]::GetWindowRect($Handle, [ref]$rect) | Out-Null
+    $w = $rect.Right - $rect.Left; $ht = $rect.Bottom - $rect.Top
+    if ($w -lt 10 -or $ht -lt 10) { return $null }
+    $bmp = New-Object System.Drawing.Bitmap $w, $ht
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $hdc = $g.GetHdc()
+    $ok = [WinShot]::PrintWindow($Handle, $hdc, 2)
+    $g.ReleaseHdc($hdc); $g.Dispose()
+    $bmp.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
+    $m = Get-ImageMetrics $Path
+    return [PSCustomObject]@{ Ok=$ok; Width=$m.Width; Height=$m.Height; Mean=$m.Mean; NonBlackPct=$m.NonBlackPct; Distinct=$m.Distinct }
 }
 
 function Capture-AppScreenshot {

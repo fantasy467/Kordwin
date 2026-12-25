@@ -5,7 +5,6 @@ use anyhow::{anyhow, Context, Result};
 use kordwin_core::cred::CredStore;
 use kordwin_proxy::config::ProxyConfigDoc;
 use kordwin_proxy::relay::UpstreamProxy;
-use kordwin_proxy::system_proxy::SystemProxySnapshot;
 use kordwin_ytm_auth::CookieStore;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::path::Path;
@@ -82,7 +81,7 @@ fn read_proxy_raw(db: &Path) -> Result<Option<String>> {
 /// Resolve upstream from proxy.config + credentials (never prints the proxy URL).
 pub fn resolve_upstream(data_dir: &Path, doc: &ProxyConfigDoc) -> Result<Option<UpstreamProxy>> {
     let creds = SpikeCreds::new(data_dir);
-    let system = SystemProxySnapshot::from_env();
+    let system = kordwin_platform_win::system_proxy_snapshot();
     UpstreamProxy::resolve(&doc.proxy, &creds, &system)
 }
 

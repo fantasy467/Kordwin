@@ -64,6 +64,7 @@ struct Args {
     page: usize,
     login_helper: bool,
     login_helper_test: bool,
+    parent_pid: Option<u32>,
     motion_smoke: bool,
     persist_mode: Option<String>,
     proxy_smoke: bool,
@@ -94,6 +95,7 @@ fn parse_args() -> Args {
         page: 0,
         login_helper: false,
         login_helper_test: false,
+        parent_pid: None,
         motion_smoke: false,
         persist_mode: None,
         proxy_smoke: false,
@@ -152,6 +154,10 @@ fn parse_args() -> Args {
                 a.persist_mode = raw.get(i).cloned();
             }
             "--login-helper" => a.login_helper = true,
+            "--parent-pid" => {
+                i += 1;
+                a.parent_pid = raw.get(i).and_then(|s| s.parse::<u32>().ok());
+            }
             "--login-helper-test" => {
                 a.login_helper = true;
                 a.login_helper_test = true;
@@ -623,9 +629,11 @@ impl App {
             let cover_cache_mem = this.cover_cache.clone();
             window.on_window_should_close(cx, move |window, cx| {
                 if allow_exit.load(Ordering::SeqCst) {
+                    svc_mem.terminate_login_helper("应用退出，登录已取消", "cancelled");
                     return true;
                 }
                 if close_to_tray.load(Ordering::SeqCst) {
+                    svc_mem.terminate_login_helper("主窗口已隐藏到托盘，登录已取消", "cancelled");
                     window.hide_window();
                     svc_mem.trim_transient_caches();
                     cover_cache_mem.update(cx, |cache, cx| cache.clear(window, cx));
@@ -681,6 +689,7 @@ impl App {
                     log::info!("KORDWIN_TRAY_SMOKE hidden=true visible={visible} alive=true single_instance_lock=true");
                     eprintln!("KORDWIN_TRAY_SMOKE hidden=true visible={visible} alive=true");
                     app.allow_exit.store(true, Ordering::SeqCst);
+                    app.svc.terminate_login_helper("应用退出，登录已取消", "cancelled");
                     eprintln!("KORDWIN_TRAY_SMOKE quit_requested=true exit=0");
                     cx.quit();
                 });
@@ -836,6 +845,10 @@ impl App {
                                     }
                                     changed = true;
                                 } else if matches!(t, TrayAction::Quit) {
+                                    app.svc.terminate_login_helper(
+                                        "应用退出，登录已取消",
+                                        "cancelled",
+                                    );
                                     cx.quit();
                                 }
                             }
@@ -5527,10 +5540,29 @@ fn run_diag_smoke(data_dir: &std::path::Path) {
     }
 }
 
-fn run_login_helper(test_mode: bool) -> i32 {
+fn run_login_helper(test_mode: bool, parent_pid: Option<u32>) -> i32 {
     #[cfg(windows)]
     {
         let data_dir = kordwin_core::paths::data_dir();
+        // Only one login window per data dir: a lock file held for the helper's
+        // lifetime prevents stacked windows when the app or user retries.
+        let _helper_lock =
+            match kordwin_core::instance::acquire_named(&data_dir, "login-helper.lock") {
+                Ok(Some(lock)) => lock,
+                Ok(None) => {
+                    log::warn!("login helper duplicate=true saved=false");
+                    println!("LOGIN_HELPER_DONE duplicate=true saved=false code=7");
+                    return 7;
+                }
+                Err(e) => {
+                    let safe = services::redact_user_paths(&format!("{e:#}"));
+                    log::warn!("login helper lock failed: {safe}");
+                    return 4;
+                }
+            };
+        let pid_file = data_dir.join("login-helper.pid");
+        let own_pid = std::process::id().to_string();
+        let _ = std::fs::write(&pid_file, &own_pid);
         let profile_dir = kordwin_ytm_auth::login_window::fresh_login_profile_dir(&data_dir);
         let start_url = if test_mode {
             std::env::var("KORDWIN_LOGIN_TEST_URL")
@@ -5559,31 +5591,98 @@ fn run_login_helper(test_mode: bool) -> i32 {
         } else {
             None
         };
+        let failure_grace = if test_mode {
+            std::env::var("KORDWIN_LOGIN_TEST_LOAD_FAIL_SECS")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .map(std::time::Duration::from_secs)
+                .unwrap_or(std::time::Duration::from_secs(15))
+        } else {
+            std::time::Duration::from_secs(10)
+        };
+        let auto_retries = if test_mode {
+            std::env::var("KORDWIN_LOGIN_TEST_AUTO_RETRIES")
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(2)
+        } else {
+            1
+        };
+        let test_retry_after_error_ms = if test_mode {
+            std::env::var("KORDWIN_LOGIN_TEST_RETRY_AFTER_ERROR_MS")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+        } else {
+            None
+        };
+
+        let doc = audio_config::read_proxy_doc(&data_dir);
+        let proxy_mode_label = match doc.proxy.mode {
+            kordwin_proxy::config::ProxyMode::Direct => "direct",
+            kordwin_proxy::config::ProxyMode::System => "system",
+            kordwin_proxy::config::ProxyMode::Manual => "manual",
+        }
+        .to_string();
+        let upstream = match audio_config::resolve_upstream(&data_dir, &doc) {
+            Ok(u) => u,
+            Err(e) => {
+                let safe = services::redact_user_paths(&format!("{e:#}"));
+                log::warn!(
+                    "login helper relay_start=false proxy_mode={proxy_mode_label} error={safe}"
+                );
+                eprintln!("LOGIN_HELPER_ERROR {safe}");
+                let _ = std::fs::remove_file(&pid_file);
+                return 4;
+            }
+        };
+        // Dedicated relay thread/runtime: never share a current-thread runtime
+        // with the blocking tao event loop below (P9-R6 relay deadlock fix).
+        let relay = match relay::start_on_thread(upstream) {
+            Ok(r) => r,
+            Err(e) => {
+                let safe = services::redact_user_paths(&format!("{e:#}"));
+                log::warn!(
+                    "login helper relay_start=false proxy_mode={proxy_mode_label} error={safe}"
+                );
+                eprintln!("LOGIN_HELPER_ERROR {safe}");
+                let _ = std::fs::remove_file(&pid_file);
+                return 4;
+            }
+        };
+        let relay_mode = relay.mode().to_string();
+        let relay_addr = relay.addr();
+        let relay_started = std::time::Instant::now();
+        log::info!(
+            "login helper relay_started=true relay_mode={relay_mode} proxy_mode={proxy_mode_label} loopback=true"
+        );
         let res: anyhow::Result<kordwin_ytm_auth::login_window::LoginOutcome> = (|| {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            rt.block_on(async {
-                let doc = audio_config::read_proxy_doc(&data_dir);
-                let upstream = audio_config::resolve_upstream(&data_dir, &doc)?;
-                let rel = relay::start(upstream).await?;
-                let store: std::sync::Arc<dyn kordwin_ytm_auth::CookieStore> =
-                    std::sync::Arc::from(kordwin_ytm_auth::default_store(&data_dir)?);
-                let opts = kordwin_ytm_auth::login_window::LoginOptions {
-                    title: "Kordwin 登录".into(),
-                    start_url,
-                    profile_dir: profile_dir.clone(),
-                    proxy_addr: Some(rel.addr()),
-                    auto_close_secs,
-                    // Show the window in test mode too so WebView2 never suspends
-                    // navigation/rendering for a hidden controller in CI.
-                    show_window: true,
-                    allow_local_fixture,
-                    test_cancel_after_ms,
-                };
-                kordwin_ytm_auth::login_window::run_login_window(store, opts)
-            })
+            let store: std::sync::Arc<dyn kordwin_ytm_auth::CookieStore> =
+                std::sync::Arc::from(kordwin_ytm_auth::default_store(&data_dir)?);
+            let opts = kordwin_ytm_auth::login_window::LoginOptions {
+                title: "Kordwin 登录".into(),
+                start_url,
+                profile_dir: profile_dir.clone(),
+                proxy_addr: Some(relay_addr),
+                auto_close_secs,
+                // Show the window in test mode too so WebView2 never suspends
+                // navigation/rendering for a hidden controller in CI.
+                show_window: true,
+                allow_local_fixture,
+                test_cancel_after_ms,
+                proxy_mode_label: proxy_mode_label.clone(),
+                parent_pid,
+                failure_grace,
+                auto_retries,
+                test_retry_after_error_ms,
+            };
+            kordwin_ytm_auth::login_window::run_login_window(store, opts)
         })();
+        let relay_served = relay.stop();
+        log::info!(
+            "login helper relay_stopped=true relay_mode={relay_mode} relay_served={relay_served} relay_uptime_ms={}",
+            relay_started.elapsed().as_millis()
+        );
+
         // Always remove the isolated temporary profile (success, cancel, timeout, error).
         // WebView2 child processes may take a moment to release file handles.
         let mut cleaned = false;
@@ -5612,6 +5711,9 @@ fn run_login_helper(test_mode: bool) -> i32 {
                 std::thread::sleep(Duration::from_millis(150));
             }
         }
+        if std::fs::read_to_string(&pid_file).ok().as_deref() == Some(own_pid.as_str()) {
+            let _ = std::fs::remove_file(&pid_file);
+        }
         match res {
             Ok(outcome) => {
                 let code = match &outcome {
@@ -5620,6 +5722,7 @@ fn run_login_helper(test_mode: bool) -> i32 {
                     kordwin_ytm_auth::login_window::LoginOutcome::TimedOut => 3,
                     kordwin_ytm_auth::login_window::LoginOutcome::Unavailable(_) => 4,
                     kordwin_ytm_auth::login_window::LoginOutcome::LoadFailed(_) => 5,
+                    kordwin_ytm_auth::login_window::LoginOutcome::ParentGone => 6,
                 };
                 let saved = matches!(
                     &outcome,
@@ -5628,36 +5731,41 @@ fn run_login_helper(test_mode: bool) -> i32 {
                 match &outcome {
                     kordwin_ytm_auth::login_window::LoginOutcome::Saved { cookie_count } => {
                         log::info!(
-                            "login helper outcome=saved cookie_count={cookie_count} test_mode={test_mode} fresh_profile=true profile_cleaned={cleaned} saved=true"
+                            "login helper outcome=saved cookie_count={cookie_count} test_mode={test_mode} fresh_profile=true profile_cleaned={cleaned} saved=true proxy_mode={proxy_mode_label} relay_mode={relay_mode} relay_served={relay_served}"
                         );
                     }
                     other => {
                         log::info!(
-                            "login helper outcome={other:?} test_mode={test_mode} fresh_profile=true profile_cleaned={cleaned} saved=false"
+                            "login helper outcome={other:?} test_mode={test_mode} fresh_profile=true profile_cleaned={cleaned} saved=false proxy_mode={proxy_mode_label} relay_mode={relay_mode} relay_served={relay_served}"
                         );
                     }
                 }
                 println!(
-                    "LOGIN_HELPER_DONE test_mode={test_mode} outcome={outcome:?} fresh_profile=true profile_cleaned={cleaned} saved={saved} code={code}"
+                    "LOGIN_HELPER_DONE test_mode={test_mode} outcome={outcome:?} fresh_profile=true profile_cleaned={cleaned} saved={saved} proxy_mode={proxy_mode_label} relay_mode={relay_mode} relay_served={relay_served} code={code}"
                 );
                 code
             }
             Err(e) => {
                 let safe = services::redact_user_paths(&format!("{e:#}"));
                 let safe: String = safe.chars().take(240).collect();
-                log::warn!("login helper failed saved=false error={safe}");
+                log::warn!(
+                    "login helper failed saved=false error={safe} proxy_mode={proxy_mode_label} relay_mode={relay_mode} relay_served={relay_served}"
+                );
                 eprintln!("LOGIN_HELPER_ERROR {safe}");
+                println!(
+                    "LOGIN_HELPER_DONE test_mode={test_mode} outcome=Error fresh_profile=true profile_cleaned={cleaned} saved=false proxy_mode={proxy_mode_label} relay_mode={relay_mode} relay_served={relay_served} code=4"
+                );
                 4
             }
         }
     }
     #[cfg(not(windows))]
     {
+        let _ = (test_mode, parent_pid);
         eprintln!("LOGIN_HELPER_UNAVAILABLE non-windows");
         4
     }
 }
-
 fn svc_vol_initial(svc: &Services) -> f32 {
     svc.store
         .get("volume")
@@ -6293,7 +6401,7 @@ fn main() {
     let _ = std::fs::create_dir_all(&data_dir);
     let _ = kordwin_core::logging::init_gpui(&data_dir);
     if args.login_helper {
-        let code = run_login_helper(args.login_helper_test);
+        let code = run_login_helper(args.login_helper_test, args.parent_pid);
         std::process::exit(code);
     }
     if let Some(mode) = args.persist_mode.as_deref() {
@@ -6342,6 +6450,12 @@ fn main() {
         #[cfg(not(windows))]
         log::info!("second instance detected; exiting");
         return;
+    }
+    #[cfg(windows)]
+    {
+        // Clean login profiles (and any stale helper PID) left by an older
+        // generation before this instance starts accepting login requests.
+        let _ = kordwin_ytm_auth::login_window::cleanup_orphan_login_state(&data_dir);
     }
     log_mem("startup");
     let ui_font_res = fonts::read_system_ui_font_resolution();

@@ -122,10 +122,75 @@ pub struct Services {
     session: Mutex<SessionRuntime>,
     session_epoch: AtomicU64,
     cover_dir: PathBuf,
-    pub login_helper_child: Mutex<Option<std::process::Child>>,
+    login_helper_job: Mutex<Option<isize>>,
+    login_helper_pid: Mutex<Option<u32>>,
     last_validation: Mutex<ValidationRecord>,
     ui_context: Mutex<UiContext>,
     client_base_url: Option<String>,
+}
+
+#[cfg(windows)]
+fn create_kill_on_close_job() -> Option<isize> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return None;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const core::ffi::c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok == 0 {
+            CloseHandle(job);
+            return None;
+        }
+        Some(job as isize)
+    }
+}
+
+#[cfg(windows)]
+fn assign_child_to_job(job: isize, child: &std::process::Child) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+    unsafe { AssignProcessToJobObject(job as HANDLE, child.as_raw_handle() as HANDLE) != 0 }
+}
+
+#[cfg(windows)]
+fn close_job_handle(job: isize) {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    unsafe {
+        CloseHandle(job as HANDLE);
+    }
+}
+
+#[cfg(windows)]
+fn terminate_job_tree(job: isize) {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+    unsafe {
+        TerminateJobObject(job as HANDLE, 1);
+        close_job_handle(job);
+    }
+}
+
+#[cfg(windows)]
+fn terminate_pid_fallback(pid: u32) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
 }
 
 fn friendly(err: impl std::fmt::Display) -> String {
@@ -191,7 +256,7 @@ impl Services {
             Egress::build(
                 proxy_doc.proxy.clone(),
                 &*creds,
-                SystemProxySnapshot::from_env(),
+                kordwin_platform_win::system_proxy_snapshot(),
                 1,
             )
             .unwrap_or_else(|_| {
@@ -257,7 +322,8 @@ impl Services {
             session: Mutex::new(session_runtime),
             session_epoch: AtomicU64::new(0),
             cover_dir,
-            login_helper_child: Mutex::new(None),
+            login_helper_job: Mutex::new(None),
+            login_helper_pid: Mutex::new(None),
             last_validation: Mutex::new(ValidationRecord {
                 outcome: "not_attempted".into(),
                 context: "none".into(),
@@ -299,7 +365,7 @@ impl Services {
         let egress = Arc::new(Egress::build(
             doc.proxy.clone(),
             &*creds,
-            SystemProxySnapshot::from_env(),
+            kordwin_platform_win::system_proxy_snapshot(),
             2,
         )?);
         let mut client = YtmClient::new(
@@ -589,6 +655,42 @@ impl Services {
         Ok(())
     }
 
+    /// Explicitly terminate the active login helper (tray quit, close-to-tray,
+    /// app exit) and invalidate its waiter so it cannot overwrite state later.
+    pub fn terminate_login_helper(&self, message: &str, label: &str) -> bool {
+        let busy = self.session.lock().map(|r| r.busy).unwrap_or(false);
+        if !busy {
+            return false;
+        }
+        self.session_epoch.fetch_add(1, Ordering::SeqCst);
+        #[cfg(windows)]
+        {
+            let job = self.login_helper_job.lock().unwrap().take();
+            if let Some(j) = job {
+                terminate_job_tree(j);
+            }
+            let pid = self.login_helper_pid.lock().unwrap().take();
+            if job.is_none() {
+                if let Some(pid) = pid {
+                    terminate_pid_fallback(pid);
+                }
+            }
+        }
+        self.restore_after_aborted_login(message, label);
+        log::info!("login helper terminated_explicit=true reason={label}");
+        true
+    }
+
+    #[cfg(windows)]
+    fn close_login_helper_job(&self) {
+        let job = self.login_helper_job.lock().unwrap().take();
+        if let Some(j) = job {
+            close_job_handle(j);
+            log::info!("login helper job_closed=true");
+        }
+        self.login_helper_pid.lock().unwrap().take();
+    }
+
     pub fn start_login_helper(self: &Arc<Self>) -> Result<()> {
         {
             let mut rt = self.session.lock().unwrap();
@@ -600,6 +702,12 @@ impl Services {
             rt.status = SessionStatus::LoggingIn;
             rt.error = Some("已打开登录窗口，完成登录后关闭窗口即可。".into());
         }
+        // Sweep stale helper/profile state from an older generation before
+        // spawning; an in-process active helper is already refused above.
+        #[cfg(windows)]
+        {
+            let _ = kordwin_ytm_auth::login_window::cleanup_orphan_login_state(&self.data_dir);
+        }
         let epoch = self.session_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         let exe = match std::env::current_exe() {
             Ok(e) => e,
@@ -610,6 +718,8 @@ impl Services {
         };
         let mut child = match std::process::Command::new(exe)
             .arg("--login-helper")
+            .arg("--parent-pid")
+            .arg(std::process::id().to_string())
             .env("KORDWIN_DATA_DIR", &self.data_dir)
             .spawn()
         {
@@ -623,11 +733,26 @@ impl Services {
             }
         };
         let pid = child.id();
+        #[cfg(windows)]
+        {
+            if let Some(job) = create_kill_on_close_job() {
+                if assign_child_to_job(job, &child) {
+                    *self.login_helper_job.lock().unwrap() = Some(job);
+                    log::info!("login helper job_assigned=true kill_on_job_close=true");
+                } else {
+                    close_job_handle(job);
+                    log::warn!("login helper job_assign=false fallback=parent_pid_watch");
+                }
+            }
+            *self.login_helper_pid.lock().unwrap() = Some(pid);
+        }
         log::info!("login helper started pid={pid}");
         let svc = self.clone();
         let profiles_root = self.data_dir.join("login-profiles");
         std::thread::spawn(move || {
             let status = child.wait();
+            #[cfg(windows)]
+            svc.close_login_helper_job();
             let code = status.ok().and_then(|s| s.code()).unwrap_or(4);
             // Sweep any temporary profiles left behind by the exited helper/WebView2.
             for _ in 0..10 {
@@ -655,8 +780,14 @@ impl Services {
             let (msg, label) = match code {
                 2 => ("登录已取消，未保存新的登录状态", "cancelled"),
                 3 => ("登录超时，请重新尝试登录", "timeout"),
-                5 => ("登录页加载失败，请检查网络或代理后重试", "load_failed"),
-                _ => ("无法完成登录，请检查网络或代理后重试", "helper_error"),
+                5 => (
+                    "登录页加载失败，请检查设置→网络与代理是否可用",
+                    "load_failed",
+                ),
+                6 => ("登录窗口已关闭，请重试", "cancelled"),
+                7 => ("已有登录窗口正在运行，请先关闭后重试", "helper_duplicate"),
+                101 => ("登录组件异常退出，请重试", "helper_crashed"),
+                _ => ("登录组件异常退出，请重试", "helper_crashed"),
             };
             self.restore_after_aborted_login(msg, label);
             return;
@@ -1647,6 +1778,38 @@ mod session_tests_p9r4 {
         assert!(!svc.is_logged_in());
         assert!(!svc.active_session().is_usable());
         assert!(svc.login_message().unwrap().contains("取消"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn helper_crash_and_duplicate_exit_never_stick_logging_in() {
+        let dir = temp_dir("crash");
+        let svc = Services::new_with_bootstrap(dir.clone(), false).unwrap();
+        for (code, needle) in [(101, "异常退出"), (7, "已有登录窗口"), (6, "已关闭")] {
+            svc.session_epoch.fetch_add(1, Ordering::SeqCst);
+            {
+                let mut rt = svc.session.lock().unwrap();
+                rt.status = SessionStatus::LoggingIn;
+                rt.pre_login = Some((SessionStatus::Anonymous, SessionInfo::default()));
+                rt.busy = true;
+            }
+            let epoch = svc.session_epoch.load(Ordering::SeqCst);
+            svc.complete_login_helper(code, epoch);
+            assert_eq!(svc.session_status(), SessionStatus::Anonymous);
+            assert!(!svc.is_logging_in());
+            assert!(!svc.session.lock().unwrap().busy);
+            let msg = svc.login_message().unwrap_or_default();
+            assert!(msg.contains(needle), "code={code} msg={msg}");
+        }
+        {
+            let mut rt = svc.session.lock().unwrap();
+            rt.status = SessionStatus::LoggingIn;
+            rt.pre_login = Some((SessionStatus::Anonymous, SessionInfo::default()));
+            rt.busy = true;
+        }
+        assert!(svc.terminate_login_helper("登录已取消", "cancelled"));
+        assert!(!svc.session.lock().unwrap().busy);
+        assert_eq!(svc.session_status(), SessionStatus::Anonymous);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

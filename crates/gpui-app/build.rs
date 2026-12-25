@@ -71,8 +71,7 @@ fn compile_windows_resources(root: &Path) {
         .status()
         .expect("failed to run rc.exe");
     assert!(status.success(), "rc.exe failed embedding {rc_file:?}");
+    // Icons only: the Rust MSVC link step already embeds a default manifest; adding
+    // /MANIFESTINPUT here produced duplicate MANIFEST/1 resources (CVT1100).
     println!("cargo:rustc-link-arg={}", out.display());
-    let manifest = root.join("packaging/windows/kordwin.manifest");
-    println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
-    println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", manifest.display());
 }

@@ -1,3 +1,3 @@
-// Kordwin Windows resources: application icon, tray icon + DPI-aware manifest.
+// Kordwin Windows resources: application icon + tray icon (manifest embedded by Rust linker).
 101 ICON "kordwin.ico"
 102 ICON "kordwin-tray.ico"

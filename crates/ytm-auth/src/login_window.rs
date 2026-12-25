@@ -750,9 +750,16 @@ pub fn run_login_window(store: Arc<dyn CookieStore>, opts: LoginOptions) -> Resu
         ))
     };
 
+    // Skip wry's synchronous controller.MoveFocus during build: when the
+    // previous helper window is still tearing down, that COM call can stall
+    // the builder after navigation and prevent the event loop from starting.
+    // Clicking the page focuses WebView2 naturally.
+    let builder = builder.with_focused(false);
+    log::info!("login window webview_build_start=true");
     let webview = builder
         .build(&window)
         .map_err(|e| anyhow!("webview build failed: {e}"))?;
+    log::info!("login window webview_build_done=true");
 
     let deadline = if opts.auto_close_secs > 0 {
         Some(started_at + Duration::from_secs(opts.auto_close_secs))
@@ -769,6 +776,7 @@ pub fn run_login_window(store: Arc<dyn CookieStore>, opts: LoginOptions) -> Resu
     let mut error_shown = false;
     let mut error_retry_at: Option<Instant> = None;
     let mut auto_retries_left = auto_retries_limit;
+    let mut event_loop_seen = false;
     let outcome_loop = outcome.clone();
     let store_loop = store.clone();
     let _keep_context = web_context;
@@ -782,6 +790,10 @@ pub fn run_login_window(store: Arc<dyn CookieStore>, opts: LoginOptions) -> Resu
     let mut cached_jar = CookieJar::new();
 
     event_loop.run_return(move |event, _, control_flow| {
+        if !event_loop_seen {
+            event_loop_seen = true;
+            log::info!("login window event_loop_started=true");
+        }
         let now = Instant::now();
         let mut next_wake = next_poll.min(next_housekeeping);
         if let Some(dl) = deadline {

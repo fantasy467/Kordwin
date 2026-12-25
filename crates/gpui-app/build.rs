@@ -72,4 +72,7 @@ fn compile_windows_resources(root: &Path) {
         .expect("failed to run rc.exe");
     assert!(status.success(), "rc.exe failed embedding {rc_file:?}");
     println!("cargo:rustc-link-arg={}", out.display());
+    let manifest = root.join("packaging/windows/kordwin.manifest");
+    println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
+    println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", manifest.display());
 }

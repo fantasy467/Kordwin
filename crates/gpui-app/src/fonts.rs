@@ -969,7 +969,7 @@ pub fn read_system_ui_font_resolution_for(
             let f = env_font.trim();
             if !f.is_empty() {
                 let mut res = resolve_ui_font_full(&[], &[], &[], Some((f, 400)), FALLBACK_FAMILY);
-                res.source = if res.manual { "env" } else { "env" };
+                res.source = "env";
                 res.source_key = "KORDWIN_UI_FONT_FAMILY".to_string();
                 res.manual = false;
                 let installed_vec = installed_override
@@ -989,7 +989,7 @@ pub fn read_system_ui_font_resolution_for(
         let installed_vec = installed_override
             .map(|s| s.to_vec())
             .unwrap_or_else(installed_font_families_for_dump);
-        return finalize_installed(res, &installed_vec);
+        finalize_installed(res, &installed_vec)
     }
     #[cfg(not(windows))]
     {

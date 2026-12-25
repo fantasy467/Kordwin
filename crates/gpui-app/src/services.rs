@@ -96,6 +96,11 @@ pub struct UiContext {
     pub source: String,
     pub source_key: String,
     pub dpi_scale: f32,
+    pub requested_face: String,
+    pub base_weight: u16,
+    pub actual_family: String,
+    pub installed: bool,
+    pub mode: String,
 }
 
 struct ValidationRecord {
@@ -1051,9 +1056,40 @@ impl Services {
     pub fn set_ui_context(&self, ui_font: &str, source: &str, source_key: &str, dpi_scale: f32) {
         if let Ok(mut ctx) = self.ui_context.lock() {
             ctx.ui_font = ui_font.to_string();
+            ctx.actual_family = ui_font.to_string();
             ctx.source = source.to_string();
             ctx.source_key = source_key.to_string();
             ctx.dpi_scale = dpi_scale;
+            if ctx.requested_face.is_empty() {
+                ctx.requested_face = ui_font.to_string();
+            }
+            if ctx.base_weight == 0 {
+                ctx.base_weight = 400;
+            }
+            if ctx.mode.is_empty() {
+                ctx.mode = "system".to_string();
+            }
+            if !ctx.installed {
+                ctx.installed = true;
+            }
+        }
+    }
+
+    pub fn set_ui_font_details(&self, res: &crate::fonts::UiFontResolution, dpi_scale: f32) {
+        if let Ok(mut ctx) = self.ui_context.lock() {
+            ctx.ui_font = res.actual_family.clone();
+            ctx.source = res.source.to_string();
+            ctx.source_key = res.source_key.clone();
+            ctx.dpi_scale = dpi_scale;
+            ctx.requested_face = res.requested_face.clone();
+            ctx.base_weight = res.base_weight;
+            ctx.actual_family = res.actual_family.clone();
+            ctx.installed = res.installed;
+            ctx.mode = if res.manual {
+                "manual".into()
+            } else {
+                "system".into()
+            };
         }
     }
 
@@ -1095,7 +1131,7 @@ impl Services {
             _ => "其他失败",
         };
         format!(
-            "app=kordwin\nstage={}\nversion={}\nsession_status={:?}\nsession_status_label={}\nlogged_in={}\nengine_session_usable={}\nlast_validation={}\nlast_validation_label={}\nlast_validation_context={}\nlast_validation_unix={}\nproxy_mode={}\nui_font_source={}\nui_font_source_key={}\nui_font_family={}\ndpi_scale={:.2}\nself_check=ok\n",
+            "app=kordwin\nstage={}\nversion={}\nsession_status={:?}\nsession_status_label={}\nlogged_in={}\nengine_session_usable={}\nlast_validation={}\nlast_validation_label={}\nlast_validation_context={}\nlast_validation_unix={}\nproxy_mode={}\nui_font_source={}\nui_font_source_key={}\nui_font_family={}\nui_font_mode={}\nui_font_requested_face={}\nui_font_base_weight={}\nui_font_actual_family={}\nui_font_installed={}\ndpi_scale={:.2}\nself_check=ok\n",
             env!("APP_STAGE"),
             env!("CARGO_PKG_VERSION"),
             status,
@@ -1110,6 +1146,11 @@ impl Services {
             if ui.source.is_empty() { "unknown" } else { &ui.source },
             if ui.source_key.is_empty() { "unknown" } else { &ui.source_key },
             if clean_font.is_empty() { "unknown" } else { &clean_font },
+            if ui.mode.is_empty() { "system" } else { &ui.mode },
+            if ui.requested_face.is_empty() { "unknown" } else { &ui.requested_face },
+            if ui.base_weight == 0 { 400 } else { ui.base_weight },
+            if ui.actual_family.is_empty() { "unknown" } else { &ui.actual_family },
+            if ui.installed || ui.mode.is_empty() { "true" } else { "false" },
             ui.dpi_scale
         )
     }
@@ -1140,6 +1181,11 @@ impl Services {
             engine_session_usable: self.active_session().is_usable(),
             last_validation_unix: last_unix,
             ui_font: ui_font.map(str::to_string).or(Some(ui.ui_font)),
+            ui_font_requested_face: Some(ui.requested_face),
+            ui_font_base_weight: ui.base_weight,
+            ui_font_actual_family: Some(ui.actual_family),
+            ui_font_installed: ui.installed,
+            ui_font_mode: Some(ui.mode),
             dpi_scale: if dpi_scale > 0.0 {
                 dpi_scale
             } else {
@@ -1196,6 +1242,11 @@ async fn validate_with_timeout(c: &YtmClient, context: &str) -> ValidationOutcom
 #[derive(Clone, Debug, Default)]
 pub struct DiagEnv {
     pub ui_font: Option<String>,
+    pub ui_font_requested_face: Option<String>,
+    pub ui_font_base_weight: u16,
+    pub ui_font_actual_family: Option<String>,
+    pub ui_font_installed: bool,
+    pub ui_font_mode: Option<String>,
     pub dpi_scale: f32,
     pub proxy_mode: String,
     pub ui_font_source: Option<String>,
@@ -1406,15 +1457,34 @@ pub fn export_diagnostics_bundle(
     };
     let font_source = safe_token(env.ui_font_source.as_deref().unwrap_or("unknown"));
     let font_source_key = safe_token(env.ui_font_source_key.as_deref().unwrap_or("unknown"));
+    let font_req: String = env
+        .ui_font_requested_face
+        .as_deref()
+        .unwrap_or("unknown")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect();
+    let font_actual: String = env
+        .ui_font_actual_family
+        .as_deref()
+        .unwrap_or("unknown")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect();
+    let font_mode = safe_token(env.ui_font_mode.as_deref().unwrap_or("unknown"));
     let session_status = safe_token(&env.session_status);
     let last_validation = safe_token(&env.last_validation);
     let last_validation_context = safe_token(&env.last_validation_context);
     let meta = format!(
-        "app=kordwin\nstage={}\nversion={}\ncreated_unix={ts}\nos={}\narch={}\nui_font_family={safe_font}\nui_font_source={font_source}\nui_font_source_key={font_source_key}\ndpi_scale={:.2}\nproxy_mode={}\nsession_status={session_status}\nlogged_in={}\nengine_session_usable={}\nlast_validation={last_validation}\nlast_validation_context={last_validation_context}\nlast_validation_unix={}\nself_check=ok\nlog_whitelist=kordwin-gpui.log,kordwin-gpui.log.1\n",
+        "app=kordwin\nstage={}\nversion={}\ncreated_unix={ts}\nos={}\narch={}\nui_font_family={safe_font}\nui_font_mode={font_mode}\nui_font_requested_face={font_req}\nui_font_base_weight={}\nui_font_actual_family={font_actual}\nui_font_installed={}\nui_font_source={font_source}\nui_font_source_key={font_source_key}\ndpi_scale={:.2}\nproxy_mode={}\nsession_status={session_status}\nlogged_in={}\nengine_session_usable={}\nlast_validation={last_validation}\nlast_validation_context={last_validation_context}\nlast_validation_unix={}\nself_check=ok\nlog_whitelist=kordwin-gpui.log,kordwin-gpui.log.1\n",
         env!("APP_STAGE"),
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         std::env::consts::ARCH,
+        if env.ui_font_base_weight == 0 { 400 } else { env.ui_font_base_weight },
+        if env.ui_font_installed { "true" } else { "false" },
         env.dpi_scale,
         if proxy_mode.is_empty() { "Unknown" } else { &proxy_mode },
         env.logged_in,

@@ -1,3 +1,3 @@
 fn main() {
-    println!("cargo:rustc-env=APP_STAGE=P9-R6");
+    println!("cargo:rustc-env=APP_STAGE=P9-R7");
 }

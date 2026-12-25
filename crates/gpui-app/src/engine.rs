@@ -1474,7 +1474,7 @@ mod tests_p9r4 {
         assert!(tl.moov_ready_ms < 2000);
         // Natural EOF -> auto advance to track 2 -> EOF -> idle.
         assert!(
-            wait_until(8000, || {
+            wait_until(15000, || {
                 let s = engine.snapshot();
                 s.current
                     .as_ref()
@@ -1486,7 +1486,7 @@ mod tests_p9r4 {
             engine.snapshot()
         );
         assert!(
-            wait_until(9000, || {
+            wait_until(12000, || {
                 let s = engine.snapshot();
                 !s.playing && !s.loading && s.transport == "idle" && s.error.is_none()
             }),

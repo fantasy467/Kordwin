@@ -1128,7 +1128,7 @@ mod tests {
     #[test]
     fn grace_override_controls_failure_detection_without_shortening_default() {
         assert!(!page_load_failed_with_grace(
-            Duration::from_secs(5),
+            Duration::from_secs(1),
             "",
             false,
             false,

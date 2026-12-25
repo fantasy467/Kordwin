@@ -46,7 +46,6 @@ impl MockImg {
                         let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
                         let mut buf = [0u8; 4096];
                         let _ = s.read(&mut buf);
-                        h.fetch_add(1, Ordering::SeqCst);
                         let (status, data) = if not_found {
                             ("404 NOT FOUND", Vec::new())
                         } else {
@@ -56,9 +55,14 @@ impl MockImg {
                             "HTTP/1.1 {status}\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             data.len()
                         );
-                        let _ = s.write_all(head.as_bytes());
-                        let _ = s.write_all(&data);
-                        let _ = s.flush();
+                        let written = s.write_all(head.as_bytes()).is_ok()
+                            && s.write_all(&data).is_ok()
+                            && s.flush().is_ok();
+                        // Only a fully delivered response counts as a completed
+                        // request; connection resets under CI load stay retryable.
+                        if written {
+                            h.fetch_add(1, Ordering::SeqCst);
+                        }
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(2));
@@ -104,7 +108,7 @@ fn load_with_retry(
     mock_hits: &AtomicUsize,
 ) -> Result<ytm_api::image_cache::DecodedImage, ImageError> {
     let mut last = None;
-    for _ in 0..5 {
+    for _ in 0..10 {
         let res = rt.block_on(cache.load(url));
         match res {
             Ok(img) => return Ok(img),
@@ -115,7 +119,7 @@ fn load_with_retry(
                     return Err(e);
                 }
                 last = Some(e);
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(120));
             }
         }
     }

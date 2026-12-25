@@ -368,8 +368,11 @@ jobs:
             $a.Dispose(); $b.Dispose()
           } catch { $stability = $false }
           if ($diffPixels -gt 20) { $stability = $false }
-          $ok = ($fixtureHits -ge 3) -and ($retryHits -gt 0) -and ($failSeen -gt 0) -and ($stats.Count -gt 0) -and ($lastMissing -eq 0) -and ($maxBytes -gt 0) -and ($maxBytes -le 12582912) -and ($maxQueued -le 60) -and $stability
-          "COVER_EXPLORE_ASSERT items=156 sections=13 fixture_hits=$fixtureHits retry_hits=$retryHits failures_seen=$failSeen stats_lines=$($stats.Count) last_visible_missing=$lastMissing max_bytes_lru=$maxBytes budget=12582912 max_queued=$maxQueued stability_diff_pixels=$diffPixels ok=$ok" | Tee-Object -FilePath "out/p9-r11-windows/cover-explore-assert.log"
+          $idle = [regex]::Matches($all, "cover_idle_frames frames=(\d+) window_ms=400")
+          $maxIdle = 0; foreach ($m in $idle) { $v = [int]$m.Groups[1].Value; if ($v -gt $maxIdle) { $maxIdle = $v } }
+          $idleOk = ($idle.Count -ge 3) -and ($maxIdle -le 10)
+          $ok = ($fixtureHits -ge 3) -and ($retryHits -gt 0) -and ($failSeen -gt 0) -and ($stats.Count -gt 0) -and ($lastMissing -eq 0) -and ($maxBytes -gt 0) -and ($maxBytes -le 12582912) -and ($maxQueued -le 60) -and $stability -and $idleOk
+          "COVER_EXPLORE_ASSERT items=156 sections=13 fixture_hits=$fixtureHits retry_hits=$retryHits failures_seen=$failSeen stats_lines=$($stats.Count) last_visible_missing=$lastMissing max_bytes_lru=$maxBytes budget=12582912 max_queued=$maxQueued stability_diff_pixels=$diffPixels idle_samples=$($idle.Count) max_idle_frames=$maxIdle ok=$ok" | Tee-Object -FilePath "out/p9-r11-windows/cover-explore-assert.log"
           if (-not $ok) { throw "explore cover fixture assertion failed" }
 
       - name: Login helper fresh-profile lifecycle (stale/cancel/timeout/success + isolation)

@@ -788,6 +788,30 @@ impl App {
             log::info!(
                 "cover_explore_fixture enabled sections=13 items=156 fail_first=true port={port}"
             );
+            let rc = this.render_count.clone();
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(2400))
+                    .await;
+                let _ = this.update_in(cx, |app, window, cx| {
+                    let stats = app.cover_stats_line(cx);
+                    log::info!("{stats}");
+                    window.refresh();
+                });
+                cx.background_executor()
+                    .timer(Duration::from_millis(700))
+                    .await;
+                let f0 = rc.load(Ordering::Relaxed);
+                cx.background_executor()
+                    .timer(Duration::from_millis(400))
+                    .await;
+                let f1 = rc.load(Ordering::Relaxed);
+                log::info!(
+                    "cover_idle_frames frames={} window_ms=400",
+                    f1.saturating_sub(f0)
+                );
+            })
+            .detach();
         }
         if let Some(path) = lyrics_fixture_path {
             // CI-only visual fixture: data is loaded from an external file and

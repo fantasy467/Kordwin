@@ -91,6 +91,8 @@ struct Args {
     self_check: bool,
     set_ui_font: Option<String>,
     player_state_fixture: Option<String>,
+    viewport_smoke: bool,
+    viewport_scroll: Option<usize>,
 }
 
 fn parse_args() -> Args {
@@ -124,6 +126,8 @@ fn parse_args() -> Args {
         self_check: false,
         set_ui_font: None,
         player_state_fixture: None,
+        viewport_smoke: false,
+        viewport_scroll: None,
     };
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -142,6 +146,11 @@ fn parse_args() -> Args {
             "--player-state" => {
                 i += 1;
                 a.player_state_fixture = raw.get(i).cloned();
+            }
+            "--viewport-smoke" => a.viewport_smoke = true,
+            "--viewport-scroll" => {
+                i += 1;
+                a.viewport_scroll = raw.get(i).and_then(|s| s.parse::<usize>().ok());
             }
             "--test-scale" => {
                 i += 1;
@@ -330,6 +339,7 @@ struct App {
     motion_record: Arc<Mutex<MotionRecord>>,
     render_count: Arc<AtomicU64>,
     main_scroll: ScrollHandle,
+    detail_scroll: UniformListScrollHandle,
     card_epoch: u64,
     update_auto: bool,
     update_state: update::UpdateUiState,
@@ -484,6 +494,8 @@ impl App {
         let lyrics_fixture_path = args.lyrics_fixture.clone();
         let player_state_fixture = args.player_state_fixture.clone();
         let state_fixture_active = player_state_fixture.is_some();
+        let viewport_smoke = args.viewport_smoke;
+        let viewport_scroll = args.viewport_scroll;
         let ui_session_status = svc.session_status();
         let motion_slow = args.motion_slow_open || args.motion_slow_close;
         let test_scale = args.test_scale;
@@ -601,6 +613,7 @@ impl App {
             motion_record: Arc::new(Mutex::new(MotionRecord::default())),
             render_count: Arc::new(AtomicU64::new(0)),
             main_scroll: ScrollHandle::new(),
+            detail_scroll: UniformListScrollHandle::new(),
             card_epoch: 0,
             update_auto,
             update_state,
@@ -679,6 +692,48 @@ impl App {
                 this.snapshot.loading,
                 this.snapshot.transport
             );
+        }
+        if viewport_smoke {
+            let listener =
+                std::net::TcpListener::bind("127.0.0.1:0").expect("viewport fixture bind");
+            let port = listener.local_addr().expect("viewport fixture addr").port();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut conn) = stream else { continue };
+                    let mut req = [0u8; 512];
+                    let _ = std::io::Read::read(&mut conn, &mut req);
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        VIEWPORT_PNG.len()
+                    );
+                    let _ = std::io::Write::write_all(&mut conn, header.as_bytes());
+                    let _ = std::io::Write::write_all(&mut conn, VIEWPORT_PNG);
+                }
+            });
+            let tracks: Vec<TrackItem> = (0..120)
+                .map(|i| TrackItem {
+                    video_id: Some(format!("viewport-fixture-{i:03}")),
+                    title: format!("视口懒加载夹具曲目 {:03}", i + 1),
+                    artists: vec!["仅用于 CI 视口验证 · 非真实曲目".into()],
+                    duration_secs: Some(180),
+                    thumbnails: vec![ytm_api::models::Thumbnail {
+                        url: format!("http://127.0.0.1:{port}/cover-{i}.png"),
+                        width: Some(60),
+                        height: Some(60),
+                    }],
+                    subtitle: Some(format!("fixture row {}", i + 1)),
+                    ..Default::default()
+                })
+                .collect();
+            this.detail = Some(DetailState {
+                kind: "playlist",
+                title: "视口懒加载 120 行（测试夹具）".into(),
+                subtitle: "仅请求可见区及上下预取，离屏不入队".into(),
+                tracks,
+                loading: false,
+                error: None,
+            });
+            log::info!("cover_viewport_fixture enabled rows=120 port={port}");
         }
         if let Some(path) = lyrics_fixture_path {
             // CI-only visual fixture: data is loaded from an external file and
@@ -1019,6 +1074,23 @@ impl App {
         })
         .detach();
 
+        if let Some(target_index) = viewport_scroll {
+            if viewport_smoke {
+                cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(900))
+                        .await;
+                    let _ = this.update_in(cx, |app, window, cx| {
+                        app.detail_scroll
+                            .scroll_to_item(target_index.min(119), ScrollStrategy::Top);
+                        window.refresh();
+                        cx.notify();
+                        log::info!("cover_viewport_fixture scroll_to_index={target_index}");
+                    });
+                })
+                .detach();
+            }
+        }
         if args.scroll_bottom {
             cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor()
@@ -3916,6 +3988,7 @@ impl App {
                     })
                     .collect::<Vec<_>>()
             })
+            .track_scroll(&self.detail_scroll)
             .w_full()
             .h(px(520.));
             let _ = cx;
@@ -7124,6 +7197,21 @@ fn main() {
             window.detach();
         });
 }
+
+pub const VIEWPORT_PNG: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 32, 0, 0, 0, 32, 8, 6,
+    0, 0, 0, 115, 122, 122, 244, 0, 0, 0, 182, 73, 68, 65, 84, 120, 156, 197, 195, 177, 6, 66, 1,
+    0, 5, 208, 187, 181, 181, 181, 181, 181, 181, 181, 181, 181, 181, 69, 148, 72, 17, 143, 40,
+    145, 34, 30, 81, 34, 69, 60, 162, 68, 138, 120, 68, 137, 180, 181, 181, 53, 92, 218, 218, 250,
+    154, 219, 103, 220, 195, 1, 202, 148, 117, 162, 66, 57, 35, 89, 163, 156, 145, 170, 83, 206,
+    72, 55, 41, 103, 100, 90, 148, 51, 178, 1, 229, 140, 92, 155, 114, 70, 190, 67, 57, 163, 208,
+    163, 156, 81, 236, 83, 206, 40, 13, 41, 103, 84, 71, 148, 51, 26, 33, 229, 140, 96, 76, 57,
+    163, 59, 161, 156, 49, 152, 81, 206, 8, 231, 148, 51, 166, 75, 202, 25, 139, 21, 229, 140, 40,
+    162, 156, 177, 93, 83, 206, 56, 108, 40, 103, 196, 59, 202, 25, 215, 61, 229, 140, 199, 145,
+    114, 198, 243, 68, 57, 227, 21, 83, 206, 120, 159, 41, 103, 124, 46, 148, 51, 190, 55, 202, 25,
+    191, 59, 229, 252, 7, 239, 74, 200, 151, 209, 163, 218, 12, 0, 0, 0, 0, 73, 69, 78, 68, 174,
+    66, 96, 130,
+];
 
 #[cfg(test)]
 mod viewport_tests_p9r11 {

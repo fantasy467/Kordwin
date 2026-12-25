@@ -298,6 +298,31 @@ jobs:
           }
           "PLAYER_STATE_SCREENSHOTS ok=True states=preparing,buffering,playing,paused,error themes=dark,light size=960x640 shots=10" | Tee-Object -FilePath "out/p9-r11-windows/player-state-screenshots.log"
 
+      - name: Cover viewport lazy smoke (120 rows top/middle/bottom + bounded request count)
+        shell: powershell
+        run: |
+          . .\spike\scripts\win-ui-harness.ps1
+          $exe = (Resolve-Path "out/p9-r11-windows/kordwin.exe").Path
+          $outDir = (Join-Path (Get-Location) "out/p9-r11-windows/screenshots")
+          $logDir = "out/p9-r11-windows/data/logs"
+          $before = @(Get-ChildItem $logDir -Filter "kordwin-gpui.log*" -ErrorAction SilentlyContinue | ForEach-Object { $_.Name + ":" + $_.Length })
+          foreach ($pos in @(@("top",0),@("middle",52),@("bottom",114))) {
+            $name = $pos[0]; $idx = $pos[1]
+            $shot = Join-Path $outDir "cover-viewport-$name-dark.png"
+            Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 3 --window-size 960x640 --viewport-smoke --viewport-scroll $idx" -OutPath $shot -WaitWindowMs 20000 -SettleMs 2600 -SkipResize
+            $clog = [System.IO.Path]::Combine($outDir, "cover-viewport-$name-dark-capture.log")
+            $ctxt = Get-Content $clog -Raw -ErrorAction SilentlyContinue
+            if (-not (Test-Path $shot) -or $ctxt -match "CAPTURE_FAIL") { throw "viewport screenshot failed pos=$name log=$ctxt" }
+          }
+          $all = @(Get-ChildItem $logDir -Filter "kordwin-gpui.log*" -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName -Raw -ErrorAction SilentlyContinue }) -join "`n"
+          $matches = [regex]::Matches($all, "cover_viewport range=(\d+)\.\.(\d+) total=(\d+) queued=(\d+) row=(\w+)")
+          $maxQueued = 0; $maxRange = 0; $fixtureHits = ([regex]::Matches($all, "cover_viewport_fixture enabled rows=120")).Count
+          foreach ($m in $matches) { $q = [int]$m.Groups[4].Value; $r = [int]$m.Groups[2].Value - [int]$m.Groups[1].Value; if ($q -gt $maxQueued) { $maxQueued = $q }; if ($r -gt $maxRange) { $maxRange = $r } }
+          $fullList = $all -match "cover_lazy start count=120"
+          $ok = ($fixtureHits -ge 3) -and ($matches.Count -ge 3) -and ($maxQueued -gt 0) -and ($maxQueued -le 24) -and ($maxRange -le 48) -and (-not $fullList)
+          "COVER_VIEWPORT_ASSERT rows=120 runs=3 queued_events=$($matches.Count) max_queued=$maxQueued max_range=$maxRange fixture_hits=$fixtureHits full_list_enqueue=$fullList ok=$ok" | Tee-Object -FilePath "out/p9-r11-windows/cover-viewport-assert.log"
+          if (-not $ok) { throw "cover viewport assertion failed" }
+
       - name: Login helper fresh-profile lifecycle (stale/cancel/timeout/success + isolation)
         shell: powershell
         run: |

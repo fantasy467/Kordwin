@@ -291,6 +291,8 @@ struct App {
     volume_slider: Entity<SliderState>,
     covers: HashMap<String, PathBuf>,
     cover_loading: HashSet<String>,
+    cover_failed_at: HashMap<String, Instant>,
+    cover_attempts: HashMap<String, u32>,
     panel_open: bool,
     snapshot: PlaybackSnapshot,
     proxy_mode: kordwin_proxy::ProxyMode,
@@ -542,6 +544,8 @@ impl App {
             volume_slider,
             covers: HashMap::new(),
             cover_loading: HashSet::new(),
+            cover_failed_at: HashMap::new(),
+            cover_attempts: HashMap::new(),
             panel_open: args.panel_open || slow_close,
             snapshot: PlaybackSnapshot::default(),
             proxy_mode,
@@ -1102,7 +1106,6 @@ impl App {
                 match res {
                     Ok(lib) => {
                         app.preload_items(window, cx, &lib.playlists, false);
-                        app.preload_items(window, cx, &lib.liked_songs, true);
                         app.library = Some(lib);
                         app.library_error = None;
                         log_mem("after_library");
@@ -1252,7 +1255,6 @@ impl App {
                             .chain(r.artists.iter())
                             .cloned()
                             .collect();
-                        app.preload_items(window, cx, &rows, true);
                         app.preload_items(window, cx, &cards, false);
                         app.search = Some(r);
                         app.search_error = None;
@@ -1310,7 +1312,6 @@ impl App {
                             d.title = title;
                             d.subtitle = subtitle;
                             d.tracks = tracks.clone();
-                            app.preload_items(window, cx, &tracks, true);
                             log_mem("after_detail");
                         }
                         Err(e) => d.error = Some(e),
@@ -1324,19 +1325,43 @@ impl App {
 
     fn preload_items(
         &mut self,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
         items: &[TrackItem],
         row: bool,
     ) {
-        // Load every item in the current list, visible-first, with concurrency <= 4.
-        // The old take(8)/take(4) cap left all later rows permanently as placeholders.
+        self.preload_items_range(cx, items, row, 0..items.len());
+    }
+
+    /// Load only the requested viewport window (+ small prefetch already included by caller).
+    /// Offscreen items are never queued; the uniform-list render callback calls this again
+    /// when scrolling exposes a new range. Failed keys back off, then retry when rendered.
+    fn preload_items_range(
+        &mut self,
+        cx: &mut Context<Self>,
+        items: &[TrackItem],
+        row: bool,
+        range: std::ops::Range<usize>,
+    ) {
+        let start = range.start.min(items.len());
+        let end = range.end.min(items.len());
+        if start >= end {
+            return;
+        }
         let mut urls: Vec<String> = Vec::new();
-        for it in items {
+        for it in &items[start..end] {
             if let Some(t) = it.best_thumbnail() {
                 let key = format!("{}{}", if row { "r:" } else { "c:" }, t.url);
+                let recently_failed = self
+                    .cover_failed_at
+                    .get(&key)
+                    .map(|t| t.elapsed() < Duration::from_millis(700))
+                    .unwrap_or(false);
+                let attempts = self.cover_attempts.get(&key).copied().unwrap_or(0);
                 if !self.covers.contains_key(&key)
                     && !self.cover_loading.contains(&key)
+                    && !recently_failed
+                    && attempts < 4
                     && !urls.iter().any(|u| u == &t.url)
                     && self.cover_loading.insert(key)
                 {
@@ -1348,10 +1373,17 @@ impl App {
             return;
         }
         let total_urls = urls.len();
-        log::info!("cover_lazy start count={total_urls} row={row} concurrency=4");
+        for url in &urls {
+            let key = format!("{}{}", if row { "r:" } else { "c:" }, url);
+            *self.cover_attempts.entry(key).or_insert(0) += 1;
+        }
+        log::info!(
+            "cover_viewport range={start}..{end} total={} queued={total_urls} row={row} concurrency=4",
+            items.len()
+        );
         let svc = self.svc.clone();
         let size = if row { ThumbSize::W60 } else { ThumbSize::W226 };
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let mut loaded = 0usize;
             let mut failed = 0usize;
             for chunk in urls.chunks(4) {
@@ -1364,7 +1396,6 @@ impl App {
                         if first.is_some() {
                             return (first, 1usize);
                         }
-                        // One bounded retry for transient network/proxy failures.
                         std::thread::sleep(std::time::Duration::from_millis(700));
                         let second = svc2.load_cover(&u2, size);
                         (second, 2usize)
@@ -1379,10 +1410,12 @@ impl App {
                         failed += 1;
                         log::debug!("cover_lazy attempt failed attempts={attempts}");
                     }
-                    let _ = this.update_in(cx, |app, _window, cx| {
+                    let _ = this.update(cx, |app, cx| {
                         app.cover_loading.remove(&key);
                         if let Some(p) = path {
                             app.covers.insert(key.clone(), p);
+                            app.cover_failed_at.remove(&key);
+                            app.cover_attempts.remove(&key);
                             if app.covers.len() > 128 {
                                 let evict: Vec<String> = app
                                     .covers
@@ -1400,9 +1433,20 @@ impl App {
                                 );
                             }
                             cx.notify();
+                        } else {
+                            app.cover_failed_at.insert(key, Instant::now());
+                            // Re-render once after backoff so a visible failed row retries
+                            // without hammering the network every frame.
+                            cx.notify();
                         }
                     });
                 }
+            }
+            if failed > 0 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(800))
+                    .await;
+                let _ = this.update(cx, |_app, cx| cx.notify());
             }
             log::info!(
                 "cover_lazy done total={total_urls} loaded={loaded} failed={failed} row={row}"
@@ -2363,6 +2407,131 @@ impl App {
                     }
                 }
             }))
+    }
+
+    /// Official GPUI uniform list for long song lists: only visible rows are rendered,
+    /// and their covers (+4 above / +8 below prefetch) are queued via a deferred update,
+    /// so offscreen rows are neither laid out nor requested.
+    fn track_viewport_list(
+        &self,
+        p: &Palette,
+        id: &'static str,
+        items: &[TrackItem],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let current_vid = self.snapshot.current.as_ref().map(|q| q.video_id.clone());
+        let rows: Vec<(TrackItem, Option<PathBuf>, bool)> = items
+            .iter()
+            .map(|it| {
+                let path = it
+                    .best_thumbnail()
+                    .and_then(|t| self.covers.get(&format!("r:{}", t.url)).cloned());
+                let playing = current_vid
+                    .as_ref()
+                    .map(|v| it.video_id.as_deref() == Some(v.as_str()))
+                    .unwrap_or(false);
+                (it.clone(), path, playing)
+            })
+            .collect();
+        let all_items = items.to_vec();
+        let palette_copy = *p;
+        let weak = cx.entity().downgrade();
+        let lazy_items = all_items.clone();
+        let lazy_weak = weak.clone();
+        let list = uniform_list(id, rows.len(), move |range, _window, cx| {
+            let r = viewport_prefetch_range(range.start, range.end, rows.len());
+            if !r.is_empty() {
+                let items_for_lazy = lazy_items.clone();
+                let weak_pre = lazy_weak.clone();
+                cx.defer(move |cx| {
+                    let _ = weak_pre.update(cx, |app, cx| {
+                        app.preload_items_range(cx, &items_for_lazy, true, r.clone());
+                    });
+                });
+            }
+            range
+                .filter_map(|ix| {
+                    let (item, cover_path, playing) = rows.get(ix)?.clone();
+                    let title = item.title.clone();
+                    let sub = clean_subtitle(&item);
+                    let dur = item
+                        .duration_secs
+                        .map(|s| format!("{:02}:{:02}", s / 60, s % 60))
+                        .unwrap_or_default();
+                    let vid = item.video_id.clone();
+                    let list_owned = all_items.clone();
+                    let cover: AnyElement = if let Some(path) = cover_path {
+                        img(path)
+                            .w(px(40.))
+                            .h(px(40.))
+                            .rounded(px(8.))
+                            .object_fit(ObjectFit::Cover)
+                            .into_any_element()
+                    } else {
+                        div()
+                            .w(px(40.))
+                            .h(px(40.))
+                            .rounded(px(8.))
+                            .bg(palette_copy.hover)
+                            .border_1()
+                            .border_color(palette_copy.border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(palette_copy.muted)
+                            .text_size(px(11.))
+                            .child("封面")
+                            .into_any_element()
+                    };
+                    let p = palette_copy;
+                    let weak = weak.clone();
+                    Some(
+                        h_flex()
+                            .id(("viewport-track", ix))
+                            .w_full()
+                            .h(px(54.))
+                            .px(px(10.))
+                            .gap(px(12.))
+                            .items_center()
+                            .rounded(px(11.))
+                            .when(playing, |r| r.bg(p.hover))
+                            .hover(|s| s.bg(p.hover))
+                            .cursor_pointer()
+                            .child(cover)
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_color(if playing { p.accent } else { p.fg })
+                                            .text_size(px(13.))
+                                            .font_weight(if playing {
+                                                FontWeight::BOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .child(title),
+                                    )
+                                    .child(div().text_color(p.muted).text_size(px(11.)).child(sub)),
+                            )
+                            .child(div().text_color(p.muted).text_size(px(11.)).child(dur))
+                            .on_click(move |_, _window, cx| {
+                                if let Some(v) = vid.as_ref() {
+                                    let _ = weak.update(cx, |this, cx| {
+                                        this.play_item_list(&list_owned, v);
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .w_full()
+        .h(px(520.));
+        list.into_any_element()
     }
 
     fn render_track_row(
@@ -3359,9 +3528,8 @@ impl App {
                     .font_weight(FontWeight::BOLD)
                     .child("歌曲"),
             );
-            for (ix, it) in songs.iter().take(30).enumerate() {
-                root = root.child(self.render_track_row(p, ix, it, &songs, cx));
-            }
+            let list = self.track_viewport_list(p, "search-tracks", &songs, cx);
+            root = root.child(list);
         }
         for (title, items) in [
             ("专辑", &res.albums),
@@ -3507,9 +3675,8 @@ impl App {
         if lib.liked_songs.is_empty() {
             root = root.child(div().text_color(p.muted).child("还没有喜欢的歌曲"));
         } else {
-            for (ix, it) in lib.liked_songs.iter().take(50).enumerate() {
-                root = root.child(self.render_track_row(p, ix, it, &lib.liked_songs, cx));
-            }
+            let list = self.track_viewport_list(p, "library-tracks", &lib.liked_songs, cx);
+            root = root.child(list);
         }
         root.into_any_element()
     }
@@ -3598,7 +3765,19 @@ impl App {
                 .collect();
             let palette_copy = *p;
             let weak = cx.entity().downgrade();
+            let lazy_tracks = tracks.clone();
+            let lazy_weak = weak.clone();
             let list = uniform_list("detail-tracks", rows.len(), move |range, _window, cx| {
+                let r = viewport_prefetch_range(range.start, range.end, rows.len());
+                if !r.is_empty() {
+                    let items_for_lazy = lazy_tracks.clone();
+                    let weak_pre = lazy_weak.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak_pre.update(cx, |app, cx| {
+                            app.preload_items_range(cx, &items_for_lazy, true, r.clone());
+                        });
+                    });
+                }
                 range
                     .filter_map(|ix| {
                         let (item, cover_path, playing) = rows.get(ix)?.clone();
@@ -6200,6 +6379,13 @@ fn proc_stats() -> (usize, bool) {
     (0, true)
 }
 
+/// Viewport window plus bounded prefetch: 4 rows above, 8 below, never the full list.
+pub fn viewport_prefetch_range(start: usize, end: usize, total: usize) -> std::ops::Range<usize> {
+    let s = start.saturating_sub(4).min(total);
+    let e = end.saturating_add(8).min(total);
+    s..e.max(s)
+}
+
 fn log_mem(phase: &str) {
     if let Some((ws, private)) = mem_snapshot() {
         let (children, zero_wv2) = proc_stats();
@@ -6881,4 +7067,20 @@ fn main() {
             );
             window.detach();
         });
+}
+
+#[cfg(test)]
+mod viewport_tests_p9r11 {
+    use super::viewport_prefetch_range;
+
+    #[test]
+    fn viewport_prefetch_is_bounded_for_120_rows() {
+        assert_eq!(viewport_prefetch_range(0, 6, 120), 0..14);
+        assert_eq!(viewport_prefetch_range(50, 56, 120), 46..64);
+        assert_eq!(viewport_prefetch_range(114, 120, 120), 110..120);
+        for start in [0usize, 30, 60, 90, 114] {
+            let r = viewport_prefetch_range(start, (start + 6).min(120), 120);
+            assert!(r.len() <= 18, "range too wide: {r:?}");
+        }
+    }
 }

@@ -470,7 +470,7 @@ jobs:
             $env:KORDWIN_LOGIN_TEST_AUTOCLOSE_SECS = "25"
             $env:KORDWIN_LOGIN_TEST_LOAD_FAIL_SECS = "2"
             $env:KORDWIN_LOGIN_TEST_AUTO_RETRIES = "0"
-            $env:KORDWIN_LOGIN_TEST_RETRY_AFTER_ERROR_MS = "4000"
+            $env:KORDWIN_LOGIN_TEST_RETRY_AFTER_ERROR_MS = "9000"
             Remove-Item Env:\KORDWIN_LOGIN_TEST_CANCEL_MS -ErrorAction SilentlyContinue
             $outPath = "out/p9-r6-windows/login-error-retry.out.log"
             $errPath = "out/p9-r6-windows/login-error-retry.err.log"
@@ -496,9 +496,13 @@ jobs:
               Start-Sleep -Milliseconds 100
             }
             if (-not $pageDone) { throw "error page html did not finish loading" }
-            Start-Sleep -Milliseconds 900
             $hwnd = [WinShot]::FindWindowByPid($p.Id)
             if ($hwnd -eq [IntPtr]::Zero) { throw "error page window not found" }
+            # Bring the window forward and give DirectComposition enough time
+            # to present the NavigateToString frame before PrintWindow.
+            [WinShot]::ShowWindow($hwnd, 9) | Out-Null
+            [WinShot]::SetForegroundWindow($hwnd) | Out-Null
+            Start-Sleep -Milliseconds 3200
             $shot = "out/p9-r6-windows/screenshots/login-error-page-manual.png"
             $m = Save-WindowScreenshot -Handle $hwnd -Path $shot
             if ($null -eq $m -or $m.NonBlackPct -lt 20.0 -or $m.Distinct -lt 8) { throw "error page screenshot is blank nonblack=$($m.NonBlackPct) distinct=$($m.Distinct)" }

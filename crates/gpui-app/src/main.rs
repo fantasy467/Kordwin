@@ -90,6 +90,7 @@ struct Args {
     dump_ui_font: bool,
     self_check: bool,
     set_ui_font: Option<String>,
+    player_state_fixture: Option<String>,
 }
 
 fn parse_args() -> Args {
@@ -122,6 +123,7 @@ fn parse_args() -> Args {
         dump_ui_font: false,
         self_check: false,
         set_ui_font: None,
+        player_state_fixture: None,
     };
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -137,6 +139,10 @@ fn parse_args() -> Args {
             "--motion-slow-close" => a.motion_slow_close = true,
             "--open-help" => a.open_help = true,
             "--scroll-bottom" => a.scroll_bottom = true,
+            "--player-state" => {
+                i += 1;
+                a.player_state_fixture = raw.get(i).cloned();
+            }
             "--test-scale" => {
                 i += 1;
                 a.test_scale = raw.get(i).and_then(|s| s.parse::<f32>().ok());
@@ -476,6 +482,8 @@ impl App {
             .unwrap_or(false);
         let update_state = update::UpdateUiState::Idle;
         let lyrics_fixture_path = args.lyrics_fixture.clone();
+        let player_state_fixture = args.player_state_fixture.clone();
+        let state_fixture_active = player_state_fixture.is_some();
         let ui_session_status = svc.session_status();
         let motion_slow = args.motion_slow_open || args.motion_slow_close;
         let test_scale = args.test_scale;
@@ -627,6 +635,51 @@ impl App {
             hwnd,
             _subs: Vec::new(),
         };
+        if let Some(state) = player_state_fixture.as_deref() {
+            let mut snap = PlaybackSnapshot {
+                current: Some(QueueItem {
+                    video_id: "fixture-state".into(),
+                    title: format!("状态夹具：{state}（仅 CI 截图）"),
+                    artist: "通过 --player-state 注入，不发起网络请求".into(),
+                    duration_secs: Some(213),
+                    thumbnail_url: None,
+                }),
+                duration_secs: 213.0,
+                volume: 0.8,
+                ..PlaybackSnapshot::default()
+            };
+            match state {
+                "preparing" => {
+                    snap.loading = true;
+                    snap.transport = "preparing".into();
+                }
+                "buffering" => {
+                    snap.loading = true;
+                    snap.transport = "buffering".into();
+                }
+                "playing" => {
+                    snap.playing = true;
+                    snap.transport = "playing".into();
+                    snap.position_secs = 42.0;
+                }
+                "paused" => {
+                    snap.paused = true;
+                    snap.transport = "paused".into();
+                    snap.position_secs = 42.0;
+                }
+                "error" => {
+                    snap.transport = "error".into();
+                    snap.error = Some("网络连接失败，请检查代理后重试".into());
+                }
+                _ => {}
+            }
+            this.snapshot = snap;
+            log::info!(
+                "player_state_fixture mode={state} loading={} transport={}",
+                this.snapshot.loading,
+                this.snapshot.transport
+            );
+        }
         if let Some(path) = lyrics_fixture_path {
             // CI-only visual fixture: data is loaded from an external file and
             // never bundled into the release binary.
@@ -817,6 +870,9 @@ impl App {
                 Ok(s) => s,
                 Err(_) => break,
             };
+            if state_fixture_active {
+                continue;
+            }
             let changed = this.update(cx, |app, cx| {
                 let old = app.snapshot.clone();
                 let diff = old.playing != snap.playing

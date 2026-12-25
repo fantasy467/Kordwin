@@ -281,6 +281,23 @@ jobs:
           }
           exit 0
 
+      - name: Loading/playing/paused/error state screenshots (960x640 light+dark)
+        shell: powershell
+        run: |
+          . .\spike\scripts\win-ui-harness.ps1
+          $exe = (Resolve-Path "out/p9-r11-windows/kordwin.exe").Path
+          $outDir = (Join-Path (Get-Location) "out/p9-r11-windows/screenshots")
+          foreach ($state in @("preparing","buffering","playing","paused","error")) {
+            foreach ($theme in @("dark","light")) {
+              $shot = Join-Path $outDir "player-state-$state-$theme.png"
+              Capture-AppScreenshot -Exe $exe -ArgumentLine "--$theme --page 0 --window-size 960x640 --player-state $state" -OutPath $shot -WaitWindowMs 20000 -SettleMs 1800 -SkipResize
+              $log = [System.IO.Path]::Combine($outDir, "player-state-$state-$theme-capture.log")
+              $txt = Get-Content $log -Raw -ErrorAction SilentlyContinue
+              if (-not (Test-Path $shot) -or $txt -match "CAPTURE_FAIL") { throw "state screenshot failed state=$state theme=$theme log=$txt" }
+            }
+          }
+          "PLAYER_STATE_SCREENSHOTS ok=True states=preparing,buffering,playing,paused,error themes=dark,light size=960x640 shots=10" | Tee-Object -FilePath "out/p9-r11-windows/player-state-screenshots.log"
+
       - name: Login helper fresh-profile lifecycle (stale/cancel/timeout/success + isolation)
         shell: powershell
         run: |

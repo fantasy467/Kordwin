@@ -1,4 +1,4 @@
-"""P9-R4 Windows CI login-helper fixture server (test-only, loopback).
+"""P9-R5 Windows CI login-helper fixture server (test-only, loopback).
 
 Scenarios:
   /stale.html   -> sets only SAPISID (no SID/HSID): must never be saved

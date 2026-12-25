@@ -97,7 +97,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sapisidhash_fixed_vector() {
+    fn hash_unit_fixed_vector() {
         // ts=1700000000, SAPISID = test_sapisid_vector, origin=music.youtube.com
         // sha1("1700000000 test_sapisid_vector https://music.youtube.com")
         let got = sapisidhash_at("test_sapisid_vector", YTM_ORIGIN, 1_700_000_000).unwrap();
@@ -105,7 +105,7 @@ mod tests {
     }
 
     #[test]
-    fn sapisidhash_empty_is_none() {
+    fn hash_unit_empty_is_none() {
         assert_eq!(sapisidhash_at("", YTM_ORIGIN, 1), None);
     }
 

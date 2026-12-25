@@ -281,6 +281,24 @@ impl ImageCache {
         self.evict_memory();
     }
 
+    /// Drop one decoded RGBA entry after its bytes have been persisted to a
+    /// file. UI callers that render from file paths must not keep a second
+    /// long-lived RGBA copy in memory.
+    pub fn remove_memory(&self, url: &str) {
+        let key = cache_key(url);
+        if let Ok(mut mem) = self.mem.lock() {
+            mem.remove(&key);
+        }
+    }
+
+    /// Release all decoded RGBA images (e.g. when minimizing to tray). Disk
+    /// files and the index stay intact so covers can be re-read on restore.
+    pub fn clear_memory(&self) {
+        if let Ok(mut mem) = self.mem.lock() {
+            mem.clear();
+        }
+    }
+
     /// Evict least-recently-used decoded images until under the byte budget.
     pub fn evict_memory(&self) {
         let mut mem = self.mem.lock().expect("mem mutex poisoned");

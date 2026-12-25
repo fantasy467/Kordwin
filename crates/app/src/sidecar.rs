@@ -334,6 +334,7 @@ impl SidecarService {
     fn make_client(&self) -> YtmClient {
         let egress = self.manager.snapshot();
         let cfg = ClientConfig {
+            base_url: None,
             visitor_data: self.visitor_data.lock().unwrap().clone(),
             ..Default::default()
         };

@@ -43,6 +43,10 @@ pub struct ClientConfig {
     pub client_version: String,
     pub hl: String,
     pub visitor_data: Option<String>,
+    /// Optional InnerTube origin override (without trailing slash). `None`
+    /// uses the production `https://music.youtube.com` origin; only test
+    /// helpers point this at a loopback mock server.
+    pub base_url: Option<String>,
 }
 
 impl Default for ClientConfig {
@@ -52,6 +56,7 @@ impl Default for ClientConfig {
             client_version: WEB_REMIX_CLIENT_VERSION.to_string(),
             hl: DEFAULT_HL.to_string(),
             visitor_data: None,
+            base_url: None,
         }
     }
 }
@@ -161,10 +166,21 @@ impl YtmClient {
         })
     }
 
+    fn origin_base(&self) -> &str {
+        self.cfg
+            .base_url
+            .as_deref()
+            .map(|s| s.trim_end_matches('/'))
+            .filter(|s| !s.is_empty())
+            .unwrap_or("https://music.youtube.com")
+    }
+
     fn endpoint_url(&self, endpoint: &str) -> String {
         format!(
-            "https://music.youtube.com/youtubei/v1/{}?prettyPrint=false&key={}",
-            endpoint, self.cfg.api_key
+            "{}/youtubei/v1/{}?prettyPrint=false&key={}",
+            self.origin_base(),
+            endpoint,
+            self.cfg.api_key
         )
     }
 
@@ -216,7 +232,7 @@ impl YtmClient {
     pub async fn bootstrap_visitor(&mut self) -> Result<String, ApiError> {
         let (status, html) = self
             .egress
-            .get_text("https://music.youtube.com/")
+            .get_text(&format!("{}/", self.origin_base()))
             .await
             .map_err(|e| classify_transport_error(&format!("{e:#}")))?;
         if status == 401 || status == 407 {

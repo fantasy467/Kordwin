@@ -117,6 +117,46 @@ pub fn profiles_for_choice(choice: &str) -> Vec<ClientProfile> {
     }
 }
 
+/// True when a player/playability error means Google is gating playback behind
+/// sign-in/anti-bot rather than a bad video or unsupported client. Falling back
+/// to anonymous clients only repeats the same rejection and burns requests.
+fn is_login_gate(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    low.contains("login_required")
+        || low.contains("sign in")
+        || low.contains("signin")
+        || low.contains("not a bot")
+        || text.contains("需要登录")
+        || text.contains("请登录")
+}
+
+/// Base origin for a YouTube host. Production always uses `https://<host>`;
+/// unit tests may point this at a loopback mock via a test-only env var.
+#[cfg(test)]
+fn http_base(host: &str) -> String {
+    std::env::var("KORDWIN_TEST_HTTP_BASE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| format!("https://{host}"))
+}
+
+#[cfg(not(test))]
+fn http_base(host: &str) -> String {
+    format!("https://{host}")
+}
+
+#[cfg(test)]
+fn test_mock_loopback_host(host: &str) -> bool {
+    std::env::var_os("KORDWIN_TEST_HTTP_BASE").is_some()
+        && matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+}
+
+#[cfg(not(test))]
+fn test_mock_loopback_host(_host: &str) -> bool {
+    false
+}
+
 pub struct ResolvedStream {
     pub video_id: String,
     pub url: String,
@@ -212,7 +252,11 @@ impl StreamResolver {
             self.visitor_source = "local-fallback-refresh";
         }
         if self.visitor_data.is_none() {
-            match self.egress.get_text("https://music.youtube.com/").await {
+            match self
+                .egress
+                .get_text(&format!("{}/", http_base("music.youtube.com")))
+                .await
+            {
                 Ok((status, html)) if (200..300).contains(&status) => {
                     if let Some(v) = ytm_api::client::extract_visitor_data(&html) {
                         self.visitor_data = Some(v);
@@ -237,7 +281,11 @@ impl StreamResolver {
                 }
             }
         }
-        let sts = match self.egress.get_text("https://www.youtube.com/").await {
+        let sts = match self
+            .egress
+            .get_text(&format!("{}/", http_base("www.youtube.com")))
+            .await
+        {
             Ok((status, html)) if (200..300).contains(&status) => {
                 ytm_api::client::extract_sts(&html)
             }
@@ -264,28 +312,37 @@ impl StreamResolver {
         // re-sign the URL (fresh visitor/player response) while reusing the cached
         // player JS + preprocessed solver cache; only refresh JS if STS was missing.
         let refresh_solver = refresh && self.js_solver.sts().is_none();
-        let preload_ok = match self
-            .js_solver
-            .ensure_loaded(&self.egress, video_id, refresh_solver, None)
-            .await
-        {
-            Ok(meta) => {
-                log::info!(
+        #[cfg(test)]
+        let skip_test_js_preload = std::env::var_os("KORDWIN_TEST_HTTP_BASE").is_some();
+        #[cfg(not(test))]
+        let skip_test_js_preload = false;
+        let preload_ok = if skip_test_js_preload {
+            log::info!("player_js preload skipped reason=test_mock");
+            false
+        } else {
+            match self
+                .js_solver
+                .ensure_loaded(&self.egress, video_id, refresh_solver, None)
+                .await
+            {
+                Ok(meta) => {
+                    log::info!(
                     "player_js preload ok source={} player_id={} refresh_solver={} url_refresh={}",
                     meta.source,
                     meta.player_id,
                     refresh_solver,
                     refresh
                 );
-                true
-            }
-            Err(e) => {
-                log::warn!(
-                    "player_js preload_failed attempt={} error={} fallback=html_sts",
-                    attempt,
-                    sanitize_reason(&e.to_string())
-                );
-                false
+                    true
+                }
+                Err(e) => {
+                    log::warn!(
+                        "player_js preload_failed attempt={} error={} fallback=html_sts",
+                        attempt,
+                        sanitize_reason(&e.to_string())
+                    );
+                    false
+                }
             }
         };
         let (visitor, html_sts) = self.ensure_visitor_and_sts(refresh).await;
@@ -356,11 +413,12 @@ impl StreamResolver {
             } else {
                 "www.youtube.com"
             };
+            let endpoint_base = http_base(endpoint_host);
             let url = if profile.api_key.is_empty() {
-                format!("https://{endpoint_host}/youtubei/v1/player?prettyPrint=false")
+                format!("{endpoint_base}/youtubei/v1/player?prettyPrint=false")
             } else {
                 format!(
-                    "https://{endpoint_host}/youtubei/v1/player?prettyPrint=false&key={}",
+                    "{endpoint_base}/youtubei/v1/player?prettyPrint=false&key={}",
                     profile.api_key
                 )
             };
@@ -461,6 +519,16 @@ impl StreamResolver {
                     parsed.playability,
                     sanitize_reason(&parsed.reason)
                 );
+                let login_gate = parsed.playability.eq_ignore_ascii_case("LOGIN_REQUIRED")
+                    || is_login_gate(&parsed.playability)
+                    || is_login_gate(&parsed.reason);
+                if login_gate {
+                    log::warn!(
+                        "player login_gate client={} stop_fallback=true attempt_once=true",
+                        profile.key
+                    );
+                    break;
+                }
                 continue;
             }
             let Some((idx, fmt)) = choose_decodable_format(&parsed) else {
@@ -613,8 +681,9 @@ impl StreamResolver {
                 .and_then(|u| u.host_str().map(str::to_string))
                 .unwrap_or_default();
             let needs_nsig = original_has_n && !n_solved;
-            if !self.egress.uses_proxy(&host) {
+            if !self.egress.uses_proxy(&host) && !test_mock_loopback_host(&host) {
                 // Safety: never fetch audio directly; relay config is mandatory.
+                // The only exception is the loopback mock under `cfg(test)`.
                 last_error = format!("client={} stream_host_not_relayed", profile.key);
                 log::warn!("{}", last_error);
                 continue;
@@ -793,5 +862,150 @@ mod tests {
         // Po token only ever appears in the request body, not in any summary formatting.
         let summary = format!("po_token_present={}", true);
         assert!(!summary.contains("po_marker_token"));
+    }
+}
+
+#[cfg(test)]
+mod tests_p9r5 {
+    use super::*;
+    use crate::test_mock::{auth_ok, EnvGuard, MockServer};
+    use std::time::UNIX_EPOCH;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "kordwin-player-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|t| t.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn direct_egress(dir: &std::path::Path) -> Arc<Egress> {
+        let creds = kordwin_platform_win::default_cred_store(dir);
+        let egress = Egress::build(
+            kordwin_proxy::ProxyConfig::default(),
+            &*creds,
+            kordwin_proxy::system_proxy::SystemProxySnapshot::default(),
+            1,
+        )
+        .unwrap();
+        Arc::new(egress)
+    }
+
+    fn session() -> SessionInfo {
+        SessionInfo {
+            cookie_header: "SAPISID=fresh_sap; SID=fresh_sid".into(),
+            sapisid: Some("fresh_sap".into()),
+            cookie_count: 2,
+            source: "test",
+        }
+    }
+
+    #[test]
+    fn web_remix_and_web_require_cookie_and_valid_sapisidhash_for_origin() {
+        let mock = MockServer::start();
+        let _env = EnvGuard::set_base(&mock.base);
+        let dir = temp_dir("headers");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for (choice, origin) in [
+            ("web_remix", "https://music.youtube.com"),
+            ("web", "https://www.youtube.com"),
+        ] {
+            mock.reset_requests();
+            mock.with_state(|s| {
+                s.player_expected_origin = origin.to_string();
+                s.player_requires_login = false;
+                s.player_require_auth = true;
+            });
+            let mut resolver = StreamResolver::new(
+                direct_egress(&dir),
+                session(),
+                None,
+                choice,
+                dir.join("cache"),
+            );
+            let res = rt
+                .block_on(resolver.resolve("mockvid", 0))
+                .unwrap_or_else(|e| {
+                    let reqs = mock.requests();
+                    let dbg: Vec<String> = reqs
+                        .iter()
+                        .filter(|r| r.path.starts_with("/youtubei/v1/player"))
+                        .map(|r| {
+                            format!(
+                                "origin={:?} cookie_present={} auth_prefix={:?} auth_ok={}",
+                                r.headers.get("origin"),
+                                r.headers.contains_key("cookie"),
+                                r.headers
+                                    .get("authorization")
+                                    .map(|a| a.chars().take(12).collect::<String>()),
+                                auth_ok(&r.headers, origin)
+                            )
+                        })
+                        .collect();
+                    panic!("{choice} resolve failed: {e}; players={dbg:?}")
+                });
+            assert!(res.url.contains("/audio"), "direct audio url expected");
+            assert_eq!(res.client, choice);
+            let reqs = mock.requests();
+            let player = reqs
+                .iter()
+                .find(|r| r.path.starts_with("/youtubei/v1/player"))
+                .unwrap_or_else(|| panic!("{choice} player request missing"));
+            assert!(
+                auth_ok(&player.headers, origin),
+                "{choice} auth header must validate"
+            );
+            assert_eq!(
+                player.headers.get("origin").map(String::as_str),
+                Some(origin)
+            );
+            assert!(player
+                .headers
+                .get("cookie")
+                .map(|c| c.contains("SAPISID=fresh_sap"))
+                .unwrap_or(false));
+            assert!(player
+                .headers
+                .get("authorization")
+                .map(|a| a.starts_with("SAPISIDHASH "))
+                .unwrap_or(false));
+            let dbg = format!("{:?}", res);
+            assert!(!dbg.contains("fresh_sap") && !dbg.contains("SAPISIDHASH"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn anonymous_never_gets_playback_data_from_auth_gated_mock() {
+        let mock = MockServer::start();
+        let _env = EnvGuard::set_base(&mock.base);
+        let dir = temp_dir("anon");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut resolver = StreamResolver::new(
+            direct_egress(&dir),
+            SessionInfo::default(),
+            None,
+            "web_remix",
+            dir.join("cache"),
+        );
+        let err = rt.block_on(resolver.resolve("mockvid", 0)).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("LOGIN_REQUIRED") || msg.contains("playability=ERROR"),
+            "unexpected error: {msg}"
+        );
+        assert!(!msg.contains("fresh_sap") && !msg.contains("SAPISIDHASH"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

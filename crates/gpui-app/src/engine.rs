@@ -37,6 +37,9 @@ pub struct PlaybackSnapshot {
     pub error: Option<String>,
     pub output_kind: String,
     pub generation: u64,
+    /// True when the worker currently holds a structurally usable validated
+    /// session (set only by `Cmd::ReloadSession`). Contains no credentials.
+    pub session_ready: bool,
 }
 
 enum Cmd {
@@ -214,6 +217,9 @@ async fn worker_loop(
             Cmd::ReloadSession(new_session) => {
                 let usable = new_session.is_usable();
                 session = new_session;
+                if let Ok(mut s) = snap.lock() {
+                    s.session_ready = usable;
+                }
                 log::info!(
                     "audio session hot-switched usable={} cookies={} engine_updated=true",
                     usable,
@@ -575,6 +581,9 @@ async fn play_from_index(
                     Some(Cmd::ReloadSession(new_session)) => {
                         let usable = new_session.is_usable();
                         *session = new_session;
+                        if let Ok(mut s) = snap.lock() {
+                            s.session_ready = usable;
+                        }
                         log::info!(
                             "audio session hot-switched usable={} cookies={} engine_updated=true",
                             usable,
@@ -692,5 +701,161 @@ mod tests_p9r4 {
         assert!(msg2.contains("403"));
         let net = classify_download_error("transport timeout");
         assert!(net.contains("网络"));
+    }
+    // ---- P9-R5: loopback mock playback/session integration ----
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "kordwin-engine-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|t| t.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn wait_until(timeout_ms: u64, mut f: impl FnMut() -> bool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(timeout_ms) {
+            if f() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        f()
+    }
+
+    #[test]
+    fn login_required_stops_autonext_and_manual_retry_after_relogin_requests_again() {
+        use crate::audio_config::SessionInfo;
+        use crate::test_mock::{EnvGuard, MockServer};
+        let mock = MockServer::start();
+        let _env = EnvGuard::set_base(&mock.base);
+        let dir = temp_dir("retry");
+        let engine = PlayerEngine::new(dir.clone());
+        let q = vec![
+            QueueItem {
+                video_id: "mockfail".into(),
+                title: "First".into(),
+                artist: String::new(),
+                duration_secs: Some(3),
+                thumbnail_url: None,
+            },
+            QueueItem {
+                video_id: "mocknext".into(),
+                title: "Second".into(),
+                artist: String::new(),
+                duration_secs: Some(3),
+                thumbnail_url: None,
+            },
+        ];
+        // Anonymous session: mock requires Cookie+SAPISIDHASH -> LOGIN_REQUIRED.
+        engine.play_queue(q, 0);
+        assert!(
+            wait_until(8000, || {
+                let s = engine.snapshot();
+                s.error
+                    .as_deref()
+                    .map(|e| e.contains("需要登录"))
+                    .unwrap_or(false)
+            }),
+            "expected actionable login error"
+        );
+        let snap = engine.snapshot();
+        assert_eq!(snap.index, 0, "must not auto-advance to next track");
+        assert_eq!(snap.current.as_ref().unwrap().video_id, "mockfail");
+        assert!(!snap.playing && !snap.loading);
+        assert_eq!(snap.queue.len(), 2);
+        // Login-required is a hard gate: one request, no anonymous client fallback.
+        let first_attempts = mock.count_path("/youtubei/v1/player");
+        assert_eq!(
+            first_attempts, 1,
+            "LOGIN_REQUIRED must stop immediately after the first request"
+        );
+        // No automatic retry/next loop after the 2s cooldown either.
+        std::thread::sleep(Duration::from_millis(2400));
+        assert_eq!(
+            mock.count_path("/youtubei/v1/player"),
+            first_attempts,
+            "no automatic retry cycle"
+        );
+        // Manual retry while still anonymous goes out once, then the 2s cooldown
+        // suppresses a second press (no request storm / queue loop).
+        engine.retry();
+        assert!(
+            wait_until(5000, || mock.count_path("/youtubei/v1/player") == 2),
+            "one manual retry request expected"
+        );
+        assert!(
+            wait_until(5000, || {
+                let s = engine.snapshot();
+                !s.loading
+                    && s.error
+                        .as_deref()
+                        .map(|e| e.contains("需要登录"))
+                        .unwrap_or(false)
+            }),
+            "manual retry should settle on the same login-required error"
+        );
+        let after_manual = mock.count_path("/youtubei/v1/player");
+        engine.retry();
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(
+            mock.count_path("/youtubei/v1/player"),
+            after_manual,
+            "manual retry must be throttled for 2s"
+        );
+        // Let the 2s cooldown expire, then hot-switch in a fresh session and retry
+        // without restarting the engine.
+        std::thread::sleep(Duration::from_millis(1700));
+        engine.reload_session(SessionInfo {
+            cookie_header: "SAPISID=fresh_sap; SID=fresh_sid".into(),
+            sapisid: Some("fresh_sap".into()),
+            cookie_count: 2,
+            source: "test",
+        });
+        assert!(wait_until(2000, || engine.snapshot().session_ready));
+        engine.retry();
+        assert!(
+            wait_until(5000, || mock.count_path("/youtubei/v1/player")
+                > after_manual),
+            "manual retry after re-login must request again"
+        );
+        let reqs = mock.requests();
+        let authed_new = reqs
+            .iter()
+            .filter(|r| r.path.starts_with("/youtubei/v1/player"))
+            .skip(after_manual)
+            .any(|r| crate::test_mock::auth_ok(&r.headers, "https://music.youtube.com"));
+        assert!(
+            authed_new,
+            "retry must carry Cookie+SAPISIDHASH for the fresh session; heads={:?}",
+            reqs.iter()
+                .filter(|r| r.path.starts_with("/youtubei/v1/player"))
+                .map(|r| (
+                    r.headers.get("origin").cloned(),
+                    r.headers.contains_key("cookie"),
+                    r.headers.contains_key("authorization")
+                ))
+                .collect::<Vec<_>>()
+        );
+        let after = engine.snapshot();
+        assert!(
+            after
+                .error
+                .as_deref()
+                .map(|e| !e.contains("需要登录"))
+                .unwrap_or(true),
+            "relogin request should pass the auth gate (later decode/end is unrelated)"
+        );
+        // Logout hot-switch clears the engine's usable-session marker.
+        engine.reload_session(SessionInfo::default());
+        assert!(wait_until(2000, || !engine.snapshot().session_ready));
+        engine.stop();
+        drop(engine);
+        std::thread::sleep(Duration::from_millis(150));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

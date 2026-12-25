@@ -90,6 +90,27 @@ enum ValidationOutcome {
     Indeterminate,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct UiContext {
+    pub ui_font: String,
+    pub source: String,
+    pub source_key: String,
+    pub dpi_scale: f32,
+}
+
+struct ValidationRecord {
+    outcome: String,
+    context: String,
+    unix: u64,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 pub struct Services {
     pub data_dir: PathBuf,
     pub store: Arc<Store>,
@@ -102,6 +123,9 @@ pub struct Services {
     session_epoch: AtomicU64,
     cover_dir: PathBuf,
     pub login_helper_child: Mutex<Option<std::process::Child>>,
+    last_validation: Mutex<ValidationRecord>,
+    ui_context: Mutex<UiContext>,
+    client_base_url: Option<String>,
 }
 
 fn friendly(err: impl std::fmt::Display) -> String {
@@ -140,7 +164,25 @@ impl Services {
         Self::new_with_bootstrap(data_dir, true)
     }
 
-    fn new_with_bootstrap(data_dir: PathBuf, spawn_bootstrap: bool) -> Result<Arc<Self>> {
+    pub(crate) fn new_with_bootstrap(
+        data_dir: PathBuf,
+        spawn_bootstrap: bool,
+    ) -> Result<Arc<Self>> {
+        Self::new_with_client_base(data_dir, spawn_bootstrap, None)
+    }
+
+    /// Test-only constructor that points the API client at a loopback mock
+    /// InnerTube server. Production always passes `None`.
+    #[cfg(test)]
+    fn new_test_with_base(data_dir: PathBuf, base_url: Option<String>) -> Result<Arc<Self>> {
+        Self::new_with_client_base(data_dir, false, base_url)
+    }
+
+    fn new_with_client_base(
+        data_dir: PathBuf,
+        spawn_bootstrap: bool,
+        base_url: Option<String>,
+    ) -> Result<Arc<Self>> {
         let _ = kordwin_core::logging::init_gpui(&data_dir);
         let store = Arc::new(Store::open(&data_dir.join("kordwin.db"))?);
         let proxy_doc = read_proxy_doc(&data_dir, &store);
@@ -167,6 +209,7 @@ impl Services {
             egress.clone(),
             ClientConfig {
                 visitor_data: store.get_meta("visitor_data").ok().flatten(),
+                base_url: base_url.clone(),
                 ..Default::default()
             },
         );
@@ -198,7 +241,7 @@ impl Services {
             store.clone(),
             data_dir.join("cache").join("images"),
         )
-        .with_limits(8 * 1024 * 1024, 64 * 1024 * 1024);
+        .with_limits(2 * 1024 * 1024, 64 * 1024 * 1024);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -215,6 +258,13 @@ impl Services {
             session_epoch: AtomicU64::new(0),
             cover_dir,
             login_helper_child: Mutex::new(None),
+            last_validation: Mutex::new(ValidationRecord {
+                outcome: "not_attempted".into(),
+                context: "none".into(),
+                unix: 0,
+            }),
+            ui_context: Mutex::new(UiContext::default()),
+            client_base_url: base_url,
         });
         if spawn_bootstrap {
             svc.bootstrap_async();
@@ -256,6 +306,7 @@ impl Services {
             egress.clone(),
             ClientConfig {
                 visitor_data: self.store.get_meta("visitor_data").ok().flatten(),
+                base_url: self.client_base_url.clone(),
                 ..Default::default()
             },
         );
@@ -414,6 +465,14 @@ impl Services {
         let _ = std::fs::remove_file(self.data_dir.join("auth").join("cookies.json"));
     }
 
+    fn record_validation(&self, outcome: &str, context: &str) {
+        if let Ok(mut rec) = self.last_validation.lock() {
+            rec.outcome = outcome.to_string();
+            rec.context = context.to_string();
+            rec.unix = unix_now();
+        }
+    }
+
     fn expire_session(&self, message: &str, clear_store: bool, context: &str) {
         if clear_store {
             self.clear_cookie_store();
@@ -442,6 +501,7 @@ impl Services {
         }
         match outcome {
             ValidationOutcome::Valid => {
+                self.record_validation("valid", context);
                 let mut rt = self.session.lock().unwrap();
                 if rt.status != SessionStatus::LoggingIn {
                     return;
@@ -458,6 +518,7 @@ impl Services {
                 );
             }
             ValidationOutcome::Invalid => {
+                self.record_validation("invalid", context);
                 self.expire_session(
                     "登录未完成或登录已过期，请重试",
                     true,
@@ -465,6 +526,7 @@ impl Services {
                 );
             }
             ValidationOutcome::Indeterminate => {
+                self.record_validation("indeterminate", context);
                 self.expire_session(
                     "无法验证登录状态，请检查网络或代理后重试",
                     false,
@@ -501,6 +563,7 @@ impl Services {
             drop(rt);
             self.apply_client_session(&SessionInfo::default());
         }
+        self.record_validation(code_label, "helper");
         let mut rt = self.session.lock().unwrap();
         rt.error = Some(message.to_string());
         log::info!(
@@ -592,6 +655,7 @@ impl Services {
             let (msg, label) = match code {
                 2 => ("登录已取消，未保存新的登录状态", "cancelled"),
                 3 => ("登录超时，请重新尝试登录", "timeout"),
+                5 => ("登录页加载失败，请检查网络或代理后重试", "load_failed"),
                 _ => ("无法完成登录，请检查网络或代理后重试", "helper_error"),
             };
             self.restore_after_aborted_login(msg, label);
@@ -684,7 +748,11 @@ impl Services {
             return Some(path);
         }
         let img = self.rt().block_on(self.image_cache.load(&url)).ok()?;
-        let buf = image::RgbaImage::from_raw(img.width, img.height, img.rgba.as_ref().clone())?;
+        let buf = image::RgbaImage::from_raw(img.width, img.height, img.rgba.as_ref().clone());
+        // UI renders covers from the PNG file; do not retain a second decoded
+        // RGBA copy in ImageCache's memory LRU.
+        self.image_cache.remove_memory(&url);
+        let buf = buf?;
         let tmp = path.with_extension("tmp.png");
         buf.save_with_format(&tmp, image::ImageFormat::Png).ok()?;
         std::fs::rename(&tmp, &path).ok()?;
@@ -843,6 +911,78 @@ impl Services {
         })
     }
 
+    /// Release decoded image memory; disk covers remain and can be re-read.
+    pub fn trim_transient_caches(&self) {
+        self.image_cache.clear_memory();
+        log::info!("transient caches trimmed image_memory_bytes=0");
+    }
+
+    pub fn set_ui_context(&self, ui_font: &str, source: &str, source_key: &str, dpi_scale: f32) {
+        if let Ok(mut ctx) = self.ui_context.lock() {
+            ctx.ui_font = ui_font.to_string();
+            ctx.source = source.to_string();
+            ctx.source_key = source_key.to_string();
+            ctx.dpi_scale = dpi_scale;
+        }
+    }
+
+    pub fn ui_context(&self) -> UiContext {
+        self.ui_context
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_default()
+    }
+
+    /// User-facing login & environment self-check text. Never includes
+    /// cookies, account identifiers, proxy addresses, passwords or paths.
+    pub fn self_check_report(&self) -> String {
+        let status = self.session_status();
+        let active_usable = self.active_session().is_usable();
+        let (last_outcome, last_context, last_unix) = self
+            .last_validation
+            .lock()
+            .map(|r| (r.outcome.clone(), r.context.clone(), r.unix))
+            .unwrap_or_else(|_| ("unknown".into(), "none".into(), 0));
+        let proxy_mode = format!("{:?}", self.proxy_doc.lock().unwrap().proxy.mode);
+        let ui = self.ui_context();
+        let clean_font: String = ui
+            .ui_font
+            .chars()
+            .filter(|c| !c.is_control() && *c != '\n' && *c != '\r')
+            .take(80)
+            .collect();
+        let validation_label = match last_outcome.as_str() {
+            "not_attempted" => "未验证",
+            "valid" => "验证成功",
+            "invalid" => "验证失败",
+            "indeterminate" => "无法判定",
+            "cancelled" => "登录已取消",
+            "timeout" => "登录超时",
+            "load_failed" => "登录页加载失败",
+            "helper_error" => "登录组件错误",
+            "spawn_failed" => "登录组件启动失败",
+            _ => "其他失败",
+        };
+        format!(
+            "app=kordwin\nstage={}\nversion={}\nsession_status={:?}\nsession_status_label={}\nlogged_in={}\nengine_session_usable={}\nlast_validation={}\nlast_validation_label={}\nlast_validation_context={}\nlast_validation_unix={}\nproxy_mode={}\nui_font_source={}\nui_font_source_key={}\nui_font_family={}\ndpi_scale={:.2}\nself_check=ok\n",
+            env!("APP_STAGE"),
+            env!("CARGO_PKG_VERSION"),
+            status,
+            status.label(),
+            self.is_logged_in(),
+            active_usable,
+            last_outcome,
+            validation_label,
+            last_context,
+            last_unix,
+            proxy_mode,
+            if ui.source.is_empty() { "unknown" } else { &ui.source },
+            if ui.source_key.is_empty() { "unknown" } else { &ui.source_key },
+            if clean_font.is_empty() { "unknown" } else { &clean_font },
+            ui.dpi_scale
+        )
+    }
+
     pub fn export_diagnostics(&self) -> Result<PathBuf> {
         self.export_diagnostics_to(None)
     }
@@ -858,10 +998,28 @@ impl Services {
         dpi_scale: f32,
     ) -> Result<PathBuf> {
         let proxy_mode = format!("{:?}", self.proxy_doc.lock().unwrap().proxy.mode);
+        let ui = self.ui_context();
+        let (last_outcome, last_context, last_unix) = self
+            .last_validation
+            .lock()
+            .map(|r| (r.outcome.clone(), r.context.clone(), r.unix))
+            .unwrap_or_else(|_| ("unknown".into(), "none".into(), 0));
         let env = DiagEnv {
-            ui_font: ui_font.map(str::to_string),
-            dpi_scale,
+            logged_in: self.is_logged_in(),
+            engine_session_usable: self.active_session().is_usable(),
+            last_validation_unix: last_unix,
+            ui_font: ui_font.map(str::to_string).or(Some(ui.ui_font)),
+            dpi_scale: if dpi_scale > 0.0 {
+                dpi_scale
+            } else {
+                ui.dpi_scale
+            },
             proxy_mode,
+            ui_font_source: Some(ui.source),
+            ui_font_source_key: Some(ui.source_key),
+            session_status: format!("{:?}", self.session_status()),
+            last_validation: last_outcome,
+            last_validation_context: last_context,
         };
         export_diagnostics_bundle(&self.data_dir, target_dir, &env)
     }
@@ -909,6 +1067,14 @@ pub struct DiagEnv {
     pub ui_font: Option<String>,
     pub dpi_scale: f32,
     pub proxy_mode: String,
+    pub ui_font_source: Option<String>,
+    pub ui_font_source_key: Option<String>,
+    pub session_status: String,
+    pub last_validation: String,
+    pub last_validation_context: String,
+    pub logged_in: bool,
+    pub engine_session_usable: bool,
+    pub last_validation_unix: u64,
 }
 
 pub const DIAG_MAX_BUNDLE_BYTES: usize = 5 * 1024 * 1024;
@@ -1095,14 +1261,34 @@ pub fn export_diagnostics_bundle(
         .filter(|c| c.is_ascii_alphabetic())
         .take(16)
         .collect();
+    let safe_token = |v: &str| -> String {
+        let s: String = v
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            .take(40)
+            .collect();
+        if s.is_empty() {
+            "unknown".to_string()
+        } else {
+            s
+        }
+    };
+    let font_source = safe_token(env.ui_font_source.as_deref().unwrap_or("unknown"));
+    let font_source_key = safe_token(env.ui_font_source_key.as_deref().unwrap_or("unknown"));
+    let session_status = safe_token(&env.session_status);
+    let last_validation = safe_token(&env.last_validation);
+    let last_validation_context = safe_token(&env.last_validation_context);
     let meta = format!(
-        "app=kordwin\nstage={}\nversion={}\ncreated_unix={ts}\nos={}\narch={}\nui_font_family={safe_font}\ndpi_scale={:.2}\nproxy_mode={}\nlog_whitelist=kordwin-gpui.log,kordwin-gpui.log.1\n",
+        "app=kordwin\nstage={}\nversion={}\ncreated_unix={ts}\nos={}\narch={}\nui_font_family={safe_font}\nui_font_source={font_source}\nui_font_source_key={font_source_key}\ndpi_scale={:.2}\nproxy_mode={}\nsession_status={session_status}\nlogged_in={}\nengine_session_usable={}\nlast_validation={last_validation}\nlast_validation_context={last_validation_context}\nlast_validation_unix={}\nself_check=ok\nlog_whitelist=kordwin-gpui.log,kordwin-gpui.log.1\n",
         env!("APP_STAGE"),
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         std::env::consts::ARCH,
         env.dpi_scale,
-        if proxy_mode.is_empty() { "Unknown" } else { &proxy_mode }
+        if proxy_mode.is_empty() { "Unknown" } else { &proxy_mode },
+        env.logged_in,
+        env.engine_session_usable,
+        env.last_validation_unix
     );
     zip.add_file("meta.txt", meta.as_bytes());
     std::fs::write(&path, zip.finish())?;
@@ -1294,6 +1480,7 @@ mod diagnostics_tests_p9r4 {
             ui_font: Some("Microsoft YaHei UI".into()),
             dpi_scale: 1.5,
             proxy_mode: "Manual".into(),
+            ..Default::default()
         };
         let path = export_diagnostics_bundle(&base, Some(&out_dir), &env).unwrap();
         let bytes = std::fs::read(&path).unwrap();
@@ -1485,6 +1672,204 @@ mod session_tests_p9r4 {
             "refresh_session must clear client when no usable cookies"
         );
         assert!(!svc.is_logged_in());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod mock_login_tests_p9r5 {
+    use super::*;
+    use crate::test_mock::{auth_ok, MockServer};
+    use kordwin_ytm_auth::{Cookie, CookieJar};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "kordwin-mock-login-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|t| t.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn seed_cookies(dir: &Path, fresh: bool) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|t| t.as_secs() as i64)
+            .unwrap_or(0);
+        let mut jar = CookieJar::new();
+        for (name, value) in [
+            ("SAPISID", "fresh_sap"),
+            ("SID", "fresh_sid"),
+            ("HSID", "fresh_hsid"),
+        ] {
+            jar.insert(Cookie {
+                name: name.into(),
+                value: value.into(),
+                domain: "music.youtube.com".into(),
+                path: "/".into(),
+                expires: Some(if fresh { now + 3600 } else { now - 60 }),
+                secure: true,
+                http_only: true,
+            });
+        }
+        kordwin_ytm_auth::default_store(dir)
+            .unwrap()
+            .save(&jar)
+            .unwrap();
+    }
+
+    #[test]
+    fn expired_cookie_is_anonymous_and_makes_no_signed_request() {
+        let dir = temp_dir("expired");
+        seed_cookies(&dir, false);
+        let mock = MockServer::start();
+        let svc = Services::new_test_with_base(dir.clone(), Some(mock.base.clone())).unwrap();
+        assert_eq!(svc.session_status(), SessionStatus::Anonymous);
+        assert!(!svc.is_logged_in());
+        assert!(!svc.active_session().is_usable());
+        assert_eq!(mock.count_path("/youtubei/v1/"), 0);
+        let report = svc.self_check_report();
+        assert!(report.contains("session_status=Anonymous"));
+        assert!(!report.contains("fresh_sap") && !report.contains("fresh_sid"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_cookie_helper_flow_validates_authenticates_library_probes_and_logout_clears() {
+        let dir = temp_dir("flow");
+        seed_cookies(&dir, true);
+        let mock = MockServer::start();
+        let svc = Services::new_test_with_base(dir.clone(), Some(mock.base.clone())).unwrap();
+        assert_eq!(svc.session_status(), SessionStatus::LoggingIn);
+        assert!(
+            !svc.active_session().is_usable(),
+            "unvalidated never active"
+        );
+        let epoch = svc.session_epoch.load(Ordering::SeqCst);
+        svc.complete_login_helper(0, epoch);
+        assert_eq!(svc.session_status(), SessionStatus::Authenticated);
+        assert!(svc.is_logged_in());
+        assert!(svc.active_session().is_usable());
+        let reqs = mock.requests();
+        let acct = reqs
+            .iter()
+            .find(|r| r.path.starts_with("/youtubei/v1/account/account_menu"))
+            .expect("account validation request");
+        assert!(auth_ok(&acct.headers, "https://music.youtube.com"));
+        // Signed-in library probe: five legal browse sections requested.
+        mock.reset_requests();
+        let lib = svc.load_library();
+        assert!(lib.is_ok(), "mock library should load: {:?}", lib.err());
+        assert_eq!(mock.count_path("/youtubei/v1/browse"), 5);
+        let report = svc.self_check_report();
+        assert!(report.contains("session_status=Authenticated"));
+        assert!(report.contains("logged_in=true"));
+        assert!(report.contains("last_validation=valid"));
+        for secret in [
+            "fresh_sap",
+            "fresh_sid",
+            "fresh_hsid",
+            "mock@example.invalid",
+        ] {
+            assert!(!report.contains(secret), "self-check leaked {secret}");
+        }
+        // Logout clears persisted store, client session, active credentials.
+        svc.logout().unwrap();
+        assert_eq!(svc.session_status(), SessionStatus::Anonymous);
+        assert!(!svc.is_logged_in());
+        assert!(!svc.active_session().is_usable());
+        let has_client = svc
+            .rt()
+            .block_on(async { svc.client.lock().await.has_session() });
+        assert!(!has_client);
+        let stored = kordwin_ytm_auth::default_store(&dir)
+            .unwrap()
+            .load()
+            .unwrap();
+        assert!(stored.is_empty());
+        let report_after = svc.self_check_report();
+        assert!(report_after.contains("session_status=Anonymous"));
+        assert!(report_after.contains("logged_in=false"));
+        assert!(!report_after.contains("fresh_sap"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejected_or_incomplete_login_is_expired_with_actionable_message_and_clears_store() {
+        let dir = temp_dir("reject");
+        seed_cookies(&dir, true);
+        let mock = MockServer::start();
+        mock.with_state(|s| s.account_signed_in = false);
+        let svc = Services::new_test_with_base(dir.clone(), Some(mock.base.clone())).unwrap();
+        let epoch = svc.session_epoch.load(Ordering::SeqCst);
+        svc.complete_login_helper(0, epoch);
+        assert_eq!(svc.session_status(), SessionStatus::Expired);
+        assert!(!svc.is_logged_in());
+        assert!(!svc.active_session().is_usable());
+        let msg = svc.login_message().unwrap_or_default();
+        assert!(msg.contains("登录"), "readable login error: {msg}");
+        let stored = kordwin_ytm_auth::default_store(&dir)
+            .unwrap()
+            .load()
+            .unwrap();
+        assert!(stored.is_empty(), "invalid login clears stale cookies");
+        let report = svc.self_check_report();
+        assert!(report.contains("session_status=Expired"));
+        assert!(report.contains("last_validation=invalid"));
+        assert!(!report.contains("fresh_sap"));
+
+        // Login page load failure (helper exit code 5): readable retry hint,
+        // status restored to anonymous, not a silent instant close.
+        let dir2 = temp_dir("loadfail");
+        seed_cookies(&dir2, true);
+        let svc2 = Services::new_test_with_base(dir2.clone(), Some(mock.base.clone())).unwrap();
+        let epoch2 = svc2.session_epoch.load(Ordering::SeqCst);
+        svc2.complete_login_helper(5, epoch2);
+        assert_eq!(svc2.session_status(), SessionStatus::Anonymous);
+        assert!(!svc2.is_logged_in());
+        let msg2 = svc2.login_message().unwrap_or_default();
+        assert!(msg2.contains("加载失败"), "load failure hint: {msg2}");
+        assert!(!msg2.contains("fresh_sap"));
+        let report2 = svc2.self_check_report();
+        assert!(report2.contains("last_validation=load_failed"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn diagnostics_meta_carries_self_check_fields_without_secrets() {
+        let dir = temp_dir("diag");
+        seed_cookies(&dir, true);
+        let mock = MockServer::start();
+        let svc = Services::new_test_with_base(dir.clone(), Some(mock.base.clone())).unwrap();
+        svc.set_ui_context("Segoe UI", "window_metrics", "MessageFont", 1.25);
+        let epoch = svc.session_epoch.load(Ordering::SeqCst);
+        svc.complete_login_helper(0, epoch);
+        let out = dir.join("out");
+        let path = svc.export_diagnostics_to(Some(&out)).unwrap();
+        let entries = kordwin_core::zip::read_entries(&std::fs::read(&path).unwrap()).unwrap();
+        let meta = entries
+            .iter()
+            .find(|e| e.name == "meta.txt")
+            .map(|e| String::from_utf8_lossy(&e.data).to_string())
+            .unwrap();
+        assert!(meta.contains("ui_font_source=window_metrics"));
+        assert!(meta.contains("ui_font_source_key=MessageFont"));
+        assert!(meta.contains("session_status=Authenticated"));
+        assert!(meta.contains("last_validation=valid"));
+        for secret in [
+            "fresh_sap",
+            "fresh_sid",
+            "mock@example.invalid",
+            "127.0.0.1",
+        ] {
+            assert!(!meta.contains(secret), "diagnostics meta leaked {secret}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

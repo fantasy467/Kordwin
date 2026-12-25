@@ -39,6 +39,9 @@ pub enum LoginOutcome {
     TimedOut,
     /// WebKitGTK / WebView2 could not start (sandbox BLOCKED case).
     Unavailable(String),
+    /// Login page stayed blank/failed to load (offline, proxy error, DNS).
+    /// The main window shows a readable retry hint; never saves cookies.
+    LoadFailed(String),
 }
 
 /// Legacy shared persistent WebView2 profile directory (kept only for
@@ -248,6 +251,35 @@ struct PageState {
     ready: bool,
     ready_since: Option<Instant>,
     last_host: String,
+    ever_ready: bool,
+}
+
+/// Pure failure heuristic: after a short grace period, a blank/error page that
+/// never reached the Music document (or a known Google sign-in host) is a load
+/// failure rather than a normal long sign-in. Pages on Google's account hosts
+/// are legitimate sign-in steps and never treated as failures.
+pub fn page_load_failed(
+    elapsed: Duration,
+    last_host: &str,
+    ever_ready: bool,
+    allow_local_fixture: bool,
+) -> bool {
+    if ever_ready || elapsed < Duration::from_secs(15) {
+        return false;
+    }
+    let h = last_host.trim().to_ascii_lowercase();
+    let allowed = matches!(
+        h.as_str(),
+        "music.youtube.com"
+            | "accounts.google.com"
+            | "accounts.youtube.com"
+            | "myaccount.google.com"
+            | "consent.youtube.com"
+            | "google.com"
+            | "www.google.com"
+            | "g.co"
+    ) || (allow_local_fixture && (h == "127.0.0.1" || h == "localhost"));
+    !allowed
 }
 
 /// Run the REAL login window (Google / YouTube Music sign-in) with an isolated
@@ -319,6 +351,9 @@ pub fn run_login_window(store: Arc<dyn CookieStore>, opts: LoginOptions) -> Resu
                 }
                 PageLoadEvent::Finished => {
                     let ready = is_ready_host(&host, allow_local_fixture);
+                    if ready {
+                        st.ever_ready = true;
+                    }
                     log::info!(
                         "login page host={} finished=true ready={}",
                         if host.is_empty() { "blank" } else { &host },
@@ -420,6 +455,29 @@ pub fn run_login_window(store: Arc<dyn CookieStore>, opts: LoginOptions) -> Resu
                 }
                 if now >= next_poll {
                     next_poll = Instant::now() + Duration::from_secs(1);
+                    let (st_host, st_ever_ready) = page_state
+                        .lock()
+                        .map(|s| (s.last_host.clone(), s.ever_ready))
+                        .unwrap_or_default();
+                    if page_load_failed(
+                        now.duration_since(started_at),
+                        &st_host,
+                        st_ever_ready,
+                        allow_local_fixture,
+                    ) {
+                        log::warn!(
+                            "login page load_failed=true host={} elapsed_secs={} saved=false retry_hint=check_network_or_proxy",
+                            if st_host.is_empty() { "blank" } else { &st_host },
+                            now.duration_since(started_at).as_secs()
+                        );
+                        window.set_title("Kordwin 登录 · 页面加载失败，请检查网络或代理后关闭重试");
+                        *outcome_loop.lock().unwrap() = LoginOutcome::LoadFailed(
+                            "登录页加载失败，请检查网络或代理后重试".into(),
+                        );
+                        exiting = true;
+                        *control_flow = ControlFlow::Exit;
+                        return;
+                    }
                     let jar = harvest_cookies(&webview, allow_local_fixture);
                     let (ready, ready_long_enough) = page_state
                         .lock()
@@ -697,5 +755,25 @@ mod tests {
             res.is_err(),
             "missing relay must fail, never fall back direct"
         );
+    }
+
+    #[test]
+    fn load_failure_heuristic_waits_then_flags_blank_or_error_hosts() {
+        let short = Duration::from_secs(5);
+        assert!(!page_load_failed(short, "", false, false));
+        let later = Duration::from_secs(20);
+        assert!(page_load_failed(later, "", false, false));
+        assert!(page_load_failed(later, "chromewebdata", false, false));
+        assert!(!page_load_failed(
+            later,
+            "accounts.google.com",
+            false,
+            false
+        ));
+        assert!(!page_load_failed(later, "music.youtube.com", false, false));
+        assert!(!page_load_failed(later, "", true, false));
+        assert!(!page_load_failed(later, "127.0.0.1", false, true));
+        // Without fixture mode a loopback page is not a real login page.
+        assert!(page_load_failed(later, "127.0.0.1", false, false));
     }
 }

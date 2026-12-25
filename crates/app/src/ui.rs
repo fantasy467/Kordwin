@@ -1404,6 +1404,7 @@ impl KordwinUi {
     fn make_client_with_session(&self) -> YtmClient {
         let egress = self.manager.snapshot();
         let cfg = ClientConfig {
+            base_url: None,
             visitor_data: self.visitor_data.clone(),
             ..Default::default()
         };

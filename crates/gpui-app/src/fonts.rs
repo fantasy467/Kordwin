@@ -6,6 +6,8 @@
 pub struct UiFontResolution {
     pub family: String,
     pub source: &'static str,
+    /// Which registry/SPI candidate supplied the family (e.g. `MessageFont`, `SPI_GETNONCLIENTMETRICS`).
+    pub source_key: String,
 }
 
 /// Parse the `lfFaceName` (32 UTF-16LE code units at offset 28) from a
@@ -26,7 +28,11 @@ pub fn parse_logfont_face(bytes: &[u8]) -> Option<String> {
     if end == 0 {
         return None;
     }
-    let name = String::from_utf16_lossy(&units[..end]).trim().to_string();
+    // Reject ill-formed UTF-16 (lone surrogates) instead of showing replacement glyphs.
+    let name = String::from_utf16(&units[..end]).ok()?.trim().to_string();
+    if name.contains('\u{FFFD}') {
+        return None;
+    }
     if is_valid_font_family_name(&name) {
         Some(name)
     } else {
@@ -90,20 +96,44 @@ fn resolve_candidate(name: &str, substitutes: &[(String, String)]) -> Option<(St
     }
 }
 
-/// Resolution priority (P9-R4):
-/// 1. HKCU `Control Panel\Desktop\WindowMetrics` LOGFONT faces (`window_metrics`);
-///    if a face is mapped through FontSubstitutes, the source becomes `font_substitutes`.
-/// 2. FontSubstitutes aliases/entries directly (`font_substitutes`).
+/// WindowMetrics candidate order used for priority and diagnostics.
+pub const WINDOW_METRICS_KEYS: &[&str] = &[
+    "MessageFont",
+    "MenuFont",
+    "CaptionFont",
+    "SmCaptionFont",
+    "StatusFont",
+    "IconFont",
+];
+
+/// Resolution priority (P9-R5 hardened):
+/// 1. WindowMetrics entries in key order (`MessageFont` → ... → `IconFont`),
+///    preferring a non-default face; the default `Segoe UI` placeholder is
+///    deferred so a later key or FontSubstitutes/SPI can win and it never drops
+///    straight to fallback.
+/// 2. HKCU FontSubstitutes direct keys (`MS Shell Dlg`, `MS Shell Dlg 2`, `Segoe UI`).
 /// 3. `SPI_GETNONCLIENTMETRICS` candidates (`spi`, or `font_substitutes` if mapped).
 /// 4. `fallback`.
-pub fn resolve_ui_font(
-    window_metrics_faces: &[String],
+pub fn resolve_ui_font_with_keys(
+    window_metrics: &[(String, String)],
     substitutes: &[(String, String)],
     spi_candidates: &[String],
     fallback: &str,
 ) -> UiFontResolution {
-    for raw in window_metrics_faces {
-        if let Some((family, used_sub)) = resolve_candidate(raw, substitutes) {
+    let mut default_candidate: Option<(String, String)> = None;
+    let mut aliases: Vec<(String, String)> = Vec::new();
+    for (key, raw) in window_metrics {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("Segoe UI") {
+            if default_candidate.is_none() {
+                default_candidate = Some((key.clone(), trimmed.to_string()));
+            }
+            continue;
+        }
+        if let Some((family, used_sub)) = resolve_candidate(trimmed, substitutes) {
             return UiFontResolution {
                 family,
                 source: if used_sub {
@@ -111,6 +141,21 @@ pub fn resolve_ui_font(
                 } else {
                     "window_metrics"
                 },
+                source_key: key.clone(),
+            };
+        }
+        aliases.push((key.clone(), trimmed.to_string()));
+    }
+    if let Some((key, raw)) = default_candidate {
+        if let Some((family, used_sub)) = resolve_candidate(&raw, substitutes) {
+            return UiFontResolution {
+                family,
+                source: if used_sub {
+                    "font_substitutes"
+                } else {
+                    "window_metrics"
+                },
+                source_key: key,
             };
         }
     }
@@ -120,22 +165,53 @@ pub fn resolve_ui_font(
                 return UiFontResolution {
                     family,
                     source: "font_substitutes",
+                    source_key: key.to_string(),
                 };
             }
         }
     }
-    for raw in spi_candidates {
+    for (i, raw) in spi_candidates.iter().enumerate() {
         if let Some((family, used_sub)) = resolve_candidate(raw, substitutes) {
             return UiFontResolution {
                 family,
                 source: if used_sub { "font_substitutes" } else { "spi" },
+                source_key: if i == 0 {
+                    "SPI_GETNONCLIENTMETRICS.MessageFont".to_string()
+                } else {
+                    format!("SPI_GETNONCLIENTMETRICS[{i}]")
+                },
             };
         }
     }
+    let _ = aliases;
     UiFontResolution {
         family: fallback.to_string(),
         source: "fallback",
+        source_key: "default".to_string(),
     }
+}
+
+/// Compatibility wrapper that pairs legacy face lists with WindowMetrics key order.
+pub fn resolve_ui_font(
+    window_metrics_faces: &[String],
+    substitutes: &[(String, String)],
+    spi_candidates: &[String],
+    fallback: &str,
+) -> UiFontResolution {
+    let filtered: Vec<(String, String)> = window_metrics_faces
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| !f.trim().is_empty())
+        .map(|(i, f)| {
+            let key = WINDOW_METRICS_KEYS
+                .get(i.min(WINDOW_METRICS_KEYS.len() - 1))
+                .copied()
+                .unwrap_or("MessageFont")
+                .to_string();
+            (key, f.trim().to_string())
+        })
+        .collect();
+    resolve_ui_font_with_keys(&filtered, substitutes, spi_candidates, fallback)
 }
 
 /// Back-compat family-only resolver used by older unit tests.
@@ -165,10 +241,11 @@ pub fn read_system_ui_font_resolution() -> UiFontResolution {
             return UiFontResolution {
                 family: f.to_string(),
                 source: "env",
+                source_key: "KORDWIN_UI_FONT_FAMILY".to_string(),
             };
         }
     }
-    let wm = read_window_metrics_faces();
+    let wm = read_window_metrics_entries();
     let subs = read_font_substitutes();
     let mut candidates = Vec::new();
     unsafe {
@@ -191,7 +268,7 @@ pub fn read_system_ui_font_resolution() -> UiFontResolution {
             }
         }
     }
-    resolve_ui_font(&wm, &subs, &candidates, "Microsoft YaHei UI")
+    resolve_ui_font_with_keys(&wm, &subs, &candidates, "Microsoft YaHei UI")
 }
 
 #[cfg(not(windows))]
@@ -202,12 +279,14 @@ pub fn read_system_ui_font_resolution() -> UiFontResolution {
             return UiFontResolution {
                 family: f.to_string(),
                 source: "env",
+                source_key: "KORDWIN_UI_FONT_FAMILY".to_string(),
             };
         }
     }
     UiFontResolution {
         family: "Noto Sans CJK SC".into(),
         source: "fallback",
+        source_key: "default".into(),
     }
 }
 
@@ -216,7 +295,7 @@ pub fn read_system_ui_font() -> String {
 }
 
 #[cfg(windows)]
-fn read_window_metrics_faces() -> Vec<String> {
+fn read_window_metrics_parsed() -> Vec<(String, Option<String>)> {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_BINARY,
@@ -230,20 +309,14 @@ fn read_window_metrics_faces() -> Vec<String> {
         if RegOpenKeyExW(HKEY_CURRENT_USER, path.as_ptr(), 0, KEY_READ, &mut key) != ERROR_SUCCESS {
             return out;
         }
-        for value_name in [
-            "MessageFont",
-            "MenuFont",
-            "CaptionFont",
-            "SmCaptionFont",
-            "StatusFont",
-            "IconFont",
-        ] {
+        for value_name in WINDOW_METRICS_KEYS {
             let wname: Vec<u16> = value_name
                 .encode_utf16()
                 .chain(std::iter::once(0))
                 .collect();
             let mut ty = 0u32;
             let mut size = 0u32;
+            let mut parsed = None;
             if RegQueryValueExW(
                 key,
                 wname.as_ptr(),
@@ -266,15 +339,22 @@ fn read_window_metrics_faces() -> Vec<String> {
                     &mut size2,
                 ) == ERROR_SUCCESS
                 {
-                    if let Some(face) = parse_logfont_face(&buf[..size2 as usize]) {
-                        out.push(face);
-                    }
+                    parsed = parse_logfont_face(&buf[..size2 as usize]);
                 }
             }
+            out.push(((*value_name).to_string(), parsed));
         }
         RegCloseKey(key);
     }
     out
+}
+
+#[cfg(windows)]
+fn read_window_metrics_entries() -> Vec<(String, String)> {
+    read_window_metrics_parsed()
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|face| (k, face)))
+        .collect()
 }
 
 #[cfg(windows)]
@@ -338,11 +418,58 @@ pub fn log_ui_font_and_dpi(res: &UiFontResolution, dpi_scale: f32) {
         .take(80)
         .collect();
     log::info!(
-        "ui_font_source={} ui_font_family={} dpi_scale={:.2}",
+        "ui_font_source={} ui_font_source_key={} ui_font_family={} dpi_scale={:.2}",
         res.source,
+        safe_token(&res.source_key),
         safe,
         dpi_scale
     );
+}
+
+fn safe_token(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']'))
+        .take(64)
+        .collect()
+}
+
+/// `--dump-ui-font` / self-check text. Contains only font families, source
+/// keys and DPI/platform info — never user paths, accounts or proxy values.
+pub fn dump_ui_font_report() -> String {
+    let res = read_system_ui_font_resolution();
+    let safe_family: String = res
+        .family
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(80)
+        .collect();
+    let mut out = String::new();
+    out.push_str(&format!(
+        "ui_font_source={} ui_font_source_key={} ui_font_family={}\n",
+        res.source,
+        safe_token(&res.source_key),
+        safe_family
+    ));
+    #[cfg(windows)]
+    {
+        for (key, face) in read_window_metrics_parsed() {
+            let shown = face
+                .unwrap_or_else(|| "(unparsed/empty)".to_string())
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(80)
+                .collect::<String>();
+            out.push_str(&format!("window_metrics.{key}={shown}\n"));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        for key in WINDOW_METRICS_KEYS {
+            out.push_str(&format!("window_metrics.{key}=(not-windows)\n"));
+        }
+    }
+    out.push_str("dpi_scale=1.00\n");
+    out
 }
 
 #[cfg(test)]
@@ -450,6 +577,71 @@ mod tests {
             "Segoe UI",
         );
         assert_eq!(f, "Microsoft YaHei UI");
+    }
+
+    #[test]
+    fn rejects_invalid_utf16_and_ignores_trailing_after_nul() {
+        let mut b = logfont_bytes("YaHei");
+        // Unit 5 is the NUL terminator; the lone high surrogate after it is ignored.
+        b[28 + 6 * 2] = 0x00;
+        b[28 + 6 * 2 + 1] = 0xD8;
+        assert_eq!(parse_logfont_face(&b), Some("YaHei".into()));
+        let mut bad = vec![0u8; 92];
+        bad[28..30].copy_from_slice(&0xD800u16.to_le_bytes());
+        bad[30..32].copy_from_slice(&0x0041u16.to_le_bytes());
+        assert_eq!(parse_logfont_face(&bad), None);
+    }
+
+    #[test]
+    fn source_key_and_key_order_are_reported() {
+        let entries = vec![
+            ("MessageFont".into(), "MS Shell Dlg 2".into()),
+            ("MenuFont".into(), "Microsoft YaHei UI".into()),
+        ];
+        let r = resolve_ui_font_with_keys(
+            &entries,
+            &[("MS Shell Dlg 2".into(), "SimSun".into())],
+            &[],
+            "Fallback",
+        );
+        assert_eq!(r.family, "SimSun");
+        assert_eq!(r.source, "font_substitutes");
+        assert_eq!(r.source_key, "MessageFont");
+        let r = resolve_ui_font_with_keys(&entries, &[], &[], "Fallback");
+        assert_eq!(r.family, "Microsoft YaHei UI");
+        assert_eq!(r.source, "window_metrics");
+        assert_eq!(r.source_key, "MenuFont");
+    }
+
+    #[test]
+    fn default_sego_ui_in_window_metrics_defers_to_later_key_or_substitutes() {
+        let entries = vec![
+            ("MessageFont".into(), "Segoe UI".into()),
+            ("MenuFont".into(), "Microsoft YaHei".into()),
+        ];
+        let r = resolve_ui_font_with_keys(&entries, &[], &[], "Fallback");
+        assert_eq!(r.family, "Microsoft YaHei");
+        assert_eq!(r.source, "window_metrics");
+        assert_eq!(r.source_key, "MenuFont");
+        let r = resolve_ui_font_with_keys(
+            &[("MessageFont".into(), "Segoe UI".into())],
+            &[("Segoe UI".into(), "SimSun".into())],
+            &[],
+            "Fallback",
+        );
+        assert_eq!(r.family, "SimSun");
+        assert_eq!(r.source, "font_substitutes");
+        assert_eq!(r.source_key, "MessageFont");
+    }
+
+    #[test]
+    fn dump_report_lists_all_window_metrics_keys() {
+        let d = dump_ui_font_report();
+        for key in WINDOW_METRICS_KEYS {
+            assert!(d.contains(&format!("window_metrics.{key}=")));
+        }
+        assert!(d.contains("ui_font_source="));
+        assert!(d.contains("ui_font_family="));
     }
 
     #[test]

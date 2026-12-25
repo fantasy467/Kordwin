@@ -11,9 +11,13 @@
     clippy::too_many_arguments
 )]
 
+#[cfg(test)]
+mod test_mock;
+
 mod audio;
 mod audio_config;
 mod buffer;
+mod cover_cache;
 mod engine;
 mod fonts;
 mod geometry;
@@ -79,6 +83,9 @@ struct Args {
     open_help: bool,
     scroll_bottom: bool,
     lyrics_fixture: Option<String>,
+    home_layout: Option<String>,
+    dump_ui_font: bool,
+    self_check: bool,
 }
 
 fn parse_args() -> Args {
@@ -106,6 +113,9 @@ fn parse_args() -> Args {
         open_help: false,
         scroll_bottom: false,
         lyrics_fixture: None,
+        home_layout: None,
+        dump_ui_font: false,
+        self_check: false,
     };
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -156,6 +166,12 @@ fn parse_args() -> Args {
                 i += 1;
                 a.lyrics_fixture = raw.get(i).cloned();
             }
+            "--home-layout" => {
+                i += 1;
+                a.home_layout = raw.get(i).map(|v| v.trim().to_ascii_lowercase());
+            }
+            "--dump-ui-font" => a.dump_ui_font = true,
+            "--self-check" => a.self_check = true,
             "--page" => {
                 i += 1;
                 a.page = raw.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -303,6 +319,8 @@ struct App {
     diag_msg: Option<String>,
     login_msg: Option<String>,
     ui_font: String,
+    home_layout: String,
+    cover_cache: Entity<cover_cache::LimitedImageCache>,
     #[cfg(windows)]
     sys_rx: Option<std::sync::mpsc::Receiver<kordwin_platform_win::native_shell::PumpEvent>>,
     #[cfg(windows)]
@@ -354,6 +372,24 @@ impl App {
             cx.new(|cx| InputState::new(window, cx).placeholder("规则，例如 music.youtube.com"));
         let ui_font_res = fonts::read_system_ui_font_resolution();
         let ui_font = ui_font_res.family.clone();
+        svc.set_ui_context(
+            &ui_font_res.family,
+            ui_font_res.source,
+            &ui_font_res.source_key,
+            window.scale_factor(),
+        );
+        let home_layout = match args.home_layout.as_deref() {
+            Some("a") => "a".to_string(),
+            Some("b") => "b".to_string(),
+            Some("default") | Some("") => "default".to_string(),
+            _ => svc
+                .store
+                .get("home_layout")
+                .ok()
+                .flatten()
+                .filter(|v| v == "a" || v == "b")
+                .unwrap_or_else(|| "default".to_string()),
+        };
         fonts::log_ui_font_and_dpi(&ui_font_res, window.scale_factor());
         log::info!(
             "renderer clear_type_subpixel=true atlas_px=512 buffers=2 dpi_scale={:.2} gpu_backend=d3d11",
@@ -532,6 +568,8 @@ impl App {
             diag_msg: None,
             login_msg: None,
             ui_font,
+            home_layout,
+            cover_cache: cover_cache::LimitedImageCache::new(cx, 24),
             #[cfg(windows)]
             sys_rx,
             #[cfg(windows)]
@@ -581,12 +619,17 @@ impl App {
         {
             let close_to_tray = this.close_to_tray.clone();
             let allow_exit = this.allow_exit.clone();
-            window.on_window_should_close(cx, move |window, _cx| {
+            let svc_mem = this.svc.clone();
+            let cover_cache_mem = this.cover_cache.clone();
+            window.on_window_should_close(cx, move |window, cx| {
                 if allow_exit.load(Ordering::SeqCst) {
                     return true;
                 }
                 if close_to_tray.load(Ordering::SeqCst) {
                     window.hide_window();
+                    svc_mem.trim_transient_caches();
+                    cover_cache_mem.update(cx, |cache, cx| cache.clear(window, cx));
+                    log_mem("minimized_to_tray");
                     log::info!("window close intercepted -> hidden to tray");
                     false
                 } else {
@@ -861,6 +904,7 @@ impl App {
                     } else {
                         window.show_window();
                         window.activate_window();
+                        log_mem("after_tray_restore");
                     }
                 });
             }
@@ -976,9 +1020,13 @@ impl App {
                 match res {
                     Ok(page) => {
                         // Preload the visible first row of each shelf (4 cards), keeping offscreen
-                        // horizontally scrolled covers lazy.
-                        for sec in &page.sections {
+                        // horizontally scrolled covers lazy. Layout A also preloads the first
+                        // compact row (small thumbs).
+                        for (si, sec) in page.sections.iter().enumerate() {
                             app.preload_items(window, cx, &sec.items, false);
+                            if app.home_layout == "a" && si == 0 {
+                                app.preload_items(window, cx, &sec.items, true);
+                            }
                         }
                         app.home = Some(page);
                         app.home_error = None;
@@ -1235,7 +1283,8 @@ impl App {
     ) {
         let mut urls: Vec<String> = Vec::new();
         // Lazy/first-viewport preload budget: only decode covers likely visible without scrolling.
-        let limit = if row { 12 } else { 4 };
+        // Keep only the first visible viewport hot; row lists are 8 items max.
+        let limit = if row { 8 } else { 4 };
         for it in items.iter().take(limit) {
             if let Some(t) = it.best_thumbnail() {
                 let key = format!("{}{}", if row { "r:" } else { "c:" }, t.url);
@@ -2074,6 +2123,7 @@ impl App {
             .border_color(p.border)
             .shadow_sm()
             .id(format!("card-{key}-{ix}"))
+            .aria_label(format!("播放或打开 {} - {}", title, sub))
             .opacity(appear.clamp(0.0, 1.0))
             .hover(|s| s.bg(p.hover).shadow_md())
             .when(playing, |r| r.bg(p.hover).border_color(p.accent))
@@ -2257,6 +2307,343 @@ impl App {
             }))
     }
 
+    fn home_all_tracks(&self) -> Vec<TrackItem> {
+        self.home
+            .as_ref()
+            .map(|h| {
+                h.sections
+                    .iter()
+                    .flat_map(|s| s.items.iter())
+                    .filter(|i| i.video_id.is_some())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn home_card_appear(
+        &self,
+        key: u64,
+        ix: usize,
+        count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> f32 {
+        if self.reduced_motion {
+            return 1.0;
+        }
+        let factor = self.motion_factor();
+        let delay = Stagger::new(
+            Duration::from_millis((26.0 * factor) as u64),
+            StaggerOrigin::First,
+        )
+        .delay(ix, count.max(1));
+        let value = Sequence::new(
+            format!("home-alt-appear-{key}-{ix}-{}", self.card_epoch),
+            0.0f32,
+        )
+        .with_step(
+            1.0f32,
+            Transition::new(Duration::from_millis((260.0 * factor) as u64))
+                .delay(Duration::from_millis(delay.as_millis() as u64))
+                .easing(Easing::EaseOut),
+        )
+        .sample(window, cx)
+        .into_value();
+        if let Ok(mut rec) = self.motion_record.lock() {
+            if rec.scenario == "card-stagger" {
+                rec.card_latest = value;
+            }
+        }
+        value
+    }
+
+    /// Layout A "编辑精选": compact small-cover horizontal item.
+    fn render_compact_card(
+        &self,
+        p: &Palette,
+        ix: usize,
+        count: usize,
+        item: &TrackItem,
+        list: &[TrackItem],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let title = item.title.clone();
+        let sub = {
+            let s = clean_subtitle(item);
+            let t = s.trim();
+            if t.is_empty() || t == title {
+                "精品推荐".to_string()
+            } else {
+                s
+            }
+        };
+        let vid = item.video_id.clone();
+        let list_owned = list.to_vec();
+        let key = item
+            .title
+            .as_bytes()
+            .iter()
+            .fold(0u64, |a, &b| a.wrapping_mul(31).wrapping_add(b as u64));
+        let appear = self.home_card_appear(key, ix, count, window, cx);
+        let playing = self
+            .snapshot
+            .current
+            .as_ref()
+            .map(|q| Some(&q.video_id) == vid.as_ref())
+            .unwrap_or(false);
+        h_flex()
+            .id(format!("compact-{key}-{ix}"))
+            .aria_label(format!("播放 {} - {}", title, sub))
+            .w(px(252.))
+            .h(px(84.))
+            .flex_shrink_0()
+            .gap(px(10.))
+            .items_center()
+            .p(px(10.))
+            .rounded(px(14.))
+            .bg(p.card)
+            .border_1()
+            .border_color(if playing { p.accent } else { p.border })
+            .shadow_sm()
+            .opacity(appear.clamp(0.0, 1.0))
+            .hover(|s| s.bg(p.hover).shadow_md())
+            .when(playing, |r| r.bg(p.hover))
+            .child(self.cover_el(p, item, true, 60., 60.))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .text_color(if playing { p.accent } else { p.fg })
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_color(p.muted)
+                            .text_size(px(11.))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .child(sub),
+                    ),
+            )
+            .on_click(cx.listener(move |this, _, _window, cx| {
+                if let Some(v) = vid.as_ref() {
+                    this.play_item_list(&list_owned, v);
+                    cx.notify();
+                }
+            }))
+    }
+
+    /// Layout B "聚焦大封面": larger card with the same hover/entry motion.
+    fn render_card_large(
+        &self,
+        p: &Palette,
+        ix: usize,
+        count: usize,
+        item: &TrackItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let title = item.title.clone();
+        let sub = {
+            let s = clean_subtitle(item);
+            let t = s.trim();
+            if t.is_empty() || t == title {
+                "为你推荐".to_string()
+            } else {
+                s
+            }
+        };
+        let vid = item.video_id.clone();
+        let item_for_click = item.clone();
+        let key = item
+            .title
+            .as_bytes()
+            .iter()
+            .fold(0u64, |a, &b| a.wrapping_mul(31).wrapping_add(b as u64));
+        let appear = self.home_card_appear(key, ix, count, window, cx);
+        let playing = self
+            .snapshot
+            .current
+            .as_ref()
+            .map(|q| Some(&q.video_id) == vid.as_ref())
+            .unwrap_or(false);
+        v_flex()
+            .id(format!("large-card-{key}-{ix}"))
+            .aria_label(format!("播放或打开 {} - {}", title, sub))
+            .w(px(210.))
+            .flex_shrink_0()
+            .min_h(px(270.))
+            .gap(px(9.))
+            .p(px(10.))
+            .rounded(px(16.))
+            .bg(p.card)
+            .border_1()
+            .border_color(if playing { p.accent } else { p.border })
+            .shadow_sm()
+            .opacity(appear.clamp(0.0, 1.0))
+            .hover(|s| s.bg(p.hover).shadow_md())
+            .when(playing, |r| r.bg(p.hover))
+            .child(
+                div()
+                    .w_full()
+                    .h(px(188.))
+                    .rounded(px(11.))
+                    .overflow_hidden()
+                    .child(self.cover_el(p, item, false, 190., 188.)),
+            )
+            .child(
+                v_flex()
+                    .gap(px(2.))
+                    .px(px(2.))
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(19.))
+                            .text_color(if playing { p.accent } else { p.fg })
+                            .text_size(px(14.))
+                            .line_height(px(19.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(16.))
+                            .text_color(p.muted)
+                            .text_size(px(11.))
+                            .line_height(px(16.))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .child(sub),
+                    ),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if let Some(v) = vid.as_ref() {
+                    let list = this.home_all_tracks();
+                    let list = if list.iter().any(|x| x.video_id.as_deref() == Some(v)) {
+                        list
+                    } else {
+                        vec![item_for_click.clone()]
+                    };
+                    this.play_item_list(&list, v);
+                    cx.notify();
+                } else if let Some(b) = item_for_click.browse_id.as_ref() {
+                    let kind = match item_for_click.page_type.as_deref() {
+                        Some("album") => "album",
+                        Some("artist") => "artist",
+                        _ => "playlist",
+                    };
+                    this.open_detail(window, cx, kind, b.clone(), item_for_click.title.clone());
+                }
+            }))
+    }
+
+    fn render_home_hero(
+        &self,
+        p: &Palette,
+        item: &TrackItem,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let title = item.title.clone();
+        let sub = {
+            let s = clean_subtitle(item);
+            let t = s.trim();
+            if t.is_empty() || t == title {
+                "编辑为你挑选的大封面精选".to_string()
+            } else {
+                s
+            }
+        };
+        let vid = item.video_id.clone();
+        let hero_item = item.clone();
+        let list = self.home_all_tracks();
+        h_flex()
+            .w_full()
+            .gap(px(20.))
+            .items_center()
+            .p(px(16.))
+            .rounded(px(20.))
+            .bg(p.card)
+            .border_1()
+            .border_color(p.border)
+            .shadow_sm()
+            .child(
+                div()
+                    .w(px(220.))
+                    .h(px(220.))
+                    .flex_shrink_0()
+                    .rounded(px(15.))
+                    .overflow_hidden()
+                    .child(self.cover_el(p, item, false, 220., 220.)),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .px(px(9.))
+                            .py(px(3.))
+                            .rounded(px(10.))
+                            .bg(p.accent.opacity(0.16))
+                            .text_color(p.accent)
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("编辑精选"),
+                    )
+                    .child(
+                        div()
+                            .text_color(p.fg)
+                            .text_size(px(24.))
+                            .line_height(px(30.))
+                            .font_weight(FontWeight::BOLD)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_color(p.muted)
+                            .text_size(px(13.))
+                            .line_height(px(19.))
+                            .child(sub),
+                    )
+                    .child(
+                        h_flex().gap(px(8.)).items_center().child(
+                            Button::new("hero-play")
+                                .primary()
+                                .rounded(px(19.))
+                                .icon(Icon::new(IconName::Play).with_size(px(15.)))
+                                .label("播放精选")
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    if let Some(v) = vid.as_ref() {
+                                        let l = if list
+                                            .iter()
+                                            .any(|x| x.video_id.as_deref() == Some(v))
+                                        {
+                                            list.clone()
+                                        } else {
+                                            vec![hero_item.clone()]
+                                        };
+                                        this.play_item_list(&l, v);
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                    ),
+            )
+    }
+
     fn render_home(&self, p: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if self.home_loading && self.home.is_none() {
             return h_flex()
@@ -2294,6 +2681,13 @@ impl App {
                 .child("首页暂时没有可显示的内容，请稍后重试")
                 .into_any_element();
         }
+        let layout = self.home_layout.as_str();
+        let subtitle = match layout {
+            "a" => "编辑精选小封面快速试听，后接真实推荐歌单",
+            "b" => "聚焦大封面与精选推荐，留白更舒展",
+            _ => "为你推荐的歌曲、专辑与歌单",
+        };
+        let all_tracks = self.home_all_tracks();
         let mut body = v_flex().gap(px(20.)).p(px(20.)).w_full();
         body = body.child(
             v_flex()
@@ -2306,13 +2700,196 @@ impl App {
                         .font_weight(FontWeight::BOLD)
                         .child("首页"),
                 )
-                .child(
-                    div()
-                        .text_color(p.muted)
-                        .text_size(px(12.))
-                        .child("为你推荐的歌曲、专辑与歌单"),
-                ),
+                .child(div().text_color(p.muted).text_size(px(12.)).child(subtitle)),
         );
+        if layout == "b" {
+            let hero = home
+                .sections
+                .iter()
+                .flat_map(|s| s.items.iter())
+                .find(|i| i.video_id.is_some() && i.best_thumbnail().is_some())
+                .or_else(|| {
+                    home.sections
+                        .iter()
+                        .flat_map(|s| s.items.iter())
+                        .find(|i| i.video_id.is_some())
+                })
+                .cloned();
+            if let Some(hero) = hero {
+                body = body.child(self.render_home_hero(p, &hero, cx));
+            }
+            for sec in &home.sections {
+                if sec.items.is_empty() {
+                    continue;
+                }
+                let items = sec.items.clone();
+                let all = items
+                    .iter()
+                    .filter(|i| i.video_id.is_some())
+                    .cloned()
+                    .collect::<Vec<_>>();
+                body = body.child(
+                    v_flex()
+                        .gap(px(12.))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .text_color(p.fg)
+                                        .text_size(px(19.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .child(sec.title.clone()),
+                                )
+                                .when(!all.is_empty(), |r| {
+                                    r.child(
+                                        Button::new("play-section-large")
+                                            .primary()
+                                            .small()
+                                            .label("播放全部")
+                                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                                if let Some(first) =
+                                                    all.first().and_then(|i| i.video_id.clone())
+                                                {
+                                                    this.play_item_list(&all, &first);
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                }),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(12.))
+                                .id("home-row-large")
+                                .overflow_x_scroll()
+                                .children(items.iter().take(10).enumerate().map(|(ix, it)| {
+                                    let n = items.len().min(10);
+                                    self.render_card_large(p, ix, n, it, window, cx)
+                                })),
+                        ),
+                );
+            }
+            return body.into_any_element();
+        }
+        if layout == "a" {
+            let nonempty: Vec<usize> = home
+                .sections
+                .iter()
+                .enumerate()
+                .filter(|(_, sec)| !sec.items.is_empty())
+                .map(|(i, _)| i)
+                .collect();
+            if let Some(&first_ix) = nonempty.first() {
+                let compact_items: Vec<TrackItem> = home.sections[first_ix]
+                    .items
+                    .iter()
+                    .take(8)
+                    .cloned()
+                    .collect();
+                let single_section = nonempty.len() == 1;
+                body = body.child(
+                    v_flex()
+                        .gap(px(10.))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .text_color(p.fg)
+                                        .text_size(px(17.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .child("编辑精选"),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(p.muted)
+                                        .text_size(px(11.))
+                                        .child("小封面横滑 · 快速试听"),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(10.))
+                                .id("home-compact-row")
+                                .overflow_x_scroll()
+                                .children(compact_items.iter().enumerate().map(|(ix, it)| {
+                                    let n = compact_items.len();
+                                    let list = if all_tracks.is_empty() {
+                                        compact_items.clone()
+                                    } else {
+                                        all_tracks.clone()
+                                    };
+                                    self.render_compact_card(p, ix, n, it, &list, window, cx)
+                                })),
+                        ),
+                );
+                for (si, sec) in home.sections.iter().enumerate() {
+                    if sec.items.is_empty() || (si == first_ix && !single_section) {
+                        continue;
+                    }
+                    let items = sec.items.clone();
+                    let all = items
+                        .iter()
+                        .filter(|i| i.video_id.is_some())
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    let shelf_title = if si == first_ix && single_section {
+                        "完整推荐".to_string()
+                    } else {
+                        sec.title.clone()
+                    };
+                    body = body.child(
+                        v_flex()
+                            .gap(px(10.))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    .child(
+                                        div()
+                                            .text_color(p.fg)
+                                            .text_size(px(17.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .child(shelf_title),
+                                    )
+                                    .when(!all.is_empty(), |r| {
+                                        r.child(
+                                            Button::new("play-section-a")
+                                                .primary()
+                                                .small()
+                                                .label("播放全部")
+                                                .on_click(cx.listener(
+                                                    move |this, _, _window, cx| {
+                                                        if let Some(first) = all
+                                                            .first()
+                                                            .and_then(|i| i.video_id.clone())
+                                                        {
+                                                            this.play_item_list(&all, &first);
+                                                            cx.notify();
+                                                        }
+                                                    },
+                                                )),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap(px(10.))
+                                    .id("home-row-compact-shelf")
+                                    .overflow_x_scroll()
+                                    .children(items.iter().take(12).enumerate().map(|(ix, it)| {
+                                        let n = items.len().min(12);
+                                        self.render_card(p, ix, n, it, window, cx)
+                                    })),
+                            ),
+                    );
+                }
+            }
+            return body.into_any_element();
+        }
         for sec in &home.sections {
             if sec.items.is_empty() {
                 continue;
@@ -3153,6 +3730,55 @@ impl App {
                         .justify_between()
                         .items_center()
                         .child(
+                            v_flex()
+                                .gap(px(2.))
+                                .child(div().text_color(p.fg).text_size(px(13.)).child("首页布局"))
+                                .child(
+                                    div()
+                                        .text_color(p.muted)
+                                        .text_size(px(11.))
+                                        .child("默认为当前版；可切换编辑精选紧凑布局或大封面聚焦布局"),
+                                ),
+                        )
+                        .child(
+                            ButtonGroup::new("home-layout-group")
+                                .small()
+                                .outline()
+                                .child(
+                                    Button::new("home-layout-default")
+                                        .label("默认")
+                                        .selected(self.home_layout == "default"),
+                                )
+                                .child(
+                                    Button::new("home-layout-a")
+                                        .label("编辑精选")
+                                        .selected(self.home_layout == "a"),
+                                )
+                                .child(
+                                    Button::new("home-layout-b")
+                                        .label("大封面")
+                                        .selected(self.home_layout == "b"),
+                                )
+                                .on_click(cx.listener(|this, clicks: &Vec<usize>, _window, cx| {
+                                    let next = if clicks.contains(&1) {
+                                        "a"
+                                    } else if clicks.contains(&2) {
+                                        "b"
+                                    } else {
+                                        "default"
+                                    };
+                                    this.home_layout = next.to_string();
+                                    let _ = this.svc.store.set("home_layout", next);
+                                    log::info!("home layout variant={} changed_by=settings", next);
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .child(
                             div()
                                 .text_color(p.muted)
                                 .text_size(px(12.))
@@ -3746,6 +4372,31 @@ impl App {
                     .child(m.clone()),
             );
         }
+        let self_check_text = self.svc.self_check_report().replace('\n', " · ");
+        diag = diag.child(
+            v_flex()
+                .gap(px(6.))
+                .w_full()
+                .p(px(12.))
+                .rounded(px(12.))
+                .bg(p.input)
+                .border_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .text_color(p.fg)
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("登录与环境自检"),
+                )
+                .child(
+                    div()
+                        .text_color(p.muted)
+                        .text_size(px(11.))
+                        .line_height(px(17.))
+                        .child(self_check_text),
+                ),
+        );
         root = root.child(diag);
         // About card
         let app_update = cx.entity();
@@ -4004,6 +4655,36 @@ impl App {
                             }),
                         ))
                     })
+                    .when(
+                        snap.error
+                            .as_deref()
+                            .map(|e| e.contains("登录"))
+                            .unwrap_or(false),
+                        |r| {
+                            r.child(
+                                Button::new("relogin-play")
+                                    .ghost()
+                                    .label("重新登录")
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        match this.svc.start_login_helper() {
+                                            Ok(()) => {
+                                                this.login_msg = Some(
+                                                    "正在打开登录窗口，完成登录后关闭窗口即可"
+                                                        .into(),
+                                                );
+                                                this.ui_session_status = this.svc.session_status();
+                                                log::info!("relogin requested from player error");
+                                            }
+                                            Err(e) => {
+                                                this.login_msg =
+                                                    Some(format!("无法打开登录窗口：{e}"));
+                                            }
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                        },
+                    )
                     .child(
                         Button::new("next")
                             .ghost()
@@ -4576,6 +5257,11 @@ impl Render for App {
                 _ => self.render_search(&p, window, cx),
             }
         };
+        // Page cover textures use a bounded LRU cache instead of GPUI's
+        // retain-all default; offscreen covers are evicted and re-read lazily.
+        let content: AnyElement = image_cache(self.cover_cache.clone())
+            .child(content)
+            .into_any_element();
         if let Ok(mut rec) = self.motion_record.lock() {
             if !rec.scenario.is_empty() {
                 if let Some(start) = rec.start {
@@ -4813,6 +5499,14 @@ fn run_diag_smoke(data_dir: &std::path::Path) {
         ui_font: Some("Microsoft YaHei UI".into()),
         dpi_scale: 1.5,
         proxy_mode: "Direct".into(),
+        ui_font_source: Some("window_metrics".into()),
+        ui_font_source_key: Some("MessageFont".into()),
+        session_status: "Anonymous".into(),
+        last_validation: "not_attempted".into(),
+        last_validation_context: "none".into(),
+        logged_in: false,
+        engine_session_usable: false,
+        last_validation_unix: 0,
     };
     match services::export_diagnostics_bundle(data_dir, Some(&out_dir), &env) {
         Ok(p) => {
@@ -4925,6 +5619,7 @@ fn run_login_helper(test_mode: bool) -> i32 {
                     kordwin_ytm_auth::login_window::LoginOutcome::Cancelled => 2,
                     kordwin_ytm_auth::login_window::LoginOutcome::TimedOut => 3,
                     kordwin_ytm_auth::login_window::LoginOutcome::Unavailable(_) => 4,
+                    kordwin_ytm_auth::login_window::LoginOutcome::LoadFailed(_) => 5,
                 };
                 let saved = matches!(
                     &outcome,
@@ -5172,6 +5867,7 @@ fn run_audio_smoke(data_dir: &std::path::Path) {
         }
         if s.position_secs >= 1.5 && s.playing {
             ok = true;
+            log_mem("after_playing");
             break;
         }
         if s.error.is_some()
@@ -5198,6 +5894,8 @@ fn run_audio_smoke(data_dir: &std::path::Path) {
             last_pos, snap.error, last_err
         );
         engine.stop();
+        std::thread::sleep(Duration::from_millis(300));
+        log_mem("after_stop");
         std::process::exit(1);
     }
 }
@@ -5587,6 +6285,10 @@ fn main() {
         );
         return;
     }
+    if args.dump_ui_font {
+        print!("{}", fonts::dump_ui_font_report());
+        return;
+    }
     let data_dir = kordwin_core::paths::data_dir();
     let _ = std::fs::create_dir_all(&data_dir);
     let _ = kordwin_core::logging::init_gpui(&data_dir);
@@ -5614,6 +6316,21 @@ fn main() {
         run_diag_smoke(&data_dir);
         return;
     }
+    if args.self_check {
+        let res = fonts::read_system_ui_font_resolution();
+        match Services::new_with_bootstrap(data_dir.clone(), false) {
+            Ok(svc) => {
+                svc.set_ui_context(&res.family, res.source, &res.source_key, 0.0);
+                print!("{}", svc.self_check_report());
+            }
+            Err(e) => {
+                let safe = services::redact_user_paths(&format!("{e:#}"));
+                eprintln!("KORDWIN_SELF_CHECK ok=false error={safe}");
+                std::process::exit(3);
+            }
+        }
+        return;
+    }
     let lock = kordwin_core::instance::acquire(&data_dir);
     if matches!(lock, Ok(None)) {
         // Single instance: ask the running window to show itself, then exit.
@@ -5631,9 +6348,10 @@ fn main() {
     let ui_font = ui_font_res.family.clone();
     let (children, zero_wv2) = proc_stats();
     log::info!(
-        "app start stage={} ui_font_source={} ui_font_family={} zero_webview2={} child_processes={}",
+        "app start stage={} ui_font_source={} ui_font_source_key={} ui_font_family={} zero_webview2={} child_processes={}",
         env!("APP_STAGE"),
         ui_font_res.source,
+        ui_font_res.source_key,
         ui_font,
         zero_wv2,
         children

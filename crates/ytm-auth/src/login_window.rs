@@ -170,6 +170,7 @@ pub fn is_fresh_login_ready(page_ready: bool, jar: &CookieJar) -> bool {
 /// Convert WebView cookies to our domain-normalized `CookieJar`, keeping only
 /// cookies that apply to YouTube (`.youtube.com` / `music.youtube.com`).
 /// Values are never logged.
+#[cfg(not(windows))]
 fn merge_webview_cookies(jar: &mut CookieJar, cookies: &[wry::cookie::Cookie<'static>]) -> usize {
     let mut added = 0usize;
     for c in cookies {
@@ -202,6 +203,7 @@ fn merge_webview_cookies(jar: &mut CookieJar, cookies: &[wry::cookie::Cookie<'st
 
 /// Test-only local fixture cookie merge: accept cookies scoped to the local
 /// HTTP test server and normalize them to the YouTube Music jar shape.
+#[cfg(not(windows))]
 fn merge_fixture_cookies(jar: &mut CookieJar, cookies: &[wry::cookie::Cookie<'static>]) -> usize {
     let mut added = 0usize;
     for c in cookies {
@@ -225,6 +227,154 @@ fn merge_fixture_cookies(jar: &mut CookieJar, cookies: &[wry::cookie::Cookie<'st
 }
 
 /// Harvest cookies from the live WebView cookie manager (HttpOnly included).
+/// Cookie snapshot delivered asynchronously from WebView2's CookieManager.
+/// Avoids wry's synchronous `WebView::cookies()` (which nests a message pump
+/// inside the tao callback and can deadlock the login window event loop).
+#[cfg(windows)]
+#[derive(Clone)]
+struct WinCookie {
+    name: String,
+    value: String,
+    domain: String,
+    path: String,
+    expires: Option<i64>,
+    secure: bool,
+    http_only: bool,
+}
+
+#[cfg(windows)]
+fn take_pwstr(ptr: windows::core::PWSTR) -> String {
+    unsafe { ptr.to_string().unwrap_or_default() }
+}
+
+#[cfg(windows)]
+fn request_win_cookies(
+    webview: &wry::WebView,
+    url: Option<&str>,
+    tx: std::sync::mpsc::Sender<Result<Vec<WinCookie>, String>>,
+) -> Result<()> {
+    use webview2_com::GetCookiesCompletedHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2Cookie, ICoreWebView2_2};
+    use windows::core::{Interface, HSTRING, PCWSTR, PWSTR};
+    use wry::WebViewExtWindows;
+
+    let wv = webview
+        .webview()
+        .cast::<ICoreWebView2_2>()
+        .map_err(|e| anyhow!("ICoreWebView2_2: {e}"))?;
+    let manager = unsafe { wv.CookieManager() }.map_err(|e| anyhow!("CookieManager: {e}"))?;
+    let handler = GetCookiesCompletedHandler::create(Box::new(move |error_code, cookies| {
+        let result = (move || -> std::result::Result<Vec<WinCookie>, webview2_com::Error> {
+            error_code?;
+            let mut out = Vec::new();
+            if let Some(cookies) = cookies {
+                let mut count = 0u32;
+                unsafe { cookies.Count(&mut count) }?;
+                for idx in 0..count {
+                    let c: ICoreWebView2Cookie = unsafe { cookies.GetValueAtIndex(idx) }?;
+                    let (name, value, domain, path, http_only, secure, session, exp) = unsafe {
+                        let mut name = PWSTR::null();
+                        c.Name(&mut name)?;
+                        let mut value = PWSTR::null();
+                        c.Value(&mut value)?;
+                        let mut domain = PWSTR::null();
+                        c.Domain(&mut domain)?;
+                        let mut path = PWSTR::null();
+                        c.Path(&mut path)?;
+                        let mut http_only = windows::core::BOOL(0);
+                        c.IsHttpOnly(&mut http_only)?;
+                        let mut secure = windows::core::BOOL(0);
+                        c.IsSecure(&mut secure)?;
+                        let mut session = windows::core::BOOL(0);
+                        c.IsSession(&mut session)?;
+                        let mut exp = 0.0f64;
+                        c.Expires(&mut exp)?;
+                        (name, value, domain, path, http_only, secure, session, exp)
+                    };
+                    let expires = if session.as_bool() || exp == -1.0 {
+                        None
+                    } else if exp >= 0.0 {
+                        Some(exp as i64)
+                    } else {
+                        None
+                    };
+                    out.push(WinCookie {
+                        name: take_pwstr(name),
+                        value: take_pwstr(value),
+                        domain: take_pwstr(domain),
+                        path: take_pwstr(path),
+                        expires,
+                        secure: secure.as_bool(),
+                        http_only: http_only.as_bool(),
+                    });
+                }
+            }
+            Ok(out)
+        })();
+        let _ = tx.send(result.map_err(|e| e.to_string()));
+        Ok(())
+    }));
+    let uri = url.map(HSTRING::from);
+    let ptr = uri
+        .as_ref()
+        .map(|s| PCWSTR::from_raw(s.as_ptr()))
+        .unwrap_or(PCWSTR::null());
+    unsafe { manager.GetCookies(ptr, &handler) }.map_err(|e| anyhow!("GetCookies: {e}"))?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn merge_win_cookies(
+    jar: &mut CookieJar,
+    cookies: &[WinCookie],
+    allow_local_fixture: bool,
+) -> usize {
+    let mut added = 0usize;
+    for c in cookies {
+        if allow_local_fixture {
+            let domain = c.domain.trim_start_matches('.');
+            if domain != "127.0.0.1" && domain != "localhost" {
+                continue;
+            }
+            jar.insert(Cookie {
+                name: c.name.clone(),
+                value: c.value.clone(),
+                domain: "music.youtube.com".into(),
+                path: "/".into(),
+                expires: c.expires,
+                secure: c.secure,
+                http_only: c.http_only,
+            });
+            added += 1;
+        } else {
+            let domain = c.domain.trim_start_matches('.').to_ascii_lowercase();
+            if domain.is_empty()
+                || !(domain == "youtube.com"
+                    || domain == "music.youtube.com"
+                    || domain.ends_with(".youtube.com"))
+            {
+                continue;
+            }
+            jar.insert(Cookie {
+                name: c.name.clone(),
+                value: c.value.clone(),
+                domain,
+                path: if c.path.is_empty() {
+                    "/".into()
+                } else {
+                    c.path.clone()
+                },
+                expires: c.expires,
+                secure: c.secure,
+                http_only: c.http_only,
+            });
+            added += 1;
+        }
+    }
+    added
+}
+
+#[cfg(not(windows))]
 fn harvest_cookies(webview: &wry::WebView, allow_local_fixture: bool) -> CookieJar {
     let mut jar = CookieJar::new();
     if allow_local_fixture {
@@ -622,6 +772,14 @@ pub fn run_login_window(store: Arc<dyn CookieStore>, opts: LoginOptions) -> Resu
     let outcome_loop = outcome.clone();
     let store_loop = store.clone();
     let _keep_context = web_context;
+    #[cfg(windows)]
+    let (cookie_tx, cookie_rx) = std::sync::mpsc::channel::<Result<Vec<WinCookie>, String>>();
+    #[cfg(windows)]
+    let mut cookie_pending = false;
+    #[cfg(windows)]
+    let mut cookie_last_request: Option<Instant> = None;
+    #[cfg(windows)]
+    let mut cached_jar = CookieJar::new();
 
     event_loop.run_return(move |event, _, control_flow| {
         let now = Instant::now();
@@ -687,6 +845,60 @@ pub fn run_login_window(store: Arc<dyn CookieStore>, opts: LoginOptions) -> Resu
                         exiting = true;
                         *control_flow = ControlFlow::Exit;
                         return;
+                    }
+                }
+                #[cfg(windows)]
+                while let Ok(res) = cookie_rx.try_recv() {
+                    cookie_pending = false;
+                    match res {
+                        Ok(list) => {
+                            let mut jar = CookieJar::new();
+                            merge_win_cookies(&mut jar, &list, allow_local_fixture);
+                            jar.remove_expired(now_secs());
+                            cached_jar = jar;
+                            let (ready, ready_long_enough) = page_state
+                                .lock()
+                                .map(|s| {
+                                    (
+                                        s.ready,
+                                        s.ready_since
+                                            .map(|t| t.elapsed() >= Duration::from_millis(1200))
+                                            .unwrap_or(false),
+                                    )
+                                })
+                                .unwrap_or((false, false));
+                            let page_ok = page_confirmed && !probe_error;
+                            let fresh = is_fresh_login_ready(ready && page_ok, &cached_jar);
+                            log::info!(
+                                "login poll page_ready={} fresh_cookies={} complete_auth={} saved=false",
+                                ready,
+                                fresh,
+                                has_complete_youtube_auth(&cached_jar)
+                            );
+                            if fresh {
+                                fresh_polls += 1;
+                                if fresh_polls >= 2 && ready_long_enough {
+                                    match save_fresh(store_loop.as_ref(), &cached_jar) {
+                                        Ok(count) => {
+                                            log::info!(
+                                                "login window fresh login detected after page load; cookies saved count={count}"
+                                            );
+                                            *outcome_loop.lock().unwrap() =
+                                                LoginOutcome::Saved { cookie_count: count };
+                                        }
+                                        Err(e) => {
+                                            log::warn!("login window fresh save failed: {e:#}");
+                                        }
+                                    }
+                                    exiting = true;
+                                    *control_flow = ControlFlow::Exit;
+                                    return;
+                                }
+                            } else {
+                                fresh_polls = 0;
+                            }
+                        }
+                        Err(e) => log::debug!("login cookies request failed: {e}"),
                     }
                 }
                 let mut request_retry = false;
@@ -831,46 +1043,92 @@ pub fn run_login_window(store: Arc<dyn CookieStore>, opts: LoginOptions) -> Resu
                                 next_poll = Instant::now() + Duration::from_millis(700);
                             }
                         } else {
-                            let jar = harvest_cookies(&webview, allow_local_fixture);
-                            let (ready, ready_long_enough) = page_state
-                                .lock()
-                                .map(|s| {
-                                    (
-                                        s.ready,
-                                        s.ready_since
-                                            .map(|t| t.elapsed() >= Duration::from_millis(1200))
-                                            .unwrap_or(false),
-                                    )
-                                })
-                                .unwrap_or((false, false));
-                            let page_ok = page_confirmed && !probe_error;
-                            let fresh = is_fresh_login_ready(ready && page_ok, &jar);
-                            log::info!(
-                                "login poll page_ready={} fresh_cookies={} complete_auth={} saved=false",
-                                ready,
-                                fresh,
-                                has_complete_youtube_auth(&jar)
-                            );
-                            if fresh {
-                                fresh_polls += 1;
-                                if fresh_polls >= 2 && ready_long_enough {
-                                    match save_fresh(store_loop.as_ref(), &jar) {
-                                        Ok(count) => {
-                                            log::info!(
-                                                "login window fresh login detected after page load; cookies saved count={count}"
-                                            );
-                                            *outcome_loop.lock().unwrap() =
-                                                LoginOutcome::Saved { cookie_count: count };
-                                        }
-                                        Err(e) => {
-                                            log::warn!("login window fresh save failed: {e:#}");
-                                        }
+                            #[cfg(windows)]
+                            {
+                                let (ready, ready_long_enough) = page_state
+                                    .lock()
+                                    .map(|s| {
+                                        (
+                                            s.ready,
+                                            s.ready_since
+                                                .map(|t| t.elapsed() >= Duration::from_millis(1200))
+                                                .unwrap_or(false),
+                                        )
+                                    })
+                                    .unwrap_or((false, false));
+                                let page_ok = page_confirmed && !probe_error;
+                                let can_request = page_ok
+                                    && ready
+                                    && !cookie_pending
+                                    && cookie_last_request
+                                        .map(|t| now.duration_since(t) >= Duration::from_millis(500))
+                                        .unwrap_or(true);
+                                if can_request {
+                                    cookie_pending = true;
+                                    cookie_last_request = Some(now);
+                                    let target = if allow_local_fixture {
+                                        None
+                                    } else {
+                                        Some("https://music.youtube.com/")
+                                    };
+                                    if let Err(e) = request_win_cookies(&webview, target, cookie_tx.clone()) {
+                                        cookie_pending = false;
+                                        log::debug!("login cookies request start failed: {e:#}");
                                     }
-                                    exiting = true;
-                                    *control_flow = ControlFlow::Exit;
                                 }
-                            } else {
-                                fresh_polls = 0;
+                                let fresh_cached = is_fresh_login_ready(page_ok && ready, &cached_jar);
+                                log::info!(
+                                    "login poll page_ready={} fresh_cookies={} complete_auth={} requested={} saved=false",
+                                    ready,
+                                    fresh_cached,
+                                    has_complete_youtube_auth(&cached_jar),
+                                    can_request || cookie_pending
+                                );
+                                let _ = ready_long_enough;
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                let jar = harvest_cookies(&webview, allow_local_fixture);
+                                let (ready, ready_long_enough) = page_state
+                                    .lock()
+                                    .map(|s| {
+                                        (
+                                            s.ready,
+                                            s.ready_since
+                                                .map(|t| t.elapsed() >= Duration::from_millis(1200))
+                                                .unwrap_or(false),
+                                        )
+                                    })
+                                    .unwrap_or((false, false));
+                                let page_ok = page_confirmed && !probe_error;
+                                let fresh = is_fresh_login_ready(ready && page_ok, &jar);
+                                log::info!(
+                                    "login poll page_ready={} fresh_cookies={} complete_auth={} saved=false",
+                                    ready,
+                                    fresh,
+                                    has_complete_youtube_auth(&jar)
+                                );
+                                if fresh {
+                                    fresh_polls += 1;
+                                    if fresh_polls >= 2 && ready_long_enough {
+                                        match save_fresh(store_loop.as_ref(), &jar) {
+                                            Ok(count) => {
+                                                log::info!(
+                                                    "login window fresh login detected after page load; cookies saved count={count}"
+                                                );
+                                                *outcome_loop.lock().unwrap() =
+                                                    LoginOutcome::Saved { cookie_count: count };
+                                            }
+                                            Err(e) => {
+                                                log::warn!("login window fresh save failed: {e:#}");
+                                            }
+                                        }
+                                        exiting = true;
+                                        *control_flow = ControlFlow::Exit;
+                                    }
+                                } else {
+                                    fresh_polls = 0;
+                                }
                             }
                         }
                     }

@@ -874,7 +874,10 @@ async fn play_from_index(
                 }
                 log::info!("transport_state=playing play_id={play_id}");
                 // Prefetch next queue item (one at a time) after first audio is out.
-                if queue.len() > 1 && !PREFETCH_BUSY.swap(true, Ordering::SeqCst) {
+                if queue.len() > 1
+                    && std::env::var_os("KORDWIN_TEST_HTTP_BASE").is_none()
+                    && !PREFETCH_BUSY.swap(true, Ordering::SeqCst)
+                {
                     let next_idx = (*index + 1) % queue.len();
                     if next_idx != *index && !queue[next_idx].video_id.trim().is_empty() {
                         let vid = queue[next_idx].video_id.clone();

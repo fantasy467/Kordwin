@@ -1,3 +1,4 @@
-// Kordwin Windows resources: application icon + DPI-aware manifest.
+// Kordwin Windows resources: application icon, tray icon + DPI-aware manifest.
 101 ICON "kordwin.ico"
+102 ICON "kordwin-tray.ico"
 1 24 "kordwin.manifest"

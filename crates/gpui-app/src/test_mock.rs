@@ -93,15 +93,19 @@ pub fn auth_ok(headers: &HashMap<String, String>, expected_origin: &str) -> bool
         .unwrap_or(false)
 }
 
+static MOCK_SERVER_LOCK: Mutex<()> = Mutex::new(());
+
 pub struct MockServer {
     pub base: String,
     pub state: Arc<Mutex<MockState>>,
     stop: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
+    _serial: MutexGuard<'static, ()>,
 }
 
 impl MockServer {
     pub fn start() -> Self {
+        let serial = MOCK_SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind mock listener");
         listener
             .set_nonblocking(true)
@@ -136,6 +140,7 @@ impl MockServer {
             state,
             stop,
             join: Some(join),
+            _serial: serial,
         }
     }
 

@@ -500,6 +500,7 @@ impl App {
                 }
             };
             if let Some(h) = hwnd {
+                kordwin_platform_win::native_shell::apply_window_icon(h);
                 let (stx, srx) = std::sync::mpsc::channel();
                 match kordwin_platform_win::media_session::windows_impl::SmtcController::attach_with_events(h, stx) {
                     Ok(c) => {
@@ -1327,14 +1328,17 @@ impl App {
         items: &[TrackItem],
         row: bool,
     ) {
+        // Load every item in the current list, visible-first, with concurrency <= 4.
+        // The old take(8)/take(4) cap left all later rows permanently as placeholders.
         let mut urls: Vec<String> = Vec::new();
-        // Lazy/first-viewport preload budget: only decode covers likely visible without scrolling.
-        // Keep only the first visible viewport hot; row lists are 8 items max.
-        let limit = if row { 8 } else { 4 };
-        for it in items.iter().take(limit) {
+        for it in items {
             if let Some(t) = it.best_thumbnail() {
                 let key = format!("{}{}", if row { "r:" } else { "c:" }, t.url);
-                if !self.covers.contains_key(&key) && self.cover_loading.insert(key) {
+                if !self.covers.contains_key(&key)
+                    && !self.cover_loading.contains(&key)
+                    && !urls.iter().any(|u| u == &t.url)
+                    && self.cover_loading.insert(key)
+                {
                     urls.push(t.url.clone());
                 }
             }
@@ -1342,39 +1346,66 @@ impl App {
         if urls.is_empty() {
             return;
         }
+        let total_urls = urls.len();
+        log::info!("cover_lazy start count={total_urls} row={row} concurrency=4");
         let svc = self.svc.clone();
+        let size = if row { ThumbSize::W60 } else { ThumbSize::W226 };
         cx.spawn_in(window, async move |this, cx| {
-            for url in urls {
-                let svc2 = svc.clone();
-                let u2 = url.clone();
-                let path = cx
-                    .background_executor()
-                    .spawn(async move {
-                        svc2.load_cover(&u2, if row { ThumbSize::W60 } else { ThumbSize::W226 })
-                    })
-                    .await;
-                let _ = this.update_in(cx, |app, _window, cx| {
-                    let key = format!("{}{}", if row { "r:" } else { "c:" }, url);
-                    app.cover_loading.remove(&key);
-                    if let Some(p) = path {
-                        app.covers.insert(key.clone(), p);
-                        if app.covers.len() > 128 {
-                            let evict: Vec<String> = app
-                                .covers
-                                .keys()
-                                .filter(|k| **k != key && !k.starts_with('a'))
-                                .take(app.covers.len() - 96)
-                                .cloned()
-                                .collect();
-                            for k in evict {
-                                app.covers.remove(&k);
-                            }
-                            log::info!("cover path cache trimmed to {} entries", app.covers.len());
+            let mut loaded = 0usize;
+            let mut failed = 0usize;
+            for chunk in urls.chunks(4) {
+                let mut tasks = Vec::new();
+                for url in chunk {
+                    let svc2 = svc.clone();
+                    let u2 = url.clone();
+                    tasks.push(cx.background_executor().spawn(async move {
+                        let first = svc2.load_cover(&u2, size);
+                        if first.is_some() {
+                            return (first, 1usize);
                         }
-                        cx.notify();
+                        // One bounded retry for transient network/proxy failures.
+                        std::thread::sleep(std::time::Duration::from_millis(700));
+                        let second = svc2.load_cover(&u2, size);
+                        (second, 2usize)
+                    }));
+                }
+                for (url, task) in chunk.iter().zip(tasks) {
+                    let (path, attempts) = task.await;
+                    let key = format!("{}{}", if row { "r:" } else { "c:" }, url);
+                    if path.is_some() {
+                        loaded += 1;
+                    } else {
+                        failed += 1;
+                        log::debug!("cover_lazy attempt failed attempts={attempts}");
                     }
-                });
+                    let _ = this.update_in(cx, |app, _window, cx| {
+                        app.cover_loading.remove(&key);
+                        if let Some(p) = path {
+                            app.covers.insert(key.clone(), p);
+                            if app.covers.len() > 128 {
+                                let evict: Vec<String> = app
+                                    .covers
+                                    .keys()
+                                    .filter(|k| **k != key && !k.starts_with('a'))
+                                    .take(app.covers.len() - 96)
+                                    .cloned()
+                                    .collect();
+                                for k in evict {
+                                    app.covers.remove(&k);
+                                }
+                                log::info!(
+                                    "cover path cache trimmed to {} entries",
+                                    app.covers.len()
+                                );
+                            }
+                            cx.notify();
+                        }
+                    });
+                }
             }
+            log::info!(
+                "cover_lazy done total={total_urls} loaded={loaded} failed={failed} row={row}"
+            );
         })
         .detach();
     }

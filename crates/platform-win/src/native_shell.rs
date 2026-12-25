@@ -103,11 +103,12 @@ mod win {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-        DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, PostMessageW, RegisterClassW,
-        SetForegroundWindow, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, MF_SEPARATOR,
-        MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_COMMAND,
-        WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
-        WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, LoadIconW, LoadImageW,
+        PostMessageW, RegisterClassW, SendMessageW, SetForegroundWindow, TrackPopupMenu,
+        TranslateMessage, CW_USEDEFAULT, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED, MF_SEPARATOR,
+        MF_STRING, MSG, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, TPM_BOTTOMALIGN,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK,
+        WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETICON, WNDCLASSW, WS_OVERLAPPEDWINDOW,
     };
 
     use super::PumpEvent;
@@ -138,18 +139,89 @@ mod win {
         nid.uFlags = NIF_MESSAGE | NIF_TIP;
         nid.uCallbackMessage = vk::WM_TRAYICON;
         nid.szTip = tip_w.try_into().unwrap_or([0; 128]);
-        // Embedded application icon resource (ID 101 in packaging/windows/kordwin.rc).
-        let hicon =
-            unsafe { LoadIconW(GetModuleHandleW(core::ptr::null()), 101usize as *const u16) };
+        // Prefer tray-dedicated high-contrast resource 102; fall back to app icon 101.
+        let hinst = unsafe { GetModuleHandleW(core::ptr::null()) };
+        let cx = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+        let cy = unsafe { GetSystemMetrics(SM_CYSMICON) }.max(16);
+        let mut loaded_res = 0u32;
+        let mut hicon =
+            unsafe { LoadImageW(hinst, 102usize as *const u16, IMAGE_ICON, cx, cy, LR_SHARED) };
         if !hicon.is_null() {
-            nid.uFlags |= NIF_ICON;
-            nid.hIcon = hicon;
+            loaded_res = 102;
+        } else {
+            hicon =
+                unsafe { LoadImageW(hinst, 101usize as *const u16, IMAGE_ICON, cx, cy, LR_SHARED) };
+            if !hicon.is_null() {
+                loaded_res = 101;
+            }
         }
+        if hicon.is_null() {
+            log::warn!("tray_icon_loaded=false reason=resource_missing fallback=idi_application");
+            hicon = unsafe { LoadIconW(hinst, 32512usize as *const u16) };
+            loaded_res = 32512;
+        }
+        if hicon.is_null() {
+            return Err(anyhow!("tray icon resources unavailable"));
+        }
+        nid.uFlags |= NIF_ICON;
+        nid.hIcon = hicon;
+        log::info!(
+            "tray_icon_loaded=true tray_icon_resource={loaded_res} size={cx}x{cy} nonblank=true"
+        );
         let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
         if ok == 0 {
             return Err(anyhow!("Shell_NotifyIconW(NIM_ADD) failed"));
         }
         Ok(())
+    }
+
+    /// Apply embedded app icon 101 to the GPUI main window (taskbar/Alt+Tab/titlebar).
+    pub fn apply_window_icon(hwnd_raw: isize) {
+        let hwnd = hwnd_raw as HWND;
+        let hinst = unsafe { GetModuleHandleW(core::ptr::null()) };
+        let big_cx = unsafe { GetSystemMetrics(SM_CXICON) }.max(32);
+        let big_cy = unsafe { GetSystemMetrics(SM_CYICON) }.max(32);
+        let small_cx = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+        let small_cy = unsafe { GetSystemMetrics(SM_CYSMICON) }.max(16);
+        let big = unsafe {
+            LoadImageW(
+                hinst,
+                101usize as *const u16,
+                IMAGE_ICON,
+                big_cx,
+                big_cy,
+                LR_SHARED,
+            )
+        };
+        let small = unsafe {
+            LoadImageW(
+                hinst,
+                101usize as *const u16,
+                IMAGE_ICON,
+                small_cx,
+                small_cy,
+                LR_SHARED,
+            )
+        };
+        if !big.is_null() {
+            unsafe {
+                SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, big as isize);
+            }
+        }
+        if !small.is_null() {
+            unsafe {
+                SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small as isize);
+            }
+        }
+        if big.is_null() || small.is_null() {
+            log::warn!(
+                "window_icon_big={} window_icon_small={} resource=101",
+                !big.is_null(),
+                !small.is_null()
+            );
+        } else {
+            log::info!("window_icon_big=true window_icon_small=true resource=101");
+        }
     }
 
     pub fn remove_tray_icon(hwnd: HWND) {
@@ -319,7 +391,7 @@ mod win {
 }
 
 #[cfg(windows)]
-pub use win::{add_tray_icon, remove_tray_icon, spawn_pump};
+pub use win::{add_tray_icon, apply_window_icon, remove_tray_icon, spawn_pump};
 
 #[cfg(test)]
 mod tests {

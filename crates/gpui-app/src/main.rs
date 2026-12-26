@@ -378,6 +378,7 @@ struct App {
     play_shape: f32,
     hovered_card: Option<String>,
     library_tab: usize,
+    motion_wave_fixture: bool,
     wave_start: Instant,
     home: Option<HomePage>,
     home_loading: bool,
@@ -661,6 +662,7 @@ impl App {
             play_shape: 0.0,
             hovered_card: None,
             library_tab: 0,
+            motion_wave_fixture: false,
             wave_start: Instant::now(),
             home: None,
             home_loading: false,
@@ -2093,6 +2095,7 @@ impl App {
                         }
                         "wave-line" => {
                             app.queue_open = false;
+                            app.motion_wave_fixture = true;
                             app.snapshot.playing = true;
                             app.snapshot.paused = false;
                             app.snapshot.loading = false;
@@ -2167,6 +2170,7 @@ impl App {
                 }
                 if scenario == "wave-line" {
                     let _ = this.update_in(cx, |app, _window, cx| {
+                        app.motion_wave_fixture = false;
                         app.snapshot.playing = false;
                         app.snapshot.paused = true;
                         app.snapshot.current = None;
@@ -6731,7 +6735,8 @@ impl Render for App {
             cx,
         );
         let playing_motion =
-            self.snapshot.playing && !self.snapshot.paused && !self.snapshot.loading;
+            (self.snapshot.playing && !self.snapshot.paused && !self.snapshot.loading)
+                || self.motion_wave_fixture;
         let wave_amp: f32 = spring(
             "wave-amplitude",
             if playing_motion { 1.0f32 } else { 0.0f32 },

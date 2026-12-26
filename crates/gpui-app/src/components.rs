@@ -126,13 +126,9 @@ pub fn press_radius(h: f32, progress: f32) -> f32 {
 }
 
 /// Play/pause main button: paused circle radius 20 <-> playing rounded 12.
-pub fn play_radius(playing: bool, progress: f32) -> f32 {
+pub fn play_radius(_playing: bool, progress: f32) -> f32 {
     let p = progress.clamp(0.0, 1.0);
-    if playing {
-        12.0 * p + 20.0 * (1.0 - p)
-    } else {
-        20.0 * p + 12.0 * (1.0 - p)
-    }
+    20.0 * (1.0 - p) + 12.0 * p
 }
 
 /// Lyrics current line interpolation: opacity .42->1, size 18->24.

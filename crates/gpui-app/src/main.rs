@@ -5935,7 +5935,7 @@ impl App {
             window,
             cx,
         );
-        let play_radius = 20.0 - 8.0 * shape_p.clamp(0.0, 1.0);
+        let play_radius = components::play_radius(playing, shape_p);
         let narrow = window.viewport_size().width.as_f32() < 1000.0;
         let left_w = if narrow { 200.0 } else { 240.0 };
         let right_w = if narrow { 190.0 } else { 210.0 };

@@ -1100,7 +1100,7 @@ jobs:
           $summary = @()
           $ok = $true
           foreach ($sc in @("panel-open","panel-close","nav-switch","card-stagger","theme-switch","rail-toggle","queue-slide","wave-line","reduced-motion","idle")) {
-            $m = [regex]::Match($trace, "KORDWIN_MOTION scenario=" + [regex]::Escape($sc) + " frames=(\d+) avg_ms=([0-9.]+) p95_ms=([0-9.]+) cpu_ms=([0-9.]+)(?: intermediate=(\d+))? trace=\[([^\]]*)\]")
+            $m = [regex]::Match($trace, "KORDWIN_MOTION scenario=" + [regex]::Escape($sc) + " frames=(\d+) avg_ms=([0-9.]+) p95_ms=([0-9.]+) cpu_ms=([0-9.]+)(?: intermediate=(\d+))?[^\r\n]*? trace=\[([^\]]*)\]")
             if (-not $m.Success) { $ok = $false; $summary += "$sc=MISSING"; continue }
             $inter = if ($m.Groups[5].Success) { $m.Groups[5].Value } else { "0" }
             $tr = $m.Groups[6].Value.Split(",") | Where-Object { $_ -ne "" }

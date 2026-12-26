@@ -1795,19 +1795,31 @@ impl App {
         let specs: Vec<(String, ShelfSpec, ScrollHandle)> = {
             let specs = self.shelf_specs.borrow();
             let scrolls = self.shelf_scrolls.borrow();
-            specs
+            let mut all: Vec<(usize, String, ShelfSpec, ScrollHandle)> = specs
                 .iter()
                 .filter(|(k, _)| k.starts_with(prefix))
-                .collect::<Vec<_>>()
-                .into_iter()
-                .enumerate()
-                .filter(|(row, _)| {
+                .filter_map(|(k, v)| {
+                    let vrow = k
+                        .rsplit(':')
+                        .next()
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    scrolls
+                        .get(k)
+                        .map(|h| (vrow, k.clone(), v.clone(), h.clone()))
+                })
+                .collect();
+            // HashMap iteration order is random; sort by shelf's real row index so the
+            // vertical viewport test selects the shelves actually on screen.
+            all.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            all.into_iter()
+                .filter(|(row, _, _, _)| {
                     // Approximate vertical shelf slot; only visible (+1 screen prefetch)
                     // shelves enqueue covers.
                     let y = 120.0 + (*row as f32) * 280.0;
                     y + 310.0 >= scroll_y && y <= scroll_y + vh + 320.0
                 })
-                .filter_map(|(_, (k, v))| scrolls.get(k).map(|h| (k.clone(), v.clone(), h.clone())))
+                .map(|(_, k, v, h)| (k, v, h))
                 .collect()
         };
         let mut shelf_pins: Vec<PathBuf> = Vec::new();

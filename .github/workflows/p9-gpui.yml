@@ -370,10 +370,11 @@ jobs:
           Shot "--light --theme-preset cloud_blue --page 4 --query JayChou --scroll-bottom" "r15-search-bottom-light.png" 6000
           Shot "--dark --theme-preset cloud_blue --page 4 --query JayChou" "r15-search-top-dark.png" 6000
           Shot "--dark --theme-preset cloud_blue --page 4 --query JayChou --scroll-bottom" "r15-search-bottom-dark.png" 6000
-          Shot "--light --theme-preset cloud_blue --page 3 --scroll-y 560" "r15-settings-audio-account-light.png" 3000
-          Shot "--light --theme-preset cloud_blue --page 3 --scroll-y 1180" "r15-settings-system-light.png" 3000
+          Shot "--light --theme-preset cloud_blue --page 3 --scroll-y 300" "r15-settings-system-light.png" 3000
+          Shot "--light --theme-preset cloud_blue --page 3 --scroll-y 640" "r15-settings-audio-account-light.png" 3000
+          Shot "--light --theme-preset cloud_blue --page 3 --scroll-y 980" "r15-settings-account-network-light.png" 3000
           Shot "--light --theme-preset cloud_blue --page 3 --scroll-bottom" "r15-settings-about-light.png" 3000
-          Shot "--dark --theme-preset cloud_blue --page 3 --scroll-y 560" "r15-settings-audio-account-dark.png" 3000
+          Shot "--dark --theme-preset cloud_blue --page 3 --scroll-y 640" "r15-settings-audio-account-dark.png" 3000
           Shot "--dark --theme-preset cloud_blue --page 3 --scroll-bottom" "r15-settings-about-dark.png" 3000
           Shot "--light --theme-preset cloud_blue --page 0 --panel-open --lyrics-fixture $lyr" "r15-lyrics-playing-light.png" 1400
           Shot "--dark --theme-preset cloud_blue --page 0 --panel-open --lyrics-fixture $lyr" "r15-lyrics-playing-dark.png" 1400
@@ -436,7 +437,7 @@ jobs:
             }
           }
           $shotOk = $shotFails.Count -eq 0
-          "R15_UI_SHOTS ok=$shotOk failed=$($shotFails -join ',') shots=19" | Tee-Object -FilePath "out/p9-r15-windows/r15-ui-shots.log"
+          "R15_UI_SHOTS ok=$shotOk failed=$($shotFails -join ',') shots=20" | Tee-Object -FilePath "out/p9-r15-windows/r15-ui-shots.log"
           $poseLog | Out-File -Encoding utf8 (Join-Path $mot "r15-motion-poses.log")
           $poseLog | Out-File -Append -Encoding utf8 "out/p9-r15-windows/r15-motion-poses.log"
           "R15_MOTION_POSES ok=$poseOk scenarios=$($defs.Count) frames_per_scenario=3" | Tee-Object -Append -FilePath "out/p9-r15-windows/r15-motion-poses.log"

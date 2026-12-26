@@ -1495,17 +1495,19 @@ impl App {
             let scroll_y = args.scroll_y;
             let scroll_bottom = args.scroll_bottom;
             cx.spawn_in(window, async move |this, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(500))
-                    .await;
-                let _ = this.update_in(cx, |app, _window, cx| {
-                    if let Some(y) = scroll_y {
-                        app.main_scroll.set_offset(point(px(0.), px(-y)));
-                    } else if scroll_bottom {
-                        app.main_scroll.scroll_to_bottom();
-                    }
-                    cx.notify();
-                });
+                for delay_ms in [500u64, 1400, 2400, 3400, 4400] {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(delay_ms))
+                        .await;
+                    let _ = this.update_in(cx, |app, _window, cx| {
+                        if let Some(y) = scroll_y {
+                            app.main_scroll.set_offset(point(px(0.), px(-y)));
+                        } else if scroll_bottom {
+                            app.main_scroll.scroll_to_bottom();
+                        }
+                        cx.notify();
+                    });
+                }
             })
             .detach();
         }
@@ -6086,8 +6088,6 @@ impl App {
                 .w_full()
                 .rounded(px(12.))
                 .bg(p.card)
-
-
                 .child(section_header(
                     p,
                     IconName::Palette,
@@ -6114,105 +6114,122 @@ impl App {
                                         .child("跟随系统会随 Windows 亮暗模式自动切换"),
                                 ),
                         )
-                        .child(
-                            self.fx_segmented(
-                                p,
-                                "theme-mode",
-                                &["跟随系统", "浅色", "深色"],
-                                theme_idx,
-                                86.0,
-                                window,
-                                cx,
-                                Rc::new(|this, ix, window, cx| {
-                                    let pref = match ix {
-                                        0 => ThemePref::System,
-                                        1 => ThemePref::Light,
-                                        _ => ThemePref::Dark,
-                                    };
-                                    this.apply_theme_pref(pref, window, cx);
-                                }),
-                            )                        ),
+                        .child(self.fx_segmented(
+                            p,
+                            "theme-mode",
+                            &["跟随系统", "浅色", "深色"],
+                            theme_idx,
+                            86.0,
+                            window,
+                            cx,
+                            Rc::new(|this, ix, window, cx| {
+                                let pref = match ix {
+                                    0 => ThemePref::System,
+                                    1 => ThemePref::Light,
+                                    _ => ThemePref::Dark,
+                                };
+                                this.apply_theme_pref(pref, window, cx);
+                            }),
+                        )),
                 )
                 .child(
                     v_flex()
                         .gap(px(8.))
                         .child(
-                            h_flex().justify_between().items_center()
-                                .child(div().text_color(p.fg).text_size(px(13.)).child("主题色板"))
-                                .child(div().text_color(p.muted).text_size(px(11.)).child(format!(
-                                    "{}（{} / 13）",
-                                    self.preset_id(),
-                                    self.theme_preset + 1
-                                ))),
-                        )
-                        .child(
                             h_flex()
-                                .flex_wrap()
-                                .gap(px(8.))
-                                .children((0..theme::PRESET_COUNT).map(|idx| {
-                                    let selected = self.theme_preset == idx;
-                                    let color = theme::swatch(idx, self.dark);
-                                    let check_color: Hsla = if self.dark { gpui_kit::rgb(0x1D1B20).into() } else { gpui_kit::rgb(0xFFFFFF).into() };
-                                    {
-                                        let pid = format!("theme-preset-{idx}");
-                                        let pp = self.fx_press_progress(&pid, window, cx);
-                                        let ph = self.hover_id.as_deref() == Some(pid.as_str());
-                                        let hv: f32 = spring(
-                                            format!("theme-swatch-hover-{idx}"),
-                                            if ph { 1.0f32 } else { 0.0f32 },
-                                            components::EXPRESSIVE_FAST_SPATIAL.kit(0.002),
-                                            window,
-                                            cx,
-                                        );
-                                        let sc = components::press_scale(pp) * (1.0 + 0.08 * hv.clamp(0.0, 1.0));
-                                        let cell = fx_bounds();
-                                        let cell_d = cell.clone();
-                                        let ph_id = pid.clone();
-                                        let pd_id = pid.clone();
-                                        let pu_id = pid.clone();
-                                        div()
-                                            .id(format!("theme-preset-{idx}"))
-                                            .relative()
-                                            .overflow_hidden()
-                                            .w(px(36.))
-                                            .h(px(36.))
-                                            .rounded(px(18.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .when(selected, |r| r.bg(color.opacity(0.18)))
-                                            .on_hover(cx.listener(move |this, h: &bool, _w, cx| this.fx_hover(&ph_id, *h, cx)))
-                                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
+                                .justify_between()
+                                .items_center()
+                                .child(div().text_color(p.fg).text_size(px(13.)).child("主题色板"))
+                                .child(div().text_color(p.muted).text_size(px(11.)).child(
+                                    format!(
+                                        "{}（{} / 13）",
+                                        self.preset_id(),
+                                        self.theme_preset + 1
+                                    ),
+                                )),
+                        )
+                        .child(h_flex().flex_wrap().gap(px(8.)).children(
+                            (0..theme::PRESET_COUNT).map(|idx| {
+                                let selected = self.theme_preset == idx;
+                                let color = theme::swatch(idx, self.dark);
+                                let check_color: Hsla = if self.dark {
+                                    gpui_kit::rgb(0x1D1B20).into()
+                                } else {
+                                    gpui_kit::rgb(0xFFFFFF).into()
+                                };
+                                {
+                                    let pid = format!("theme-preset-{idx}");
+                                    let pp = self.fx_press_progress(&pid, window, cx);
+                                    let ph = self.hover_id.as_deref() == Some(pid.as_str());
+                                    let hv: f32 = spring(
+                                        format!("theme-swatch-hover-{idx}"),
+                                        if ph { 1.0f32 } else { 0.0f32 },
+                                        components::EXPRESSIVE_FAST_SPATIAL.kit(0.002),
+                                        window,
+                                        cx,
+                                    );
+                                    let sc = components::press_scale(pp)
+                                        * (1.0 + 0.08 * hv.clamp(0.0, 1.0));
+                                    let cell = fx_bounds();
+                                    let cell_d = cell.clone();
+                                    let ph_id = pid.clone();
+                                    let pd_id = pid.clone();
+                                    let pu_id = pid.clone();
+                                    div()
+                                        .id(format!("theme-preset-{idx}"))
+                                        .relative()
+                                        .overflow_hidden()
+                                        .w(px(36.))
+                                        .h(px(36.))
+                                        .rounded(px(18.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .when(selected, |r| r.bg(color.opacity(0.18)))
+                                        .on_hover(cx.listener(move |this, h: &bool, _w, cx| {
+                                            this.fx_hover(&ph_id, *h, cx)
+                                        }))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
                                                 let (x, y, ww, hh) = fx_local(&cell_d, ev);
                                                 this.fx_press_down(&pd_id, x, y, ww, hh, w, cx);
-                                            }))
-                                            .on_mouse_up(MouseButton::Left, cx.listener(move |this, _ev: &MouseUpEvent, _w, cx| this.fx_press_up(&pu_id, cx)))
-                                            .child(fx_probe(cell))
-                                            .child(self.fx_hover_layer(p, &pid, 18., window, cx))
-                                            .aria_label(theme::PRESETS[idx].name_zh)
-                                            .child(
-                                                div()
-                                                    .w(px(28. * sc))
-                                                    .h(px(28. * sc))
-                                                    .rounded(px(14. * sc))
-                                                    .bg(color)
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .when(selected, |r| r.child(
+                                            }),
+                                        )
+                                        .on_mouse_up(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _ev: &MouseUpEvent, _w, cx| {
+                                                this.fx_press_up(&pu_id, cx)
+                                            }),
+                                        )
+                                        .child(fx_probe(cell))
+                                        .child(self.fx_hover_layer(p, &pid, 18., window, cx))
+                                        .aria_label(theme::PRESETS[idx].name_zh)
+                                        .child(
+                                            div()
+                                                .w(px(28. * sc))
+                                                .h(px(28. * sc))
+                                                .rounded(px(14. * sc))
+                                                .bg(color)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .when(selected, |r| {
+                                                    r.child(
                                                         Icon::new(IconName::Check)
                                                             .with_size(px(14.))
                                                             .text_color(check_color),
-                                                    )),
-                                            )
-                                            .child(self.fx_ripple_el(p, &pid))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.apply_theme_preset(idx, window, cx);
-                                            }))
-                                    }
-                                })),
-                        ),
+                                                    )
+                                                }),
+                                        )
+                                        .child(self.fx_ripple_el(p, &pid))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.apply_theme_preset(idx, window, cx);
+                                        }))
+                                }
+                            }),
+                        )),
                 )
                 .child(
                     h_flex()
@@ -6228,85 +6245,38 @@ impl App {
                                 .gap(px(2.))
                                 .child(div().text_color(p.fg).text_size(px(13.)).child("首页布局"))
                                 .child(
-                                    div()
-                                        .text_color(p.muted)
-                                        .text_size(px(11.))
-                                        .child("默认为当前版；可切换编辑精选紧凑布局或大封面聚焦布局"),
+                                    div().text_color(p.muted).text_size(px(11.)).child(
+                                        "默认为当前版；可切换编辑精选紧凑布局或大封面聚焦布局",
+                                    ),
                                 ),
                         )
-                        .child(
-                            self.fx_segmented(
-                                p,
-                                "home-layout",
-                                &["默认", "编辑精选", "大封面"],
-                                if self.home_layout == "a" { 1 } else if self.home_layout == "b" { 2 } else { 0 },
-                                86.0,
-                                window,
-                                cx,
-                                Rc::new(|this, ix, _w, cx| {
-                                    let next = match ix {
-                                        1 => "a",
-                                        2 => "b",
-                                        _ => "default",
-                                    };
-                                    this.home_layout = next.to_string();
-                                    let _ = this.svc.store.set("home_layout", next);
-                                    log::info!("home layout variant={} changed_by=settings", next);
-                                    cx.notify();
-                                }),
-                            )                        ),
-                )
-                .when(cfg!(windows), |r| {
-                    r.child(
-                        v_flex()
-                            .gap(px(10.))
-                            .p(px(12.))
-                            .rounded(px(12.))
-                            .bg(p.bg)
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .items_center()
-                                    .min_h(px(52.))
-                                    .w_full()
-                                    .px(px(12.))
-                                    .rounded(px(4.))
-                                    .hover(|s| s.bg(p.hover))
-                                    .child(
-                                        v_flex()
-                                            .gap(px(2.))
-                                            .child(div().text_color(p.fg).text_size(px(13.)).child("跟随系统界面字体（兼容 noMeiryoUI）"))
-                                            .child(
-                                                div()
-                                                    .text_color(p.muted)
-                                                    .text_size(px(11.))
-                                                    .child("开启后读取 Windows 系统消息字体，重启应用生效；图标字体与等宽字体不受影响。"),
-                                            ),
-                                    )
-                                    .child(
-                                        self.fx_switch(
-                                            p,
-                                            "follow-system-font",
-                                            self.follow_system_font,
-                                            window,
-                                            cx,
-                                            |this, v, _w, cx| {
-                                                this.follow_system_font = v;
-                                                let saved = fonts::write_follow_system_font_setting(&this.svc.store, v);
-                                                log::info!("follow_system_font changed value={v} saved={saved} restart_required=true");
-                                                cx.notify();
-                                            },
-                                        ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_color(p.muted)
-                                    .text_size(px(11.))
-                                    .child(format!("当前状态（只读，重启生效）：{}", fonts::status_summary(&self.system_font_res))),
-                            ),
-                    )
-                }),
+                        .child(self.fx_segmented(
+                            p,
+                            "home-layout",
+                            &["默认", "编辑精选", "大封面"],
+                            if self.home_layout == "a" {
+                                1
+                            } else if self.home_layout == "b" {
+                                2
+                            } else {
+                                0
+                            },
+                            86.0,
+                            window,
+                            cx,
+                            Rc::new(|this, ix, _w, cx| {
+                                let next = match ix {
+                                    1 => "a",
+                                    2 => "b",
+                                    _ => "default",
+                                };
+                                this.home_layout = next.to_string();
+                                let _ = this.svc.store.set("home_layout", next);
+                                log::info!("home layout variant={} changed_by=settings", next);
+                                cx.notify();
+                            }),
+                        )),
+                ),
         );
         let mut sys_card = v_flex()
             .gap(px(2.))
@@ -8322,8 +8292,13 @@ impl App {
                                 )
                                 .child(fx_probe(cell))
                                 .child(self.fx_hover_layer(p, &lid, 8., window, cx))
-                                .text_color(if is_active { p.accent } else { p.fg })
-                                .opacity(opacity)
+                                .items_center()
+                                .min_h(px(size + 14.0))
+                                .text_color(if is_active {
+                                    p.accent
+                                } else {
+                                    p.fg.opacity(opacity)
+                                })
                                 .text_size(px(size))
                                 .line_height(px(size + 10.0))
                                 .font_weight(fonts::floor_weight(if is_active {
@@ -10020,8 +9995,8 @@ fn main() {
             };
             let forced_size = args2.window_size.is_some();
             let (x, y, w, h) = if let Some((tw, th)) = args2.window_size {
-                // Test-only fixed logical viewport (small-window and DPI screenshots).
-                clamp_window_bounds((x, y, tw, th), (0.0, 0.0, 1280.0, 800.0))
+                // Test-only fixed logical viewport (small-window, wide 3-column and DPI screenshots).
+                (0.0, 0.0, tw.clamp(880.0, 1920.0), th.clamp(560.0, 1200.0))
             } else {
                 (x, y, w, h)
             };

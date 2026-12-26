@@ -218,7 +218,7 @@ mod tests {
         let (a, b, m) = loading_shape_mix(0.0);
         assert_eq!((a, b), (0, 1));
         assert!(m == 0.0);
-        let (_, _, m2) = loading_shape_mix(600.0);
+        let (_, _, m2) = loading_shape_mix(640.0);
         assert!(m2 > 0.0);
         assert!((rail_width(0.0) - 76.0).abs() < 1e-6);
         assert!((rail_width(1.0) - 208.0).abs() < 1e-6);

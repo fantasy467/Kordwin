@@ -1100,12 +1100,13 @@ jobs:
           $summary = @()
           $ok = $true
           foreach ($sc in @("panel-open","panel-close","nav-switch","card-stagger","theme-switch","rail-toggle","queue-slide","wave-line","reduced-motion","idle")) {
-            $m = [regex]::Match($trace, "KORDWIN_MOTION scenario=" + [regex]::Escape($sc) + " frames=(\d+) avg_ms=([0-9.]+) p95_ms=([0-9.]+) cpu_ms=([0-9.]+) intermediate=(\d+) trace=\[([^\]]*)\]")
+            $m = [regex]::Match($trace, "KORDWIN_MOTION scenario=" + [regex]::Escape($sc) + " frames=(\d+) avg_ms=([0-9.]+) p95_ms=([0-9.]+) cpu_ms=([0-9.]+)(?: intermediate=(\d+))? trace=\[([^\]]*)\]")
             if (-not $m.Success) { $ok = $false; $summary += "$sc=MISSING"; continue }
+            $inter = if ($m.Groups[5].Success) { $m.Groups[5].Value } else { "0" }
             $tr = $m.Groups[6].Value.Split(",") | Where-Object { $_ -ne "" }
             $first = if ($tr.Count -gt 0) { $tr[0] } else { "0" }
             $last = if ($tr.Count -gt 0) { $tr[$tr.Count-1] } else { "0" }
-            $summary += "$sc frames=$($m.Groups[1].Value) sample_window_ms=$(([double]$m.Groups[1].Value) * ([double]$m.Groups[2].Value)) avg_ms=$($m.Groups[2].Value) p95_ms=$($m.Groups[3].Value) intermediate=$($m.Groups[5].Value) start=$first end=$last"
+            $summary += "$sc frames=$($m.Groups[1].Value) sample_window_ms=$(([double]$m.Groups[1].Value) * ([double]$m.Groups[2].Value)) avg_ms=$($m.Groups[2].Value) p95_ms=$($m.Groups[3].Value) intermediate=$inter start=$first end=$last"
           }
           $shots = @("r14-home-rail-collapsed-dark.png","r14-home-rail-collapsed-light.png","r14-queue-open-dark.png","r14-queue-open-light.png","r14-lyrics-dark.png","r14-lyrics-light.png","r14-player-880x560-dark.png","r14-settings-cloud-blue-light.png","r14-settings-monochrome-light.png","r14-settings-lavender-dark.png")
           foreach ($sh in $shots) {

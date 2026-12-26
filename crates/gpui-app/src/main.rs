@@ -37,8 +37,8 @@ use engine::{PlaybackSnapshot, PlayerEngine, QueueItem};
 use geometry::clamp_window_bounds;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{
-    spring, transition, Easing, MotionReveal, Presence, PresencePhase, Selectable as _, Sequence,
-    Stagger, StaggerOrigin, Transition,
+    spring, transition, Easing, Presence, PresencePhase, Selectable as _, Sequence, Stagger,
+    StaggerOrigin, Transition,
 };
 use gpui_kit::component::{
     button::{Button, ButtonGroup, ButtonVariants as _},
@@ -6754,12 +6754,11 @@ impl Render for App {
         };
         let panel = if sample.phase != PresencePhase::Absent {
             Some(
-                MotionReveal::new(
-                    "now-playing-reveal",
-                    sample.progress,
-                    self.render_now_playing(&p, sample.progress, window, cx),
-                )
-                .into_any_element(),
+                div()
+                    .size_full()
+                    .opacity(sample.progress.clamp(0.0, 1.0))
+                    .child(self.render_now_playing(&p, sample.progress, window, cx))
+                    .into_any_element(),
             )
         } else {
             None
@@ -6805,6 +6804,7 @@ impl Render for App {
             None
         };
         v_flex()
+            .relative()
             .size_full()
             .bg(p.bg)
             .text_color(p.fg)
@@ -6950,6 +6950,8 @@ impl Render for App {
                         .left(px(0.))
                         .right(px(0.))
                         .bottom(px(0.))
+                        .w_full()
+                        .h_full()
                         .child(pnl),
                 )
             })

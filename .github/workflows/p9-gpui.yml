@@ -25,7 +25,7 @@ permissions:
 env:
   RUSTUP_TOOLCHAIN: "1.100.1"
   CARGO_PROFILE_TEST_DEBUG: "0"
-  KORDWIN_DATA_DIR: "out/p9-r11-windows/data"
+  KORDWIN_DATA_DIR: "out/p9-r14-windows/data"
 
 jobs:
   gpui-windows:
@@ -46,38 +46,52 @@ jobs:
       - name: Cache Cargo (P9 GPUI root)
         uses: Swatinem/rust-cache@v2
         with:
-          key: p9-r11-gpui-root
+          key: p9-r14-gpui-root
           workspaces: |
             . -> target
 
       - name: Prepare output
         shell: powershell
         run: |
-          New-Item -ItemType Directory -Force -Path out/p9-r11-windows, out/p9-r11-windows/data, out/p9-r11-windows/screenshots | Out-Null
+          New-Item -ItemType Directory -Force -Path out/p9-r14-windows, out/p9-r14-windows/data, out/p9-r14-windows/screenshots | Out-Null
           Add-Type -AssemblyName System.Windows.Forms
           $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-          "SCREEN=$($b.Width)x$($b.Height)" | Out-File -Encoding utf8 out/p9-r11-windows/display.log
+          "SCREEN=$($b.Width)x$($b.Height)" | Out-File -Encoding utf8 out/p9-r14-windows/display.log
+
+      - name: R14 static UI audit (zero borders, zero hardcoded fonts, no spinners)
+        shell: powershell
+        run: |
+          $src = Get-Content "crates/gpui-app/src/main.rs" -Raw
+          $theme = Get-Content "crates/gpui-app/src/theme.rs" -Raw
+          $border = ([regex]::Matches($src, "\.border_(?:1|b_1|t_1|l_1|r_1)\(\)")).Count
+          $hardFont = ([regex]::Matches($src, 'font_family\("(?:Microsoft YaHei UI|Segoe UI)"\)')).Count
+          $spinner = ([regex]::Matches($src, "Spinner::new|CircularProgressIndicator|SegmentedButton|NavigationDrawer")).Count
+          $presets = ([regex]::Matches($theme, "name_zh:\s*\"")).Count
+          $mono = ($theme -match '#F4F4F5') -and ($theme -match '#121212') -and ($theme -match '#5B72A4') -and ($theme -match '#BACDF7')
+          $ok = ($border -eq 0) -and ($hardFont -eq 0) -and ($spinner -eq 0) -and ($presets -eq 13) -and $mono
+          "R14_STATIC_AUDIT border_hits=$border hardcoded_font_hits=$hardFont forbidden_components=$spinner theme_presets=$presets cloud_blue_monochrome=$mono ok=$ok" | Tee-Object -FilePath "out/p9-r14-windows/r14-static-audit.log"
+          if (-not $ok) { throw "R14 static UI audit failed" }
 
       - name: Format check (gpui-app)
         shell: powershell
         run: |
-          cmd /c "cargo fmt --check -p kordwin-gpui-app -p kordwin-ytm-auth -p kordwin-core -p ytm-api > out\p9-r11-windows\fmt.log 2>&1"
+          cmd /c "cargo fmt --check -p kordwin-gpui-app -p kordwin-ytm-auth -p kordwin-core -p ytm-api > out\p9-r14-windows\fmt.log 2>&1"
           $code = $LASTEXITCODE
-          Get-Content out/p9-r11-windows/fmt.log -ErrorAction SilentlyContinue | Select-Object -Last 80
+          Get-Content out/p9-r14-windows/fmt.log -ErrorAction SilentlyContinue | Select-Object -Last 80
           exit $code
 
       - name: Clippy (gpui-app)
         shell: powershell
         run: |
-          cmd /c "cargo clippy -p kordwin-gpui-app -p kordwin-ytm-auth -p kordwin-core -p ytm-api --all-targets -- -D warnings > out\p9-r11-windows\clippy.log 2>&1"
+          cmd /c "cargo clippy -p kordwin-gpui-app -p kordwin-ytm-auth -p kordwin-core -p ytm-api --all-targets -- -D warnings > out\p9-r14-windows\clippy.log 2>&1"
           $code = $LASTEXITCODE
-          Get-Content out/p9-r11-windows/clippy.log -ErrorAction SilentlyContinue | Select-Object -Last 120
+          Get-Content out/p9-r14-windows/clippy.log -ErrorAction SilentlyContinue | Select-Object -Last 120
           exit $code
 
       - name: Unit tests (gpui-app + auth/core/api regression)
         shell: powershell
         run: |
-          $log = "out\p9-r11-windows\test.log"
+          $log = "out\p9-r14-windows\test.log"
           cmd /c "cargo test -p kordwin-gpui-app -- --nocapture > $log 2>&1"
           $code = $LASTEXITCODE
           cmd /c "cargo test -p kordwin-ytm-auth --features login-window -- --nocapture >> $log 2>&1"
@@ -93,34 +107,34 @@ jobs:
         shell: powershell
         run: |
           . .\spike\scripts\win-ui-harness.ps1
-          $code = Run-CargoBuild -ManifestPath "Cargo.toml" -OutDir "out/p9-r11-windows" -Tag "p9-gpui" -TimeoutMs 5400000
+          $code = Run-CargoBuild -ManifestPath "Cargo.toml" -OutDir "out/p9-r14-windows" -Tag "p9-gpui" -TimeoutMs 5400000
           if ($code -ne 0) { exit 1 }
           $exe = (Resolve-Path "target/release/kordwin.exe").Path
-          Copy-Item $exe "out/p9-r11-windows/kordwin.exe" -Force
-          "EXE_BYTES=$((Get-Item $exe).Length) EXE=$exe" | Out-File -Encoding utf8 out/p9-r11-windows/exe-size.log
+          Copy-Item $exe "out/p9-r14-windows/kordwin.exe" -Force
+          "EXE_BYTES=$((Get-Item $exe).Length) EXE=$exe" | Out-File -Encoding utf8 out/p9-r14-windows/exe-size.log
 
       - name: CLI self-check and system_font.log (no secrets / paths)
         shell: powershell
         run: |
           . .\spike\scripts\win-ui-harness.ps1
-          $exe = (Resolve-Path "out/p9-r11-windows/kordwin.exe").Path
+          $exe = (Resolve-Path "out/p9-r14-windows/kordwin.exe").Path
           $prevData = $env:KORDWIN_DATA_DIR
           $ok = $false
           $fail = ""
           try {
-            $scData = "out/p9-r11-smoke/selfcheck-data"
+            $scData = "out/p9-r14-smoke/selfcheck-data"
             if (Test-Path $scData) { Remove-Item $scData -Recurse -Force }
             $env:KORDWIN_DATA_DIR = $scData
             New-Item -ItemType Directory -Force -Path $scData | Out-Null
-            $c1 = Run-Captured -Exe $exe -ArgumentLine "--self-check" -OutPath "out/p9-r11-windows/font-cli-self-check.log" -ErrPath "out/p9-r11-windows/font-cli-self-check.err.log" -TimeoutMs 60000
-            $t1 = (Get-Content "out/p9-r11-windows/font-cli-self-check.log" -Raw -ErrorAction SilentlyContinue)
-            $ok1 = ($c1 -eq 0) -and ($t1 -match "stage=P9-R11") -and ($t1 -match "session_status=Anonymous") -and ($t1 -match "last_validation=not_attempted") -and ($t1 -match "proxy_mode=") -and ($t1 -match "ui_font_source=system_font") -and ($t1 -match "ui_font_source_key=none") -and ($t1 -match "ui_font_family=\.SystemUIFont") -and ($t1 -match "ui_font_mode=disabled") -and ($t1 -match "ui_font_base_weight=400") -and ($t1 -match "ui_font_actual_family=\.SystemUIFont") -and ($t1 -match "ui_font_installed=true") -and ($t1 -match "dpi_scale=") -and ($t1 -match "self_check=ok")
-            $sf = "out/p9-r11-windows/font-cli-system-font.log"
+            $c1 = Run-Captured -Exe $exe -ArgumentLine "--self-check" -OutPath "out/p9-r14-windows/font-cli-self-check.log" -ErrPath "out/p9-r14-windows/font-cli-self-check.err.log" -TimeoutMs 60000
+            $t1 = (Get-Content "out/p9-r14-windows/font-cli-self-check.log" -Raw -ErrorAction SilentlyContinue)
+            $ok1 = ($c1 -eq 0) -and ($t1 -match "stage=P9-R14") -and ($t1 -match "session_status=Anonymous") -and ($t1 -match "last_validation=not_attempted") -and ($t1 -match "proxy_mode=") -and ($t1 -match "ui_font_source=system_font") -and ($t1 -match "ui_font_source_key=none") -and ($t1 -match "ui_font_family=\.SystemUIFont") -and ($t1 -match "ui_font_mode=disabled") -and ($t1 -match "ui_font_base_weight=400") -and ($t1 -match "ui_font_actual_family=\.SystemUIFont") -and ($t1 -match "ui_font_installed=true") -and ($t1 -match "dpi_scale=") -and ($t1 -match "self_check=ok")
+            $sf = "out/p9-r14-windows/font-cli-system-font.log"
             if (Test-Path (Join-Path $scData "system_font.log")) { Copy-Item (Join-Path $scData "system_font.log") $sf -Force }
             $t2 = Get-Content $sf -Raw -ErrorAction SilentlyContinue
             $ok2 = ($t2 -match '\[SystemFont\] time="') -and ($t2 -match "enabled=false") -and ($t2 -match "config_follow_system_font=false") -and ($t2 -match 'config_json_value="follow_system_font=false"') -and ($t2 -match 'resolve_method="disabled"') -and ($t2 -match 'reason="disabled"') -and ($t2 -match "fallback_used=false") -and ($t2 -match 'font_source="none"') -and ($t2 -match "raw_logfont_face=") -and ($t2 -match "matched_en_us=") -and ($t2 -match "matched_localized=") -and ($t2 -match "resolved_family=") -and ($t2 -match "resolved_weight=") -and ($t2 -match "raw_lf_weight=")
             $leak = ($t1 + "`n" + $t2) -match "(?i)SAPISIDHASH\s|Cookie:\s|Authorization:\s|C:\\Users\\"
-            "KORDWIN_CLI_SELF_CHECK self_check_exit=$c1 self_check_ok=$ok1 system_font_log_ok=$ok2 secret_or_path_leak=$leak" | Tee-Object -FilePath "out/p9-r11-windows/font-cli-check.log"
+            "KORDWIN_CLI_SELF_CHECK self_check_exit=$c1 self_check_ok=$ok1 system_font_log_ok=$ok2 secret_or_path_leak=$leak" | Tee-Object -FilePath "out/p9-r14-windows/font-cli-check.log"
             if (-not $ok1) { throw "self-check output assertions failed exit=$c1" }
             if (-not $ok2) { throw "system_font.log assertions failed" }
             if ($leak) { throw "self-check/system_font.log leaked sensitive text" }
@@ -136,7 +150,7 @@ jobs:
       - name: CLI self-check assertion summary
         shell: powershell
         run: |
-          $p = "out/p9-r11-windows/font-cli-check.log"
+          $p = "out/p9-r14-windows/font-cli-check.log"
           $t = Get-Content $p -Raw -ErrorAction SilentlyContinue
           if (-not (Test-Path $p) -or ($t -notmatch "self_check_ok=True") -or ($t -notmatch "system_font_log_ok=True") -or ($t -notmatch "secret_or_path_leak=False")) { exit 1 }
           Get-Content $p
@@ -145,7 +159,7 @@ jobs:
         shell: powershell
         run: |
           Add-Type -AssemblyName System.Drawing
-          $exe = (Resolve-Path "out/p9-r11-windows/kordwin.exe").Path
+          $exe = (Resolve-Path "out/p9-r14-windows/kordwin.exe").Path
           $ext = [System.Drawing.Icon]::ExtractAssociatedIcon($exe)
           if ($null -eq $ext) { Write-Host "ICON_RESOURCE_ASSERT_FAIL no_associated_icon"; exit 1 }
           $eb = $ext.ToBitmap()
@@ -156,7 +170,7 @@ jobs:
               if ($c.A -gt 32) { $opaque++; if ($c.R -lt 230 -or $c.G -lt 230 -or $c.B -lt 230) { $nonwhite++ } }
             }
           }
-          $eb.Save("out/p9-r11-windows/icon-extracted.png", [System.Drawing.Imaging.ImageFormat]::Png)
+          $eb.Save("out/p9-r14-windows/icon-extracted.png", [System.Drawing.Imaging.ImageFormat]::Png)
           if ($opaque -lt ($total * 0.2) -or $nonwhite -lt 20) { Write-Host "ICON_RESOURCE_ASSERT_FAIL opaque=$opaque nonwhite=$nonwhite total=$total"; exit 1 }
           $trayPath = (Resolve-Path "packaging/windows/kordwin-tray.ico").Path
           foreach ($bg in @(@("dark",32,32,32), @("light",243,243,243))) {
@@ -174,7 +188,7 @@ jobs:
                 if ([Math]::Abs($c.R - $br) + [Math]::Abs($c.G - $bgc) + [Math]::Abs($c.B - $bb) -gt 30) { $diff++ }
               }
             }
-            $canvas.Save("out/p9-r11-windows/screenshots/tray-preview-$name.png", [System.Drawing.Imaging.ImageFormat]::Png)
+            $canvas.Save("out/p9-r14-windows/screenshots/tray-preview-$name.png", [System.Drawing.Imaging.ImageFormat]::Png)
             if ($diff -lt 120) { Write-Host "ICON_TRAY_ASSERT_FAIL bg=$name diff=$diff"; exit 1 }
             Write-Host "ICON_TRAY_PREVIEW bg=$name diff_pixels=$diff"
           }
@@ -184,12 +198,12 @@ jobs:
         shell: powershell
         run: |
           . .\spike\scripts\win-ui-harness.ps1
-          $exe = (Resolve-Path "out/p9-r11-windows/kordwin.exe").Path
-          $code = Run-Captured -Exe $exe -ArgumentLine "--smoke" -OutPath "out/p9-r11-windows/kordwin-smoke.out.log" -ErrPath "out/p9-r11-windows/kordwin-smoke.err.log" -TimeoutMs 180000
-          "KORDWIN_SMOKE_EXIT=$code" | Out-File -Append -Encoding utf8 out/p9-r11-windows/kordwin-smoke.out.log
-          Copy-Item "out/p9-r11-windows/data/logs/*" "out/p9-r11-windows/" -ErrorAction SilentlyContinue
-          Get-ChildItem "out/p9-r11-windows/data/logs" -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName "out/p9-r11-windows/kordwin-$($_.Name)" -Force }
-          $out = (Get-Content "out/p9-r11-windows/kordwin-smoke.out.log" -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content "out/p9-r11-windows/kordwin-smoke.err.log" -Raw -ErrorAction SilentlyContinue)
+          $exe = (Resolve-Path "out/p9-r14-windows/kordwin.exe").Path
+          $code = Run-Captured -Exe $exe -ArgumentLine "--smoke" -OutPath "out/p9-r14-windows/kordwin-smoke.out.log" -ErrPath "out/p9-r14-windows/kordwin-smoke.err.log" -TimeoutMs 180000
+          "KORDWIN_SMOKE_EXIT=$code" | Out-File -Append -Encoding utf8 out/p9-r14-windows/kordwin-smoke.out.log
+          Copy-Item "out/p9-r14-windows/data/logs/*" "out/p9-r14-windows/" -ErrorAction SilentlyContinue
+          Get-ChildItem "out/p9-r14-windows/data/logs" -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName "out/p9-r14-windows/kordwin-$($_.Name)" -Force }
+          $out = (Get-Content "out/p9-r14-windows/kordwin-smoke.out.log" -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content "out/p9-r14-windows/kordwin-smoke.err.log" -Raw -ErrorAction SilentlyContinue)
           if ($code -ne 0 -or $out -notmatch "KORDWIN_SMOKE step=settings ok=true" -or $out -notmatch "zero_webview2=true child_processes=0") {
             Write-Host "SMOKE_ASSERT_FAIL exit=$code"
             exit 1
@@ -200,7 +214,7 @@ jobs:
       - name: Tray and window icon log assertion
         shell: powershell
         run: |
-          $logPath = "out/p9-r11-windows/kordwin-kordwin-gpui.log"
+          $logPath = "out/p9-r14-windows/kordwin-kordwin-gpui.log"
           if (-not (Test-Path $logPath)) { Write-Host "ICON_LOG_ASSERT_FAIL missing_log"; exit 1 }
           $txt = Get-Content $logPath -Raw
           if ($txt -notmatch "window_icon_big=true window_icon_small=true resource=101") { Write-Host "ICON_LOG_ASSERT_FAIL window_icon"; exit 1 }
@@ -211,12 +225,12 @@ jobs:
         shell: powershell
         run: |
           . .\spike\scripts\win-ui-harness.ps1
-          $exe = (Resolve-Path "out/p9-r11-windows/kordwin.exe").Path
-          $code = Run-Captured -Exe $exe -ArgumentLine "--audio-smoke" -OutPath "out/p9-r11-windows/audio-smoke.out.log" -ErrPath "out/p9-r11-windows/audio-smoke.err.log" -TimeoutMs 120000
-          "AUDIO_SMOKE_EXIT=$code" | Out-File -Append -Encoding utf8 out/p9-r11-windows/audio-smoke.out.log
-          Get-ChildItem "out/p9-r11-windows/data/logs" -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName "out/p9-r11-windows/audio-log-$($_.Name)" -Force }
-          $out = (Get-Content "out/p9-r11-windows/audio-smoke.out.log" -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content "out/p9-r11-windows/audio-smoke.err.log" -Raw -ErrorAction SilentlyContinue)
-          $log = Get-Content "out/p9-r11-windows/audio-log-kordwin-gpui.log" -Raw -ErrorAction SilentlyContinue
+          $exe = (Resolve-Path "out/p9-r14-windows/kordwin.exe").Path
+          $code = Run-Captured -Exe $exe -ArgumentLine "--audio-smoke" -OutPath "out/p9-r14-windows/audio-smoke.out.log" -ErrPath "out/p9-r14-windows/audio-smoke.err.log" -TimeoutMs 120000
+          "AUDIO_SMOKE_EXIT=$code" | Out-File -Append -Encoding utf8 out/p9-r14-windows/audio-smoke.out.log
+          Get-ChildItem "out/p9-r14-windows/data/logs" -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName "out/p9-r14-windows/audio-log-$($_.Name)" -Force }
+          $out = (Get-Content "out/p9-r14-windows/audio-smoke.out.log" -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content "out/p9-r14-windows/audio-smoke.err.log" -Raw -ErrorAction SilentlyContinue)
+          $log = Get-Content "out/p9-r14-windows/audio-log-kordwin-gpui.log" -Raw -ErrorAction SilentlyContinue
           $m = [regex]::Match($log, "play_summary play_id=\d+ total_click_to_audio_ms=(\d+) bytes_before_first_audio=(\d+) underruns_before_first_audio=(\d+) url_ready_ms=(\d+)")
           $warm = [regex]::Match($log, "js_warm ready_ms=(\d+) sig_preprocessed_ready=true n_preprocessed_ready=true")
           $cacheMiss = $log -match "preprocessed_cache=miss"
@@ -225,9 +239,9 @@ jobs:
           if ($code -eq 0 -and $out -match "AUDIO_REAL_OK" -and $out -match "zero_webview2=true child_processes=0" -and $out -match "KORDWIN_JS_WARM ok=true" -and $m.Success) {
             $total = [int]$m.Groups[1].Value; $bytes = [int]$m.Groups[2].Value; $underruns = [int]$m.Groups[3].Value; $urlReady = [int]$m.Groups[4].Value
             $ok = ($urlReady -le 800) -and ($total -le 3500) -and ($bytes -le 524288) -and ($underruns -eq 0) -and $warm.Success -and (-not $cacheMiss) -and (-not $seekEof)
-            "AUDIO_LATENCY_ASSERT total_click_to_audio_ms=$total url_ready_ms=$urlReady bytes_before_first_audio=$bytes underruns_before_first_audio=$underruns js_warm=$($warm.Success) cache_miss=$cacheMiss seek_buffering=$seekEof ok=$ok" | Tee-Object -FilePath "out/p9-r11-windows/audio-latency-assert.log"
+            "AUDIO_LATENCY_ASSERT total_click_to_audio_ms=$total url_ready_ms=$urlReady bytes_before_first_audio=$bytes underruns_before_first_audio=$underruns js_warm=$($warm.Success) cache_miss=$cacheMiss seek_buffering=$seekEof ok=$ok" | Tee-Object -FilePath "out/p9-r14-windows/audio-latency-assert.log"
           } else {
-            "AUDIO_LATENCY_ASSERT missing exit=$code summary=$($m.Success) warm=$($warm.Success)" | Tee-Object -FilePath "out/p9-r11-windows/audio-latency-assert.log"
+            "AUDIO_LATENCY_ASSERT missing exit=$code summary=$($m.Success) warm=$($warm.Success)" | Tee-Object -FilePath "out/p9-r14-windows/audio-latency-assert.log"
           }
           if ($ok) { Write-Host "AUDIO_ASSERT_OK" } else { Write-Host "AUDIO_ASSERT_FAIL"; throw "real network audio smoke failed hard latency assertions" }
 
@@ -236,16 +250,16 @@ jobs:
         continue-on-error: true
         run: |
           . .\spike\scripts\win-ui-harness.ps1
-          $exe = (Resolve-Path "out/p9-r11-windows/kordwin.exe").Path
-          Measure-ColdStart -Exe $exe -ArgumentLine "--dark --page 0" -LogPath "out/p9-r11-windows/coldstart.log" -Runs 3 -PerRunTimeoutMs 20000
+          $exe = (Resolve-Path "out/p9-r14-windows/kordwin.exe").Path
+          Measure-ColdStart -Exe $exe -ArgumentLine "--dark --page 0" -LogPath "out/p9-r14-windows/coldstart.log" -Runs 3 -PerRunTimeoutMs 20000
 
       - name: Screenshots (base pages + help/about + DPI + 960x640 + motion mid)
         shell: powershell
         continue-on-error: true
         run: |
           . .\spike\scripts\win-ui-harness.ps1
-          $exe = (Resolve-Path "out/p9-r11-windows/kordwin.exe").Path
-          $outDir = (Join-Path (Get-Location) "out/p9-r11-windows/screenshots")
+          $exe = (Resolve-Path "out/p9-r14-windows/kordwin.exe").Path
+          $outDir = (Join-Path (Get-Location) "out/p9-r14-windows/screenshots")
           Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 0" -OutPath (Join-Path $outDir "home-dark.png") -WaitWindowMs 20000 -SettleMs 6000
           Capture-AppScreenshot -Exe $exe -ArgumentLine "--light --page 0" -OutPath (Join-Path $outDir "home-light.png") -WaitWindowMs 20000 -SettleMs 6000
           Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 1" -OutPath (Join-Path $outDir "explore-dark.png") -WaitWindowMs 20000 -SettleMs 6000
@@ -269,7 +283,7 @@ jobs:
           Capture-AppScreenshot -Exe $exe -ArgumentLine "--light --page 0 --window-size 960x640" -OutPath (Join-Path $outDir "small-home-light.png") -WaitWindowMs 20000 -SettleMs 5000 -SkipResize
           Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 3 --window-size 960x640" -OutPath (Join-Path $outDir "small-settings-dark.png") -WaitWindowMs 20000 -SettleMs 3000 -SkipResize
           Capture-AppScreenshot -Exe $exe -ArgumentLine "--light --page 0 --panel-open --window-size 960x640" -OutPath (Join-Path $outDir "small-panel-light.png") -WaitWindowMs 20000 -SettleMs 5000 -SkipResize
-          # P9-R11 selectable home layouts A/B (light+dark 1280x800) and small-window overflow checks.
+          # P9-R14 selectable home layouts A/B (light+dark 1280x800) and small-window overflow checks.
           Capture-AppScreenshot -Exe $exe -ArgumentLine "--home-layout a --dark --page 0" -OutPath (Join-Path $outDir "home-variant-a-dark.png") -WaitWindowMs 20000 -SettleMs 6000
           Capture-AppScreenshot -Exe $exe -ArgumentLine "--home-layout a --light --page 0" -OutPath (Join-Path $outDir "home-variant-a-light.png") -WaitWindowMs 20000 -SettleMs 6000
           Capture-AppScreenshot -Exe $exe -ArgumentLine "--home-layout b --dark --page 0" -OutPath (Join-Path $outDir "home-variant-b-dark.png") -WaitWindowMs 20000 -SettleMs 6000
@@ -285,12 +299,55 @@ jobs:
           }
           exit 0
 
+      - name: R14 theme presets, 880x560, rail/queue/lyrics screenshots
+        shell: powershell
+        run: |
+          . .\spike\scripts\win-ui-harness.ps1
+          $exe = (Resolve-Path "out/p9-r14-windows/kordwin.exe").Path
+          $outDir = (Join-Path (Get-Location) "out/p9-r14-windows/screenshots")
+          $data = "out/p9-r14-smoke/r14-theme-data"
+          if (Test-Path $data) { Remove-Item $data -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $data | Out-Null
+          $prevData = $env:KORDWIN_DATA_DIR
+          $env:KORDWIN_DATA_DIR = $data
+          $c0 = Run-Captured -Exe $exe -ArgumentLine "--self-check" -OutPath "out/p9-r14-windows/r14-theme-default.log" -ErrPath "out/p9-r14-windows/r14-theme-default.err.log" -TimeoutMs 60000
+          $t0 = Get-Content "out/p9-r14-windows/r14-theme-default.log" -Raw -ErrorAction SilentlyContinue
+          $defaultOk = ($c0 -eq 0) -and ($t0 -match "theme_preset=cloud_blue")
+          $cs = Run-Captured -Exe $exe -ArgumentLine "--set-theme-preset monochrome" -OutPath "out/p9-r14-windows/r14-theme-set.log" -ErrPath "out/p9-r14-windows/r14-theme-set.err.log" -TimeoutMs 60000
+          $ts = Get-Content "out/p9-r14-windows/r14-theme-set.log" -Raw -ErrorAction SilentlyContinue
+          $setOk = ($cs -eq 0) -and ($ts -match "KORDWIN_THEME_PRESET_SET ok=true id=monochrome")
+          $c1 = Run-Captured -Exe $exe -ArgumentLine "--self-check" -OutPath "out/p9-r14-windows/r14-theme-persist.log" -ErrPath "out/p9-r14-windows/r14-theme-persist.err.log" -TimeoutMs 60000
+          $t1 = Get-Content "out/p9-r14-windows/r14-theme-persist.log" -Raw -ErrorAction SilentlyContinue
+          $persistOk = ($c1 -eq 0) -and ($t1 -match "theme_preset=monochrome")
+          $env:KORDWIN_DATA_DIR = $prevData
+          $thOk = $defaultOk -and $setOk -and $persistOk
+          "R14_THEME_ASSERT default_ok=$defaultOk set_ok=$setOk persist_ok=$persistOk ok=$thOk" | Tee-Object -FilePath "out/p9-r14-windows/r14-theme-assert.log"
+          if (-not $thOk) { throw "R14 theme preset assertion failed" }
+          Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --theme-preset cloud_blue --page 0" -OutPath (Join-Path $outDir "r14-home-cloud-blue-dark.png") -WaitWindowMs 20000 -SettleMs 6000
+          Capture-AppScreenshot -Exe $exe -ArgumentLine "--light --theme-preset cloud_blue --page 0" -OutPath (Join-Path $outDir "r14-home-cloud-blue-light.png") -WaitWindowMs 20000 -SettleMs 6000
+          Capture-AppScreenshot -Exe $exe -ArgumentLine "--light --theme-preset cloud_blue --page 3" -OutPath (Join-Path $outDir "r14-settings-cloud-blue-light.png") -WaitWindowMs 20000 -SettleMs 3000
+          Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --theme-preset cloud_blue --page 3" -OutPath (Join-Path $outDir "r14-settings-cloud-blue-dark.png") -WaitWindowMs 20000 -SettleMs 3000
+          Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --theme-preset soft_lavender --page 3" -OutPath (Join-Path $outDir "r14-settings-lavender-dark.png") -WaitWindowMs 20000 -SettleMs 3000
+          Capture-AppScreenshot -Exe $exe -ArgumentLine "--light --theme-preset monochrome --page 3" -OutPath (Join-Path $outDir "r14-settings-monochrome-light.png") -WaitWindowMs 20000 -SettleMs 3000
+          Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --theme-preset sage_green --page 0" -OutPath (Join-Path $outDir "r14-home-sage-dark.png") -WaitWindowMs 20000 -SettleMs 6000
+          Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --theme-preset cloud_blue --page 0 --rail-collapsed" -OutPath (Join-Path $outDir "r14-home-rail-collapsed-dark.png") -WaitWindowMs 20000 -SettleMs 6000
+          Capture-AppScreenshot -Exe $exe -ArgumentLine "--light --theme-preset cloud_blue --page 0 --rail-collapsed" -OutPath (Join-Path $outDir "r14-home-rail-collapsed-light.png") -WaitWindowMs 20000 -SettleMs 6000
+          Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --theme-preset cloud_blue --page 0 --window-size 880x560" -OutPath (Join-Path $outDir "r14-home-880x560-dark.png") -WaitWindowMs 20000 -SettleMs 6000 -SkipResize
+          Capture-AppScreenshot -Exe $exe -ArgumentLine "--light --theme-preset cloud_blue --page 0 --window-size 880x560" -OutPath (Join-Path $outDir "r14-home-880x560-light.png") -WaitWindowMs 20000 -SettleMs 6000 -SkipResize
+          Capture-AppScreenshot -Exe $exe -ArgumentLine "--light --theme-preset cloud_blue --page 3 --window-size 880x560" -OutPath (Join-Path $outDir "r14-settings-880x560-light.png") -WaitWindowMs 20000 -SettleMs 3000 -SkipResize
+          Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --theme-preset cloud_blue --page 0 --window-size 880x560 --player-state playing" -OutPath (Join-Path $outDir "r14-player-880x560-dark.png") -WaitWindowMs 20000 -SettleMs 3000 -SkipResize
+          Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --theme-preset cloud_blue --page 0 --player-state playing --queue-open" -OutPath (Join-Path $outDir "r14-queue-open-dark.png") -WaitWindowMs 20000 -SettleMs 3000
+          Capture-AppScreenshot -Exe $exe -ArgumentLine "--light --theme-preset cloud_blue --page 0 --player-state paused --queue-open" -OutPath (Join-Path $outDir "r14-queue-open-light.png") -WaitWindowMs 20000 -SettleMs 3000
+          Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --theme-preset cloud_blue --page 0 --panel-open --lyrics-fixture crates/gpui-app/tests/fixtures/lyrics-demo.lrc" -OutPath (Join-Path $outDir "r14-lyrics-dark.png") -WaitWindowMs 20000 -SettleMs 1200
+          Capture-AppScreenshot -Exe $exe -ArgumentLine "--light --theme-preset cloud_blue --page 0 --panel-open --lyrics-fixture crates/gpui-app/tests/fixtures/lyrics-demo.lrc" -OutPath (Join-Path $outDir "r14-lyrics-light.png") -WaitWindowMs 20000 -SettleMs 1200
+          exit 0
+
       - name: Loading/playing/paused/error state screenshots (960x640 light+dark)
         shell: powershell
         run: |
           . .\spike\scripts\win-ui-harness.ps1
-          $exe = (Resolve-Path "out/p9-r11-windows/kordwin.exe").Path
-          $outDir = (Join-Path (Get-Location) "out/p9-r11-windows/screenshots")
+          $exe = (Resolve-Path "out/p9-r14-windows/kordwin.exe").Path
+          $outDir = (Join-Path (Get-Location) "out/p9-r14-windows/screenshots")
           foreach ($state in @("preparing","buffering","playing","paused","error")) {
             foreach ($theme in @("dark","light")) {
               $shot = Join-Path $outDir "player-state-$state-$theme.png"
@@ -300,15 +357,15 @@ jobs:
               if (-not (Test-Path $shot) -or $txt -match "CAPTURE_FAIL") { throw "state screenshot failed state=$state theme=$theme log=$txt" }
             }
           }
-          "PLAYER_STATE_SCREENSHOTS ok=True states=preparing,buffering,playing,paused,error themes=dark,light size=960x640 shots=10" | Tee-Object -FilePath "out/p9-r11-windows/player-state-screenshots.log"
+          "PLAYER_STATE_SCREENSHOTS ok=True states=preparing,buffering,playing,paused,error themes=dark,light size=960x640 shots=10" | Tee-Object -FilePath "out/p9-r14-windows/player-state-screenshots.log"
 
       - name: Cover viewport lazy smoke (120 rows top/middle/bottom + bounded request count)
         shell: powershell
         run: |
           . .\spike\scripts\win-ui-harness.ps1
-          $exe = (Resolve-Path "out/p9-r11-windows/kordwin.exe").Path
-          $outDir = (Join-Path (Get-Location) "out/p9-r11-windows/screenshots")
-          $logDir = "out/p9-r11-windows/data/logs"
+          $exe = (Resolve-Path "out/p9-r14-windows/kordwin.exe").Path
+          $outDir = (Join-Path (Get-Location) "out/p9-r14-windows/screenshots")
+          $logDir = "out/p9-r14-windows/data/logs"
           $before = @(Get-ChildItem $logDir -Filter "kordwin-gpui.log*" -ErrorAction SilentlyContinue | ForEach-Object { $_.Name + ":" + $_.Length })
           foreach ($pos in @(@("top",0),@("middle",52),@("bottom",114))) {
             $name = $pos[0]; $idx = $pos[1]
@@ -324,16 +381,16 @@ jobs:
           foreach ($m in $matches) { $q = [int]$m.Groups[4].Value; $r = [int]$m.Groups[2].Value - [int]$m.Groups[1].Value; if ($q -gt $maxQueued) { $maxQueued = $q }; if ($r -gt $maxRange) { $maxRange = $r } }
           $fullList = $all -match "cover_lazy start count=120"
           $ok = ($fixtureHits -ge 2) -and ($matches.Count -ge 3) -and ($maxQueued -gt 0) -and ($maxQueued -le 24) -and ($maxRange -le 48) -and (-not $fullList)
-          "COVER_VIEWPORT_ASSERT rows=120 runs=3 queued_events=$($matches.Count) max_queued=$maxQueued max_range=$maxRange fixture_hits=$fixtureHits full_list_enqueue=$fullList ok=$ok" | Tee-Object -FilePath "out/p9-r11-windows/cover-viewport-assert.log"
+          "COVER_VIEWPORT_ASSERT rows=120 runs=3 queued_events=$($matches.Count) max_queued=$maxQueued max_range=$maxRange fixture_hits=$fixtureHits full_list_enqueue=$fullList ok=$ok" | Tee-Object -FilePath "out/p9-r14-windows/cover-viewport-assert.log"
           if (-not $ok) { throw "cover viewport assertion failed" }
 
       - name: Explore 156-item cover fixture (500→recover, bounded queue, two-frame stability, cover_stats)
         shell: powershell
         run: |
           . .\spike\scripts\win-ui-harness.ps1
-          $exe = (Resolve-Path "out/p9-r11-windows/kordwin.exe").Path
-          $outDir = (Join-Path (Get-Location) "out/p9-r11-windows/screenshots")
-          $logDir = "out/p9-r11-windows/data/logs"
+          $exe = (Resolve-Path "out/p9-r14-windows/kordwin.exe").Path
+          $outDir = (Join-Path (Get-Location) "out/p9-r14-windows/screenshots")
+          $logDir = "out/p9-r14-windows/data/logs"
           foreach ($pos in @(@("top",""),@("bottom","--scroll-bottom"),@("top2",""))) {
             $name = $pos[0]; $extra = $pos[1]
             $argsLine = "--dark --page 1 --window-size 960x640 --explore-cover-smoke $extra".Trim()
@@ -372,15 +429,15 @@ jobs:
           $maxIdle = 0; foreach ($m in $idle) { $v = [int]$m.Groups[1].Value; if ($v -gt $maxIdle) { $maxIdle = $v } }
           $idleOk = ($idle.Count -ge 2) -and ($maxIdle -le 10)
           $ok = ($fixtureHits -ge 2) -and ($retryHits -gt 0) -and ($failSeen -gt 0) -and ($stats.Count -gt 0) -and ($lastMissing -eq 0) -and ($maxBytes -gt 0) -and ($maxBytes -le 12582912) -and ($maxQueued -le 60) -and $stability -and $idleOk
-          "COVER_EXPLORE_ASSERT items=156 sections=13 fixture_hits=$fixtureHits retry_hits=$retryHits failures_seen=$failSeen stats_lines=$($stats.Count) last_visible_missing=$lastMissing max_bytes_lru=$maxBytes budget=12582912 max_queued=$maxQueued stability_diff_pixels=$diffPixels idle_samples=$($idle.Count) max_idle_frames=$maxIdle ok=$ok" | Tee-Object -FilePath "out/p9-r11-windows/cover-explore-assert.log"
+          "COVER_EXPLORE_ASSERT items=156 sections=13 fixture_hits=$fixtureHits retry_hits=$retryHits failures_seen=$failSeen stats_lines=$($stats.Count) last_visible_missing=$lastMissing max_bytes_lru=$maxBytes budget=12582912 max_queued=$maxQueued stability_diff_pixels=$diffPixels idle_samples=$($idle.Count) max_idle_frames=$maxIdle ok=$ok" | Tee-Object -FilePath "out/p9-r14-windows/cover-explore-assert.log"
           if (-not $ok) { throw "explore cover fixture assertion failed" }
 
       - name: Login helper fresh-profile lifecycle (stale/cancel/timeout/success + isolation)
         shell: powershell
         run: |
           . .\spike\scripts\win-ui-harness.ps1
-          $exe = (Resolve-Path "out/p9-r11-windows/kordwin.exe").Path
-          $data = "out/p9-r11-smoke/login-data"
+          $exe = (Resolve-Path "out/p9-r14-windows/kordwin.exe").Path
+          $data = "out/p9-r14-smoke/login-data"
           if (Test-Path $data) { Remove-Item $data -Recurse -Force }
           New-Item -ItemType Directory -Force -Path $data | Out-Null
           # Simulate a legacy shared WebView2 profile: helper must never touch it.
@@ -412,12 +469,12 @@ jobs:
               $env:KORDWIN_LOGIN_TEST_AUTOCLOSE_SECS = "$AutoClose"
               if ($CancelMs -gt 0) { $env:KORDWIN_LOGIN_TEST_CANCEL_MS = "$CancelMs" }
               else { Remove-Item Env:\KORDWIN_LOGIN_TEST_CANCEL_MS -ErrorAction SilentlyContinue }
-              $code = Run-Captured -Exe $exe -ArgumentLine "--login-helper-test" -OutPath "out/p9-r11-windows/login-$Name.out.log" -ErrPath "out/p9-r11-windows/login-$Name.err.log" -TimeoutMs $TimeoutMs
-              Get-ChildItem (Join-Path $Data "logs") -Filter "kordwin-gpui.log*" -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName "out/p9-r11-windows/login-helper-app-$Name-$($_.Name)" -Force }
+              $code = Run-Captured -Exe $exe -ArgumentLine "--login-helper-test" -OutPath "out/p9-r14-windows/login-$Name.out.log" -ErrPath "out/p9-r14-windows/login-$Name.err.log" -TimeoutMs $TimeoutMs
+              Get-ChildItem (Join-Path $Data "logs") -Filter "kordwin-gpui.log*" -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName "out/p9-r14-windows/login-helper-app-$Name-$($_.Name)" -Force }
               Start-Sleep -Milliseconds 700
               $wv = @(Get-Process msedgewebview2 -ErrorAction SilentlyContinue).Count
               $helper = @(Get-Process kordwin -ErrorAction SilentlyContinue).Count
-              $out = ((Get-Content "out/p9-r11-windows/login-$Name.out.log" -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content "out/p9-r11-windows/login-$Name.err.log" -Raw -ErrorAction SilentlyContinue)).Trim()
+              $out = ((Get-Content "out/p9-r14-windows/login-$Name.out.log" -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content "out/p9-r14-windows/login-$Name.err.log" -Raw -ErrorAction SilentlyContinue)).Trim()
               return @{ Code=$code; Out=$out; Wv=$wv; Helper=$helper }
             }
             $cookieFile = Join-Path $data "auth\cookies.bin"
@@ -461,8 +518,8 @@ jobs:
             $leftProfiles = @(Get-ChildItem $profilesDir -ErrorAction SilentlyContinue).Count
             if ($leftProfiles -ne 0) { throw "temporary login profiles leaked: $leftProfiles" }
             $logDir = Join-Path $data "logs"
-            Get-ChildItem $logDir -Filter "kordwin-gpui.log*" -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName "out/p9-r11-windows/login-helper-app-$($_.Name)" -Force }
-            $scanFiles = @(Get-ChildItem "out/p9-r11-windows" -Filter "login-*.log*" -ErrorAction SilentlyContinue)
+            Get-ChildItem $logDir -Filter "kordwin-gpui.log*" -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName "out/p9-r14-windows/login-helper-app-$($_.Name)" -Force }
+            $scanFiles = @(Get-ChildItem "out/p9-r14-windows" -Filter "login-*.log*" -ErrorAction SilentlyContinue)
             $scanText = ($scanFiles | ForEach-Object { Get-Content $_.FullName -Raw -ErrorAction SilentlyContinue }) -join "`n"
             if ($scanText -match "fresh_fixture_sapisid|fresh_fixture_sid|fresh_fixture_hsid|stale_only_value") { throw "cookie value leaked into login helper logs" }
             if ($scanText -match "C:\\Users\\") { throw "personal path leaked into login helper logs" }
@@ -479,7 +536,7 @@ jobs:
           }
           $summary = "KORDWIN_LOGIN_HELPER_TEST ok=$ok " + ($results -join " | ")
           if (-not $ok) { $summary += " | fail=$fail" }
-          $summary | Tee-Object -FilePath "out/p9-r11-windows/login-helper-test.log"
+          $summary | Tee-Object -FilePath "out/p9-r14-windows/login-helper-test.log"
           if (-not $ok) { Write-Host "LOGIN_HELPER_ASSERT_FAIL $fail"; exit 1 }
           Write-Host "LOGIN_HELPER_ASSERT_OK"
           exit 0
@@ -488,8 +545,8 @@ jobs:
         shell: powershell
         run: |
           . .\spike\scripts\win-ui-harness.ps1
-          $exe = (Resolve-Path "out/p9-r11-windows/kordwin.exe").Path
-          $base = "out/p9-r11-smoke/proxy-modes"
+          $exe = (Resolve-Path "out/p9-r14-windows/kordwin.exe").Path
+          $base = "out/p9-r14-smoke/proxy-modes"
           if (Test-Path $base) { Remove-Item $base -Recurse -Force }
           New-Item -ItemType Directory -Force -Path $base | Out-Null
           $port = 18474
@@ -527,8 +584,8 @@ jobs:
             Remove-Item Env:\KORDWIN_LOGIN_TEST_LOAD_FAIL_SECS -ErrorAction SilentlyContinue
             Remove-Item Env:\KORDWIN_LOGIN_TEST_AUTO_RETRIES -ErrorAction SilentlyContinue
             Remove-Item Env:\KORDWIN_LOGIN_TEST_RETRY_AFTER_ERROR_MS -ErrorAction SilentlyContinue
-            $outPath = "out/p9-r11-windows/login-proxy-$Name.out.log"
-            $errPath = "out/p9-r11-windows/login-proxy-$Name.err.log"
+            $outPath = "out/p9-r14-windows/login-proxy-$Name.out.log"
+            $errPath = "out/p9-r14-windows/login-proxy-$Name.err.log"
             $code = Run-Captured -Exe $exe -ArgumentLine "--login-helper-test" -OutPath $outPath -ErrPath $errPath -TimeoutMs 30000
             $out = ((Get-Content $outPath -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content $errPath -Raw -ErrorAction SilentlyContinue)).Trim()
             if ($code -ne 2 -or $out -notmatch "outcome=Cancelled" -or $out -notmatch ("proxy_mode=" + $ExpectedMode) -or $out -notmatch ("relay_mode=" + $ExpectedRelay + " relay_served=[1-9]")) {
@@ -537,7 +594,7 @@ jobs:
             $appLog = Join-Path $Data "logs\kordwin-gpui.log"
             if (-not (Test-Path $appLog)) { throw "$Name missing app log" }
             $logTxt = Get-Content $appLog -Raw -ErrorAction SilentlyContinue
-            Copy-Item $appLog "out/p9-r11-windows/login-helper-app-proxy-$Name.log" -Force
+            Copy-Item $appLog "out/p9-r14-windows/login-helper-app-proxy-$Name.log" -Force
             if ($logTxt -notmatch "login page host=[^ ]+ finished=true" -or $logTxt -notmatch "relay_served=[1-9]") { throw "$Name page did not load through relay" }
             if ($logTxt -match "loginuser|loginpass") { throw "$Name credential leaked into helper log" }
             return $out
@@ -575,7 +632,7 @@ jobs:
             $u2 = Get-Content $plog2 -Raw -ErrorAction SilentlyContinue
             if ($u2 -notmatch "CONNECT kordwin-system\.test:$port auth_present=False auth_ok=True allowed=True") { throw "system upstream did not receive CONNECT: $u2" }
 
-            "KORDWIN_LOGIN_PROXY_MODES ok=True direct=direct_loopback manual=upstream_proxy+auth system=registry_upstream" | Tee-Object -FilePath "out/p9-r11-windows/login-proxy-modes.log"
+            "KORDWIN_LOGIN_PROXY_MODES ok=True direct=direct_loopback manual=upstream_proxy+auth system=registry_upstream" | Tee-Object -FilePath "out/p9-r14-windows/login-proxy-modes.log"
             $ok = $true
           } catch {
             $fail = $_.Exception.Message
@@ -595,8 +652,8 @@ jobs:
         shell: powershell
         run: |
           . .\spike\scripts\win-ui-harness.ps1
-          $exe = (Resolve-Path "out/p9-r11-windows/kordwin.exe").Path
-          $base = "out/p9-r11-smoke/error-retry"
+          $exe = (Resolve-Path "out/p9-r14-windows/kordwin.exe").Path
+          $base = "out/p9-r14-smoke/error-retry"
           if (Test-Path $base) { Remove-Item $base -Recurse -Force }
           New-Item -ItemType Directory -Force -Path $base | Out-Null
           $port = 18477
@@ -622,8 +679,8 @@ jobs:
             $env:KORDWIN_LOGIN_TEST_AUTO_RETRIES = "0"
             $env:KORDWIN_LOGIN_TEST_RETRY_AFTER_ERROR_MS = "9000"
             Remove-Item Env:\KORDWIN_LOGIN_TEST_CANCEL_MS -ErrorAction SilentlyContinue
-            $outPath = "out/p9-r11-windows/login-error-retry.out.log"
-            $errPath = "out/p9-r11-windows/login-error-retry.err.log"
+            $outPath = "out/p9-r14-windows/login-error-retry.out.log"
+            $errPath = "out/p9-r14-windows/login-error-retry.err.log"
             $p = Start-Process -FilePath $exe -ArgumentList "--login-helper-test" -PassThru -RedirectStandardOutput $outPath -RedirectStandardError $errPath
             $appLog = Join-Path $data "logs\kordwin-gpui.log"
             $shown = $false
@@ -653,23 +710,23 @@ jobs:
             [WinShot]::ShowWindow($hwnd, 9) | Out-Null
             [WinShot]::SetForegroundWindow($hwnd) | Out-Null
             Start-Sleep -Milliseconds 3200
-            $shot = "out/p9-r11-windows/screenshots/login-error-page-manual.png"
-            $pwShot = "out/p9-r11-windows/screenshots/login-error-page-manual-printwindow.png"
+            $shot = "out/p9-r14-windows/screenshots/login-error-page-manual.png"
+            $pwShot = "out/p9-r14-windows/screenshots/login-error-page-manual-printwindow.png"
             $pwM = Save-WindowScreenshot -Handle $hwnd -Path $pwShot
             $swM = Save-ScreenWindowScreenshot -Handle $hwnd -Path $shot
             $m = $pwM
             if ($null -ne $swM -and ($null -eq $pwM -or $swM.Distinct -gt $pwM.Distinct)) { $m = $swM }
             elseif ($null -ne $pwM) { Copy-Item $pwShot $shot -Force }
-            "LOGIN_ERROR_PAGE_CAPTURE printwindow_nonblack=$($pwM.NonBlackPct) printwindow_distinct=$($pwM.Distinct) screen_nonblack=$($swM.NonBlackPct) screen_distinct=$($swM.Distinct) chosen_nonblack=$($m.NonBlackPct) chosen_distinct=$($m.Distinct)" | Tee-Object -FilePath "out/p9-r11-windows/login-error-page-capture.log"
+            "LOGIN_ERROR_PAGE_CAPTURE printwindow_nonblack=$($pwM.NonBlackPct) printwindow_distinct=$($pwM.Distinct) screen_nonblack=$($swM.NonBlackPct) screen_distinct=$($swM.Distinct) chosen_nonblack=$($m.NonBlackPct) chosen_distinct=$($m.Distinct)" | Tee-Object -FilePath "out/p9-r14-windows/login-error-page-capture.log"
             if ($null -eq $m -or $m.NonBlackPct -lt 20.0 -or $m.Distinct -lt 8) { throw "error page screenshot is blank printwindow=$($pwM.NonBlackPct)/$($pwM.Distinct) screen=$($swM.NonBlackPct)/$($swM.Distinct)" }
-            "LOGIN_ERROR_PAGE_SCREENSHOT shown=true width=$($m.Width) height=$($m.Height) nonblack_pct=$($m.NonBlackPct) distinct=$($m.Distinct)" | Tee-Object -FilePath "out/p9-r11-windows/login-error-page.log"
+            "LOGIN_ERROR_PAGE_SCREENSHOT shown=true width=$($m.Width) height=$($m.Height) nonblack_pct=$($m.NonBlackPct) distinct=$($m.Distinct)" | Tee-Object -FilePath "out/p9-r14-windows/login-error-page.log"
             # Proxy starts working; the test-only timer invokes the same retry handler as the in-page button/F5.
             "ok" | Set-Content -Encoding ascii $state
             if (-not $p.WaitForExit(20000)) { try { $p.Kill() } catch {}; throw "helper did not finish after retry" }
             $out = ((Get-Content $outPath -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content $errPath -Raw -ErrorAction SilentlyContinue)).Trim()
             $code = Get-HelperExitCode $p $outPath $errPath
             $logTxt = Get-Content $appLog -Raw -ErrorAction SilentlyContinue
-            Copy-Item $appLog "out/p9-r11-windows/login-helper-app-retry.log" -Force
+            Copy-Item $appLog "out/p9-r14-windows/login-helper-app-retry.log" -Force
             $ulog = Get-Content $plog -Raw -ErrorAction SilentlyContinue
             if ($code -ne 0 -or $out -notmatch "outcome=Saved \{ cookie_count: [3-9]" -or $out -notmatch "proxy_mode=manual" -or $out -notmatch "relay_mode=upstream_proxy relay_served=[1-9]" -or $out -notmatch "profile_cleaned=true") {
               throw "retry failed exit=$code out=$out"
@@ -683,7 +740,7 @@ jobs:
             $wv = @(Get-Process msedgewebview2 -ErrorAction SilentlyContinue).Count
             $left = @(Get-ChildItem (Join-Path $data "login-profiles") -ErrorAction SilentlyContinue).Count
             if ($wv -ne 0 -or $left -ne 0) { throw "retry cleanup failed wv=$wv profiles=$left" }
-            "LOGIN_ERROR_RETRY ok=True error_page=true retry_mode=test_same_handler success=true exit=0 relay_served_ok=true profile_cleaned=true" | Tee-Object -FilePath "out/p9-r11-windows/login-error-retry.log"
+            "LOGIN_ERROR_RETRY ok=True error_page=true retry_mode=test_same_handler success=true exit=0 relay_served_ok=true profile_cleaned=true" | Tee-Object -FilePath "out/p9-r14-windows/login-error-retry.log"
             $ok = $true
           } catch {
             $fail = $_.Exception.Message
@@ -704,8 +761,8 @@ jobs:
         shell: powershell
         run: |
           . .\spike\scripts\win-ui-harness.ps1
-          $exe = (Resolve-Path "out/p9-r11-windows/kordwin.exe").Path
-          $base = "out/p9-r11-smoke/close-tests"
+          $exe = (Resolve-Path "out/p9-r14-windows/kordwin.exe").Path
+          $base = "out/p9-r14-smoke/close-tests"
           if (Test-Path $base) { Remove-Item $base -Recurse -Force }
           New-Item -ItemType Directory -Force -Path $base | Out-Null
           $port = 18479
@@ -721,8 +778,8 @@ jobs:
             $env:KORDWIN_LOGIN_TEST_URL = "http://127.0.0.1:$port/cancel.html"
             $env:KORDWIN_LOGIN_TEST_AUTOCLOSE_SECS = "60"
             Remove-Item Env:\KORDWIN_LOGIN_TEST_CANCEL_MS -ErrorAction SilentlyContinue
-            $outPath = "out/p9-r11-windows/login-close-$Name.out.log"
-            $errPath = "out/p9-r11-windows/login-close-$Name.err.log"
+            $outPath = "out/p9-r14-windows/login-close-$Name.out.log"
+            $errPath = "out/p9-r14-windows/login-close-$Name.err.log"
             $p = Start-Process -FilePath $exe -ArgumentList "--login-helper-test" -PassThru -RedirectStandardOutput $outPath -RedirectStandardError $errPath
             $hwnd = [IntPtr]::Zero
             $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -732,7 +789,7 @@ jobs:
             }
             if ($hwnd -eq [IntPtr]::Zero) { throw "$Name window not found" }
             Start-Sleep -Milliseconds 700
-            $closeShot = "out/p9-r11-windows/screenshots/login-close-$Name.png"
+            $closeShot = "out/p9-r14-windows/screenshots/login-close-$Name.png"
             $cm = Save-WindowScreenshot -Handle $hwnd -Path $closeShot
             if ($null -eq $cm -or $cm.NonBlackPct -lt 1.0) { throw "$Name screenshot blank" }
             $swRestart = [System.Diagnostics.Stopwatch]::StartNew()
@@ -744,7 +801,7 @@ jobs:
             $code = Get-HelperExitCode $p $outPath $errPath
             $appLog = Join-Path $data "logs\kordwin-gpui.log"
             $logTxt = Get-Content $appLog -Raw -ErrorAction SilentlyContinue
-            Copy-Item $appLog "out/p9-r11-windows/login-helper-app-close-$Name.log" -Force
+            Copy-Item $appLog "out/p9-r14-windows/login-helper-app-close-$Name.log" -Force
             if ($elapsed -gt 2000 -or $code -ne 2 -or $out -notmatch "outcome=Cancelled" -or $out -notmatch "profile_cleaned=true" -or $out -notmatch "relay_mode=direct_loopback relay_served=[1-9]") {
               throw "$Name failed elapsed_ms=$elapsed exit=$code out=$out"
             }
@@ -759,7 +816,7 @@ jobs:
             Start-Sleep -Milliseconds 900
             $a = Run-CloseCase "wm-close" 0x0010 0 "close_requested immediate=true harvest=false"
             $b = Run-CloseCase "alt-f4-sc-close" 0x0112 0xF060 "close_requested immediate=true harvest=false"
-            "KORDWIN_LOGIN_CLOSE_TEST ok=True wm_close $a | alt_f4_sc_close $b" | Tee-Object -FilePath "out/p9-r11-windows/login-close-test.log"
+            "KORDWIN_LOGIN_CLOSE_TEST ok=True wm_close $a | alt_f4_sc_close $b" | Tee-Object -FilePath "out/p9-r14-windows/login-close-test.log"
             $ok = $true
           } catch {
             $fail = $_.Exception.Message
@@ -776,8 +833,8 @@ jobs:
         shell: powershell
         run: |
           . .\spike\scripts\win-ui-harness.ps1
-          $exe = (Resolve-Path "out/p9-r11-windows/kordwin.exe").Path
-          $base = "out/p9-r11-smoke/parent-lifecycle"
+          $exe = (Resolve-Path "out/p9-r14-windows/kordwin.exe").Path
+          $base = "out/p9-r14-smoke/parent-lifecycle"
           if (Test-Path $base) { Remove-Item $base -Recurse -Force }
           New-Item -ItemType Directory -Force -Path $base | Out-Null
           $port = 18480
@@ -796,19 +853,19 @@ jobs:
             $env:KORDWIN_LOGIN_TEST_URL = "http://127.0.0.1:$port/cancel.html"
             $env:KORDWIN_LOGIN_TEST_AUTOCLOSE_SECS = "60"
             Remove-Item Env:\KORDWIN_LOGIN_TEST_CANCEL_MS -ErrorAction SilentlyContinue
-            $p1 = Start-Process -FilePath $exe -ArgumentList "--login-helper-test" -PassThru -RedirectStandardOutput "out/p9-r11-windows/login-parent-first.out.log" -RedirectStandardError "out/p9-r11-windows/login-parent-first.err.log"
+            $p1 = Start-Process -FilePath $exe -ArgumentList "--login-helper-test" -PassThru -RedirectStandardOutput "out/p9-r14-windows/login-parent-first.out.log" -RedirectStandardError "out/p9-r14-windows/login-parent-first.err.log"
             $h1 = [IntPtr]::Zero
             $sw = [System.Diagnostics.Stopwatch]::StartNew()
             while (-not $p1.HasExited -and $sw.ElapsedMilliseconds -lt 12000 -and $h1 -eq [IntPtr]::Zero) {
               $h1 = [WinShot]::FindWindowByPid($p1.Id); if ($h1 -eq [IntPtr]::Zero) { Start-Sleep -Milliseconds 50 }
             }
             if ($h1 -eq [IntPtr]::Zero) { throw "first helper window not found" }
-            $c2 = Run-Captured -Exe $exe -ArgumentLine "--login-helper-test" -OutPath "out/p9-r11-windows/login-parent-duplicate.out.log" -ErrPath "out/p9-r11-windows/login-parent-duplicate.err.log" -TimeoutMs 10000
-            $o2 = ((Get-Content "out/p9-r11-windows/login-parent-duplicate.out.log" -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content "out/p9-r11-windows/login-parent-duplicate.err.log" -Raw -ErrorAction SilentlyContinue)).Trim()
+            $c2 = Run-Captured -Exe $exe -ArgumentLine "--login-helper-test" -OutPath "out/p9-r14-windows/login-parent-duplicate.out.log" -ErrPath "out/p9-r14-windows/login-parent-duplicate.err.log" -TimeoutMs 10000
+            $o2 = ((Get-Content "out/p9-r14-windows/login-parent-duplicate.out.log" -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content "out/p9-r14-windows/login-parent-duplicate.err.log" -Raw -ErrorAction SilentlyContinue)).Trim()
             if ($c2 -ne 7 -or $o2 -notmatch "duplicate=true") { throw "duplicate helper not refused: exit=$c2 out=$o2" }
             if ($p1.HasExited) { throw "first helper exited when duplicate attempted" }
             [WinShot]::PostMessage($h1, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
-            if (-not $p1.WaitForExit(3000) -or (Get-HelperExitCode $p1 "out/p9-r11-windows/login-parent-first.out.log" "out/p9-r11-windows/login-parent-first.err.log") -ne 2) { throw "first helper close failed" }
+            if (-not $p1.WaitForExit(3000) -or (Get-HelperExitCode $p1 "out/p9-r14-windows/login-parent-first.out.log" "out/p9-r14-windows/login-parent-first.err.log") -ne 2) { throw "first helper close failed" }
 
             # 2) Parent disappears: helper detects within <=5s, exits 6, cleans profile/WebView2.
             $d2 = Join-Path $base "parent-gone"
@@ -818,7 +875,7 @@ jobs:
             $env:KORDWIN_DATA_DIR = $d2
             $env:KORDWIN_LOGIN_TEST_URL = "http://127.0.0.1:$port/cancel.html"
             $env:KORDWIN_LOGIN_TEST_AUTOCLOSE_SECS = "60"
-            $p2 = Start-Process -FilePath $exe -ArgumentList "--login-helper-test","--parent-pid",$fake.Id -PassThru -RedirectStandardOutput "out/p9-r11-windows/login-parent-gone.out.log" -RedirectStandardError "out/p9-r11-windows/login-parent-gone.err.log"
+            $p2 = Start-Process -FilePath $exe -ArgumentList "--login-helper-test","--parent-pid",$fake.Id -PassThru -RedirectStandardOutput "out/p9-r14-windows/login-parent-gone.out.log" -RedirectStandardError "out/p9-r14-windows/login-parent-gone.err.log"
             $h2 = [IntPtr]::Zero
             $sw = [System.Diagnostics.Stopwatch]::StartNew()
             $appLog2 = Join-Path $d2 "logs\kordwin-gpui.log"
@@ -834,10 +891,10 @@ jobs:
             while (-not $p2.HasExited -and $swGone.ElapsedMilliseconds -lt 6000) { Start-Sleep -Milliseconds 50; $p2.Refresh() }
             $elapsed = $swGone.ElapsedMilliseconds
             if (-not $p2.HasExited) { try { $p2.Kill() } catch {}; throw "helper survived parent exit >6s" }
-            $out = ((Get-Content "out/p9-r11-windows/login-parent-gone.out.log" -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content "out/p9-r11-windows/login-parent-gone.err.log" -Raw -ErrorAction SilentlyContinue)).Trim()
-            $code = Get-HelperExitCode $p2 "out/p9-r11-windows/login-parent-gone.out.log" "out/p9-r11-windows/login-parent-gone.err.log"
+            $out = ((Get-Content "out/p9-r14-windows/login-parent-gone.out.log" -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content "out/p9-r14-windows/login-parent-gone.err.log" -Raw -ErrorAction SilentlyContinue)).Trim()
+            $code = Get-HelperExitCode $p2 "out/p9-r14-windows/login-parent-gone.out.log" "out/p9-r14-windows/login-parent-gone.err.log"
             $log2 = Get-Content $appLog2 -Raw -ErrorAction SilentlyContinue
-            Copy-Item $appLog2 "out/p9-r11-windows/login-helper-app-parent-gone.log" -Force
+            Copy-Item $appLog2 "out/p9-r14-windows/login-helper-app-parent-gone.log" -Force
             if ($elapsed -gt 5000 -or $code -ne 6 -or $out -notmatch "outcome=ParentGone" -or $out -notmatch "profile_cleaned=true" -or $log2 -notmatch "parent_gone=true") {
               throw "parent-gone failed elapsed_ms=$elapsed exit=$code out=$out"
             }
@@ -856,7 +913,7 @@ jobs:
             $stale.Id | Set-Content -Encoding ascii (Join-Path $d3 "login-helper.pid")
             $env:KORDWIN_DATA_DIR = $d3
             Remove-Item Env:\KORDWIN_LOGIN_TEST_URL -ErrorAction SilentlyContinue
-            $c3 = Run-Captured -Exe $exe -ArgumentLine "--smoke-close-to-tray --dark --page 0" -OutPath "out/p9-r11-windows/login-parent-orphan.out.log" -ErrPath "out/p9-r11-windows/login-parent-orphan.err.log" -TimeoutMs 30000
+            $c3 = Run-Captured -Exe $exe -ArgumentLine "--smoke-close-to-tray --dark --page 0" -OutPath "out/p9-r14-windows/login-parent-orphan.out.log" -ErrPath "out/p9-r14-windows/login-parent-orphan.err.log" -TimeoutMs 30000
             if ($c3 -ne 0) { throw "orphan startup main smoke failed exit=$c3" }
             Start-Sleep -Milliseconds 300
             $stale.Refresh()
@@ -864,7 +921,7 @@ jobs:
             if (Test-Path (Join-Path $d3 "login-profiles")) { throw "stale login-profiles not swept on startup" }
             if (Test-Path (Join-Path $d3 "login-helper.pid")) { throw "stale login-helper.pid not removed" }
 
-            "KORDWIN_LOGIN_PARENT_TEST ok=True duplicate_exit=7 parent_gone_ms=$elapsed parent_gone_exit=6 wv_before=$wvBefore wv_after=0 profile_cleaned=true orphan_startup_cleaned=true" | Tee-Object -FilePath "out/p9-r11-windows/login-parent-test.log"
+            "KORDWIN_LOGIN_PARENT_TEST ok=True duplicate_exit=7 parent_gone_ms=$elapsed parent_gone_exit=6 wv_before=$wvBefore wv_after=0 profile_cleaned=true orphan_startup_cleaned=true" | Tee-Object -FilePath "out/p9-r14-windows/login-parent-test.log"
             $ok = $true
           } catch {
             $fail = $_.Exception.Message
@@ -882,8 +939,8 @@ jobs:
         shell: powershell
         run: |
           . .\spike\scripts\win-ui-harness.ps1
-          $exe = (Resolve-Path "out/p9-r11-windows/kordwin.exe").Path
-          $base = "out/p9-r11-smoke/real-login"
+          $exe = (Resolve-Path "out/p9-r14-windows/kordwin.exe").Path
+          $base = "out/p9-r14-smoke/real-login"
           if (Test-Path $base) { Remove-Item $base -Recurse -Force }
           New-Item -ItemType Directory -Force -Path $base | Out-Null
           ('{"proxy":{"mode":"direct","rules":[],"timeoutMs":8000,"allowDirectFallback":false}}') | Set-Content -Encoding ascii (Join-Path $base "proxy.config")
@@ -899,8 +956,8 @@ jobs:
             Remove-Item Env:\KORDWIN_LOGIN_TEST_LOAD_FAIL_SECS -ErrorAction SilentlyContinue
             Remove-Item Env:\KORDWIN_LOGIN_TEST_AUTO_RETRIES -ErrorAction SilentlyContinue
             Remove-Item Env:\KORDWIN_LOGIN_TEST_RETRY_AFTER_ERROR_MS -ErrorAction SilentlyContinue
-            $outPath = "out/p9-r11-windows/login-real-page.out.log"
-            $errPath = "out/p9-r11-windows/login-real-page.err.log"
+            $outPath = "out/p9-r14-windows/login-real-page.out.log"
+            $errPath = "out/p9-r14-windows/login-real-page.err.log"
             $p = Start-Process -FilePath $exe -ArgumentList "--login-helper-test" -PassThru -RedirectStandardOutput $outPath -RedirectStandardError $errPath
             $appLog = Join-Path $base "logs\kordwin-gpui.log"
             $loaded = $false
@@ -919,7 +976,7 @@ jobs:
               if ($p.HasExited) { throw "real login helper exited before screenshot exit=$($p.ExitCode)" }
               $hwnd = [WinShot]::FindWindowByPid($p.Id)
               if ($hwnd -eq [IntPtr]::Zero) { throw "real login window not found" }
-              $shot = "out/p9-r11-windows/screenshots/login-real-page.png"
+              $shot = "out/p9-r14-windows/screenshots/login-real-page.png"
               $m = Save-WindowScreenshot -Handle $hwnd -Path $shot
               if ($null -eq $m -or $m.NonBlackPct -lt 1.0 -or $m.Distinct -lt 8) { throw "real login screenshot looks blank nonblack=$($m.NonBlackPct) distinct=$($m.Distinct)" }
               $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -930,7 +987,7 @@ jobs:
               $out = ((Get-Content $outPath -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content $errPath -Raw -ErrorAction SilentlyContinue)).Trim()
               $code = Get-HelperExitCode $p $outPath $errPath
               $logTxt = Get-Content $appLog -Raw -ErrorAction SilentlyContinue
-              Copy-Item $appLog "out/p9-r11-windows/login-helper-app-real-page.log" -Force
+              Copy-Item $appLog "out/p9-r14-windows/login-helper-app-real-page.log" -Force
               if ($elapsed -gt 2000 -or ($code -ne 2 -and $code -ne 0) -or $out -notmatch "relay_mode=direct_loopback relay_served=[1-9]") {
                 throw "real login close failed elapsed_ms=$elapsed exit=$code out=$out"
               }
@@ -938,7 +995,7 @@ jobs:
               $wv = @(Get-Process msedgewebview2 -ErrorAction SilentlyContinue).Count
               $left = @(Get-ChildItem (Join-Path $base "login-profiles") -ErrorAction SilentlyContinue).Count
               if ($wv -ne 0 -or $left -ne 0) { throw "real login cleanup failed wv=$wv profiles=$left" }
-              "KORDWIN_REAL_LOGIN_SMOKE result=LOADED screenshot=login-real-page.png width=$($m.Width) height=$($m.Height) nonblack_pct=$($m.NonBlackPct) distinct=$($m.Distinct) close_ms=$elapsed exit=$code relay_served_ok=true profile_cleaned=true" | Tee-Object -FilePath "out/p9-r11-windows/login-real-page.log"
+              "KORDWIN_REAL_LOGIN_SMOKE result=LOADED screenshot=login-real-page.png width=$($m.Width) height=$($m.Height) nonblack_pct=$($m.NonBlackPct) distinct=$($m.Distinct) close_ms=$elapsed exit=$code relay_served_ok=true profile_cleaned=true" | Tee-Object -FilePath "out/p9-r14-windows/login-real-page.log"
               $ok = $true
             } else {
               if (-not $blocked) {
@@ -948,12 +1005,12 @@ jobs:
               if (-not $p.HasExited) { try { $p.Kill() } catch {} }
               Start-Sleep -Milliseconds 600
               $logTxt = if (Test-Path $appLog) { Get-Content $appLog -Raw -ErrorAction SilentlyContinue } else { "" }
-              Copy-Item $appLog "out/p9-r11-windows/login-helper-app-real-page.log" -Force -ErrorAction SilentlyContinue
+              Copy-Item $appLog "out/p9-r14-windows/login-helper-app-real-page.log" -Force -ErrorAction SilentlyContinue
               $hostSeen = if ($logTxt -match "login page host=([^ ]+) started") { $Matches[1] } else { "none" }
               if ($logTxt -match "login helper relay_stopped=true") {
                 # helper exited cleanly enough to have relay evidence
               }
-              "KORDWIN_REAL_LOGIN_SMOKE result=BLOCKED reason=$blockReason host_seen=$hostSeen network=ci_runner_unavailable_or_blocked" | Tee-Object -FilePath "out/p9-r11-windows/login-real-page.log"
+              "KORDWIN_REAL_LOGIN_SMOKE result=BLOCKED reason=$blockReason host_seen=$hostSeen network=ci_runner_unavailable_or_blocked" | Tee-Object -FilePath "out/p9-r14-windows/login-real-page.log"
               $ok = $true
             }
           } catch {
@@ -971,15 +1028,15 @@ jobs:
         shell: powershell
         run: |
           . .\spike\scripts\win-ui-harness.ps1
-          $exe = (Resolve-Path "out/p9-r11-windows/kordwin.exe").Path
-          $data = "out/p9-r11-smoke/proxy-data"
+          $exe = (Resolve-Path "out/p9-r14-windows/kordwin.exe").Path
+          $data = "out/p9-r14-smoke/proxy-data"
           New-Item -ItemType Directory -Force -Path $data | Out-Null
           $prevData = $env:KORDWIN_DATA_DIR
           $env:KORDWIN_DATA_DIR = $data
-          $code = Run-Captured -Exe $exe -ArgumentLine "--proxy-smoke" -OutPath "out/p9-r11-windows/proxy-smoke.out.log" -ErrPath "out/p9-r11-windows/proxy-smoke.err.log" -TimeoutMs 90000
+          $code = Run-Captured -Exe $exe -ArgumentLine "--proxy-smoke" -OutPath "out/p9-r14-windows/proxy-smoke.out.log" -ErrPath "out/p9-r14-windows/proxy-smoke.err.log" -TimeoutMs 90000
           $env:KORDWIN_DATA_DIR = $prevData
-          $out = (Get-Content "out/p9-r11-windows/proxy-smoke.out.log" -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content "out/p9-r11-windows/proxy-smoke.err.log" -Raw -ErrorAction SilentlyContinue)
-          "PROXY_SMOKE_EXIT=$code" | Out-File -Append -Encoding utf8 "out/p9-r11-windows/proxy-smoke.out.log"
+          $out = (Get-Content "out/p9-r14-windows/proxy-smoke.out.log" -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content "out/p9-r14-windows/proxy-smoke.err.log" -Raw -ErrorAction SilentlyContinue)
+          "PROXY_SMOKE_EXIT=$code" | Out-File -Append -Encoding utf8 "out/p9-r14-windows/proxy-smoke.out.log"
           if ($code -ne 0 -or $out -notmatch "KORDWIN_PROXY ok=true" -or $out -notmatch "audio_hot_reload=true") {
             Write-Host "PROXY_SMOKE_ASSERT_FAIL"
             exit 1
@@ -991,16 +1048,16 @@ jobs:
         shell: powershell
         run: |
           . .\spike\scripts\win-ui-harness.ps1
-          $exe = (Resolve-Path "out/p9-r11-windows/kordwin.exe").Path
-          $data = "out/p9-r11-smoke/persist-data"
+          $exe = (Resolve-Path "out/p9-r14-windows/kordwin.exe").Path
+          $data = "out/p9-r14-smoke/persist-data"
           New-Item -ItemType Directory -Force -Path $data | Out-Null
           $prevData = $env:KORDWIN_DATA_DIR
           $env:KORDWIN_DATA_DIR = $data
-          $c1 = Run-Captured -Exe $exe -ArgumentLine "--persist-smoke write" -OutPath "out/p9-r11-windows/persist-write.out.log" -ErrPath "out/p9-r11-windows/persist-write.err.log" -TimeoutMs 30000
-          $c2 = Run-Captured -Exe $exe -ArgumentLine "--persist-smoke read" -OutPath "out/p9-r11-windows/persist-read.out.log" -ErrPath "out/p9-r11-windows/persist-read.err.log" -TimeoutMs 30000
+          $c1 = Run-Captured -Exe $exe -ArgumentLine "--persist-smoke write" -OutPath "out/p9-r14-windows/persist-write.out.log" -ErrPath "out/p9-r14-windows/persist-write.err.log" -TimeoutMs 30000
+          $c2 = Run-Captured -Exe $exe -ArgumentLine "--persist-smoke read" -OutPath "out/p9-r14-windows/persist-read.out.log" -ErrPath "out/p9-r14-windows/persist-read.err.log" -TimeoutMs 30000
           $env:KORDWIN_DATA_DIR = $prevData
-          $out = (Get-Content "out/p9-r11-windows/persist-write.out.log" -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content "out/p9-r11-windows/persist-write.err.log" -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content "out/p9-r11-windows/persist-read.out.log" -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content "out/p9-r11-windows/persist-read.err.log" -Raw -ErrorAction SilentlyContinue)
-          "PERSIST_EXIT write=$c1 read=$c2" | Tee-Object -FilePath "out/p9-r11-windows/persist-smoke-summary.log"
+          $out = (Get-Content "out/p9-r14-windows/persist-write.out.log" -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content "out/p9-r14-windows/persist-write.err.log" -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content "out/p9-r14-windows/persist-read.out.log" -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content "out/p9-r14-windows/persist-read.err.log" -Raw -ErrorAction SilentlyContinue)
+          "PERSIST_EXIT write=$c1 read=$c2" | Tee-Object -FilePath "out/p9-r14-windows/persist-smoke-summary.log"
           if ($c1 -ne 0 -or $c2 -ne 0 -or $out -notmatch "KORDWIN_PERSIST write ok=true" -or $out -notmatch "KORDWIN_PERSIST read ok=true") {
             Write-Host "PERSIST_ASSERT_FAIL"
             exit 1
@@ -1012,17 +1069,17 @@ jobs:
         shell: powershell
         run: |
           . .\spike\scripts\win-ui-harness.ps1
-          $exe = (Resolve-Path "out/p9-r11-windows/kordwin.exe").Path
-          $code = Run-Captured -Exe $exe -ArgumentLine "--motion-smoke --dark --page 0" -OutPath "out/p9-r11-windows/motion-smoke.out.log" -ErrPath "out/p9-r11-windows/motion-smoke.err.log" -TimeoutMs 90000
-          $out = (Get-Content "out/p9-r11-windows/motion-smoke.out.log" -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content "out/p9-r11-windows/motion-smoke.err.log" -Raw -ErrorAction SilentlyContinue)
-          "MOTION_SMOKE_EXIT=$code" | Out-File -Append -Encoding utf8 "out/p9-r11-windows/motion-smoke.out.log"
-          $scenarios = @("panel-open","panel-close","nav-switch","card-stagger","theme-switch","reduced-motion","idle")
+          $exe = (Resolve-Path "out/p9-r14-windows/kordwin.exe").Path
+          $code = Run-Captured -Exe $exe -ArgumentLine "--motion-smoke --dark --page 0" -OutPath "out/p9-r14-windows/motion-smoke.out.log" -ErrPath "out/p9-r14-windows/motion-smoke.err.log" -TimeoutMs 90000
+          $out = (Get-Content "out/p9-r14-windows/motion-smoke.out.log" -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content "out/p9-r14-windows/motion-smoke.err.log" -Raw -ErrorAction SilentlyContinue)
+          "MOTION_SMOKE_EXIT=$code" | Out-File -Append -Encoding utf8 "out/p9-r14-windows/motion-smoke.out.log"
+          $scenarios = @("panel-open","panel-close","nav-switch","card-stagger","theme-switch","rail-toggle","queue-slide","wave-line","reduced-motion","idle")
           $missing = @()
           foreach ($sc in $scenarios) {
             if ($out -notmatch ("KORDWIN_MOTION scenario=" + [regex]::Escape($sc) + " ")) { $missing += $sc }
           }
           $midOk = $true
-          foreach ($sc in @("panel-open","panel-close","nav-switch","card-stagger","theme-switch")) {
+          foreach ($sc in @("panel-open","panel-close","nav-switch","card-stagger","theme-switch","rail-toggle","queue-slide","wave-line")) {
             if ($out -notmatch ("KORDWIN_MOTION scenario=" + [regex]::Escape($sc) + " [^\r\n]*intermediate=([3-9]|[1-9][0-9]+)")) { $midOk = $false }
           }
           if ($code -ne 0 -or $out -notmatch "KORDWIN_MOTION_DONE ok=true" -or $missing.Count -gt 0 -or -not $midOk -or $out -notmatch "empty_spin=true") {
@@ -1032,24 +1089,50 @@ jobs:
           Write-Host "MOTION_ASSERT_OK"
           exit 0
 
+      - name: R14 motion evidence bundle (frame traces + key state frames)
+        shell: powershell
+        run: |
+          $mot = "out/p9-r14-windows/motion"
+          New-Item -ItemType Directory -Force -Path $mot | Out-Null
+          Copy-Item "out/p9-r14-windows/motion-smoke.out.log" "$mot/motion-smoke.out.log" -Force -ErrorAction SilentlyContinue
+          $trace = Get-Content "out/p9-r14-windows/motion-smoke.out.log" -Raw -ErrorAction SilentlyContinue
+          $summary = @()
+          $ok = $true
+          foreach ($sc in @("panel-open","panel-close","nav-switch","card-stagger","theme-switch","rail-toggle","queue-slide","wave-line","reduced-motion","idle")) {
+            $m = [regex]::Match($trace, "KORDWIN_MOTION scenario=" + [regex]::Escape($sc) + " frames=(\d+) avg_ms=([0-9.]+) p95_ms=([0-9.]+) cpu_ms=([0-9.]+) intermediate=(\d+) trace=\[([^\]]*)\]")
+            if (-not $m.Success) { $ok = $false; $summary += "$sc=MISSING"; continue }
+            $tr = $m.Groups[6].Value.Split(",") | Where-Object { $_ -ne "" }
+            $first = if ($tr.Count -gt 0) { $tr[0] } else { "0" }
+            $last = if ($tr.Count -gt 0) { $tr[$tr.Count-1] } else { "0" }
+            $summary += "$sc frames=$($m.Groups[1].Value) sample_window_ms=$(([double]$m.Groups[1].Value) * ([double]$m.Groups[2].Value)) avg_ms=$($m.Groups[2].Value) p95_ms=$($m.Groups[3].Value) intermediate=$($m.Groups[5].Value) start=$first end=$last"
+          }
+          $shots = @("r14-home-rail-collapsed-dark.png","r14-home-rail-collapsed-light.png","r14-queue-open-dark.png","r14-queue-open-light.png","r14-lyrics-dark.png","r14-lyrics-light.png","r14-player-880x560-dark.png","r14-settings-cloud-blue-light.png","r14-settings-monochrome-light.png","r14-settings-lavender-dark.png")
+          foreach ($sh in $shots) {
+            $src = "out/p9-r14-windows/screenshots/$sh"
+            if (Test-Path $src) { Copy-Item $src "$mot/$sh" -Force } else { $ok = $false; $summary += "missing_frame=$sh" }
+          }
+          $summary | Out-File -Encoding utf8 "$mot/motion-summary.log"
+          "R14_MOTION_EVIDENCE ok=$ok motion_dir=out/p9-r14-windows/motion frames=$($shots.Count)" | Tee-Object -FilePath "out/p9-r14-windows/r14-motion-evidence.log"
+          if (-not $ok) { throw "R14 motion evidence incomplete" }
+
       - name: Close-to-tray smoke (WM_CLOSE hides, quit releases, process alive)
         shell: powershell
         run: |
           . .\spike\scripts\win-ui-harness.ps1
-          $exe = (Resolve-Path "out/p9-r11-windows/kordwin.exe").Path
-          $data = "out/p9-r11-smoke/tray-data"
+          $exe = (Resolve-Path "out/p9-r14-windows/kordwin.exe").Path
+          $data = "out/p9-r14-smoke/tray-data"
           New-Item -ItemType Directory -Force -Path $data | Out-Null
           $prevData = $env:KORDWIN_DATA_DIR
           $env:KORDWIN_DATA_DIR = $data
-          $code = Run-Captured -Exe $exe -ArgumentLine "--smoke-close-to-tray --dark --page 0" -OutPath "out/p9-r11-windows/tray-smoke.out.log" -ErrPath "out/p9-r11-windows/tray-smoke.err.log" -TimeoutMs 60000
-          Get-ChildItem "$data/logs" -Filter "kordwin-gpui.log*" -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName "out/p9-r11-windows/tray-log-$($_.Name)" -Force }
+          $code = Run-Captured -Exe $exe -ArgumentLine "--smoke-close-to-tray --dark --page 0" -OutPath "out/p9-r14-windows/tray-smoke.out.log" -ErrPath "out/p9-r14-windows/tray-smoke.err.log" -TimeoutMs 60000
+          Get-ChildItem "$data/logs" -Filter "kordwin-gpui.log*" -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName "out/p9-r14-windows/tray-log-$($_.Name)" -Force }
           $env:KORDWIN_DATA_DIR = $prevData
-          $out = (Get-Content "out/p9-r11-windows/tray-smoke.out.log" -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content "out/p9-r11-windows/tray-smoke.err.log" -Raw -ErrorAction SilentlyContinue)
-          "TRAY_SMOKE_EXIT=$code" | Out-File -Append -Encoding utf8 "out/p9-r11-windows/tray-smoke.out.log"
+          $out = (Get-Content "out/p9-r14-windows/tray-smoke.out.log" -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content "out/p9-r14-windows/tray-smoke.err.log" -Raw -ErrorAction SilentlyContinue)
+          "TRAY_SMOKE_EXIT=$code" | Out-File -Append -Encoding utf8 "out/p9-r14-windows/tray-smoke.out.log"
           if ($code -ne 0 -or $out -notmatch "KORDWIN_TRAY_SMOKE hidden=true visible=false alive=true" -or $out -notmatch "KORDWIN_TRAY_SMOKE quit_requested=true exit=0") {
             Write-Host "TRAY_SMOKE_ASSERT_FAIL exit=$code"
-            Get-Content "out/p9-r11-windows/tray-smoke.out.log" -ErrorAction SilentlyContinue
-            Get-Content "out/p9-r11-windows/tray-smoke.err.log" -ErrorAction SilentlyContinue
+            Get-Content "out/p9-r14-windows/tray-smoke.out.log" -ErrorAction SilentlyContinue
+            Get-Content "out/p9-r14-windows/tray-smoke.err.log" -ErrorAction SilentlyContinue
             exit 1
           }
           Write-Host "TRAY_SMOKE_ASSERT_OK"
@@ -1059,18 +1142,18 @@ jobs:
         shell: powershell
         run: |
           . .\spike\scripts\win-ui-harness.ps1
-          $exe = (Resolve-Path "out/p9-r11-windows/kordwin.exe").Path
-          $data = "out/p9-r11-smoke/update-data"
+          $exe = (Resolve-Path "out/p9-r14-windows/kordwin.exe").Path
+          $data = "out/p9-r14-smoke/update-data"
           New-Item -ItemType Directory -Force -Path $data | Out-Null
           $prevData = $env:KORDWIN_DATA_DIR
           $env:KORDWIN_DATA_DIR = $data
-          $code = Run-Captured -Exe $exe -ArgumentLine "--update-smoke" -OutPath "out/p9-r11-windows/update-smoke.out.log" -ErrPath "out/p9-r11-windows/update-smoke.err.log" -TimeoutMs 60000
+          $code = Run-Captured -Exe $exe -ArgumentLine "--update-smoke" -OutPath "out/p9-r14-windows/update-smoke.out.log" -ErrPath "out/p9-r14-windows/update-smoke.err.log" -TimeoutMs 60000
           $env:KORDWIN_DATA_DIR = $prevData
-          $out = (Get-Content "out/p9-r11-windows/update-smoke.out.log" -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content "out/p9-r11-windows/update-smoke.err.log" -Raw -ErrorAction SilentlyContinue)
-          "UPDATE_SMOKE_EXIT=$code" | Out-File -Append -Encoding utf8 "out/p9-r11-windows/update-smoke.out.log"
+          $out = (Get-Content "out/p9-r14-windows/update-smoke.out.log" -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content "out/p9-r14-windows/update-smoke.err.log" -Raw -ErrorAction SilentlyContinue)
+          "UPDATE_SMOKE_EXIT=$code" | Out-File -Append -Encoding utf8 "out/p9-r14-windows/update-smoke.out.log"
           if ($code -ne 0 -or $out -notmatch "KORDWIN_UPDATE_SMOKE ok=true" -or $out -notmatch "tampered_rejected=true" -or $out -notmatch "network_error_readable=true") {
             Write-Host "UPDATE_SMOKE_ASSERT_FAIL exit=$code"
-            Get-Content "out/p9-r11-windows/update-smoke.err.log" -ErrorAction SilentlyContinue
+            Get-Content "out/p9-r14-windows/update-smoke.err.log" -ErrorAction SilentlyContinue
             exit 1
           }
           Write-Host "UPDATE_SMOKE_ASSERT_OK"
@@ -1080,40 +1163,40 @@ jobs:
         shell: powershell
         run: |
           . .\spike\scripts\win-ui-harness.ps1
-          $exe = (Resolve-Path "out/p9-r11-windows/kordwin.exe").Path
-          $data = "out/p9-r11-smoke/r12-font-data"
+          $exe = (Resolve-Path "out/p9-r14-windows/kordwin.exe").Path
+          $data = "out/p9-r14-smoke/r12-font-data"
           $prevData = $env:KORDWIN_DATA_DIR
           if (Test-Path $data) { Remove-Item $data -Recurse -Force }
-          New-Item -ItemType Directory -Force -Path $data, "out/p9-r11-windows/screenshots" | Out-Null
+          New-Item -ItemType Directory -Force -Path $data, "out/p9-r14-windows/screenshots" | Out-Null
           $ok = $false
           $why = ""
           $offOk = $false; $onOk = $false; $persistOk = $false; $unitOk = $false
           try {
             $env:KORDWIN_DATA_DIR = $data
             # 1) Default off: config absent => disabled, default font untouched.
-            $c0 = Run-Captured -Exe $exe -ArgumentLine "--self-check" -OutPath "out/p9-r11-windows/font-r12-off-selfcheck.log" -ErrPath "out/p9-r11-windows/font-r12-off-selfcheck.err.log" -TimeoutMs 60000
-            $t0 = Get-Content "out/p9-r11-windows/font-r12-off-selfcheck.log" -Raw -ErrorAction SilentlyContinue
-            Copy-Item (Join-Path $data "system_font.log") "out/p9-r11-windows/system-font-off.log" -Force
-            $lf0 = Get-Content "out/p9-r11-windows/system-font-off.log" -Raw
+            $c0 = Run-Captured -Exe $exe -ArgumentLine "--self-check" -OutPath "out/p9-r14-windows/font-r12-off-selfcheck.log" -ErrPath "out/p9-r14-windows/font-r12-off-selfcheck.err.log" -TimeoutMs 60000
+            $t0 = Get-Content "out/p9-r14-windows/font-r12-off-selfcheck.log" -Raw -ErrorAction SilentlyContinue
+            Copy-Item (Join-Path $data "system_font.log") "out/p9-r14-windows/system-font-off.log" -Force
+            $lf0 = Get-Content "out/p9-r14-windows/system-font-off.log" -Raw
             $offOk = ($c0 -eq 0) -and ($t0 -match "ui_font_family=\.SystemUIFont") -and ($t0 -match "ui_font_mode=disabled") -and ($t0 -match "ui_font_base_weight=400") -and ($lf0 -match "enabled=false") -and ($lf0 -match "config_follow_system_font=false") -and ($lf0 -match 'resolve_method="disabled"') -and ($lf0 -match 'reason="disabled"')
-            Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 0 --window-size 960x640" -OutPath "out/p9-r11-windows/screenshots/font-r12-follow-off-home-dark.png" -WaitWindowMs 20000 -SettleMs 3500 -SkipResize
+            Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 0 --window-size 960x640" -OutPath "out/p9-r14-windows/screenshots/font-r12-follow-off-home-dark.png" -WaitWindowMs 20000 -SettleMs 3500 -SkipResize
             # 2) Toggle on via persistent key and restart: real SPI LOGFONTW -> DirectWrite GDI interop.
-            $cs = Run-Captured -Exe $exe -ArgumentLine "--set-follow-system-font true" -OutPath "out/p9-r11-windows/font-r12-set-on.log" -ErrPath "out/p9-r11-windows/font-r12-set-on.err.log" -TimeoutMs 30000
-            $ts = Get-Content "out/p9-r11-windows/font-r12-set-on.log" -Raw -ErrorAction SilentlyContinue
-            $c1 = Run-Captured -Exe $exe -ArgumentLine "--self-check" -OutPath "out/p9-r11-windows/font-r12-on-selfcheck.log" -ErrPath "out/p9-r11-windows/font-r12-on-selfcheck.err.log" -TimeoutMs 60000
-            $t1 = Get-Content "out/p9-r11-windows/font-r12-on-selfcheck.log" -Raw -ErrorAction SilentlyContinue
-            Copy-Item (Join-Path $data "system_font.log") "out/p9-r11-windows/system-font-on.log" -Force
-            $lf1 = Get-Content "out/p9-r11-windows/system-font-on.log" -Raw
+            $cs = Run-Captured -Exe $exe -ArgumentLine "--set-follow-system-font true" -OutPath "out/p9-r14-windows/font-r12-set-on.log" -ErrPath "out/p9-r14-windows/font-r12-set-on.err.log" -TimeoutMs 30000
+            $ts = Get-Content "out/p9-r14-windows/font-r12-set-on.log" -Raw -ErrorAction SilentlyContinue
+            $c1 = Run-Captured -Exe $exe -ArgumentLine "--self-check" -OutPath "out/p9-r14-windows/font-r12-on-selfcheck.log" -ErrPath "out/p9-r14-windows/font-r12-on-selfcheck.err.log" -TimeoutMs 60000
+            $t1 = Get-Content "out/p9-r14-windows/font-r12-on-selfcheck.log" -Raw -ErrorAction SilentlyContinue
+            Copy-Item (Join-Path $data "system_font.log") "out/p9-r14-windows/system-font-on.log" -Force
+            $lf1 = Get-Content "out/p9-r14-windows/system-font-on.log" -Raw
             $onOk = ($cs -eq 0) -and ($ts -match "KORDWIN_FOLLOW_SYSTEM_FONT_SET ok=True") -and ($c1 -eq 0) -and ($lf1 -match "enabled=true") -and ($lf1 -match "config_follow_system_font=true") -and ($lf1 -match 'config_json_value="follow_system_font=true"') -and ($lf1 -match 'resolve_method="gdi_interop"') -and ($lf1 -match 'reason="ok"') -and ($lf1 -match 'font_source="(spi|registry)"') -and ($lf1 -match 'resolved_family="[^"]+"') -and ($lf1 -match "resolved_weight=(1[0-9]{2}|[2-9][0-9]{2})") -and ($lf1 -match "raw_lf_weight=") -and ($lf1 -match "matched_en_us=") -and ($lf1 -match "matched_localized=") -and ($lf1 -match "fallback_used=false")
-            Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 0 --window-size 960x640" -OutPath "out/p9-r11-windows/screenshots/font-r12-follow-on-home-dark.png" -WaitWindowMs 20000 -SettleMs 3500 -SkipResize
-            Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 3 --window-size 960x640" -OutPath "out/p9-r11-windows/screenshots/font-r12-settings-dark.png" -WaitWindowMs 20000 -SettleMs 3000 -SkipResize
+            Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 0 --window-size 960x640" -OutPath "out/p9-r14-windows/screenshots/font-r12-follow-on-home-dark.png" -WaitWindowMs 20000 -SettleMs 3500 -SkipResize
+            Capture-AppScreenshot -Exe $exe -ArgumentLine "--dark --page 3 --window-size 960x640" -OutPath "out/p9-r14-windows/screenshots/font-r12-settings-dark.png" -WaitWindowMs 20000 -SettleMs 3000 -SkipResize
             # 3) Restart again: persisted key stays true and log is regenerated with same resolution.
-            $c2 = Run-Captured -Exe $exe -ArgumentLine "--self-check" -OutPath "out/p9-r11-windows/font-r12-persist-selfcheck.log" -ErrPath "out/p9-r11-windows/font-r12-persist-selfcheck.err.log" -TimeoutMs 60000
-            Copy-Item (Join-Path $data "system_font.log") "out/p9-r11-windows/system-font-persist.log" -Force
-            $lf2 = Get-Content "out/p9-r11-windows/system-font-persist.log" -Raw
+            $c2 = Run-Captured -Exe $exe -ArgumentLine "--self-check" -OutPath "out/p9-r14-windows/font-r12-persist-selfcheck.log" -ErrPath "out/p9-r14-windows/font-r12-persist-selfcheck.err.log" -TimeoutMs 60000
+            Copy-Item (Join-Path $data "system_font.log") "out/p9-r14-windows/system-font-persist.log" -Force
+            $lf2 = Get-Content "out/p9-r14-windows/system-font-persist.log" -Raw
             $persistOk = ($c2 -eq 0) -and ($lf2 -match "enabled=true") -and ($lf2 -match "config_follow_system_font=true") -and ($lf2 -match 'resolve_method="gdi_interop"')
             # Unit tests: weight floor math + real DirectWrite GDI interop cases ran earlier.
-            $tlog = Get-Content "out/p9-r11-windows/test.log" -Raw -ErrorAction SilentlyContinue
+            $tlog = Get-Content "out/p9-r14-windows/test.log" -Raw -ErrorAction SilentlyContinue
             $unitOk = ($tlog -match "weight_floor_math_and_disabled_identity \.\.\. ok") -and ($tlog -match "directwrite_gdi_interop_handles_weighted_faces_and_missing_font \.\.\. ok") -and ($tlog -match "ui_family_override_never_touches_icon_or_mono \.\.\. ok")
             $ok = $offOk -and $onOk -and $persistOk -and $unitOk
             if (-not $ok) { $why = "off=$offOk on=$onOk persist=$persistOk unit=$unitOk lf1=$lf1" }
@@ -1122,7 +1205,7 @@ jobs:
           } finally {
             $env:KORDWIN_DATA_DIR = $prevData
           }
-          "KORDWIN_R12_FONT_ASSERT off_ok=$offOk on_ok=$onOk persist_ok=$persistOk unit_ok=$unitOk ok=$ok" | Tee-Object -FilePath "out/p9-r11-windows/font-r12-assert.log"
+          "KORDWIN_R12_FONT_ASSERT off_ok=$offOk on_ok=$onOk persist_ok=$persistOk unit_ok=$unitOk ok=$ok" | Tee-Object -FilePath "out/p9-r14-windows/font-r12-assert.log"
           if (-not $ok) { Write-Host "R12_FONT_ASSERT_FAIL $why"; exit 1 }
           exit 0
 
@@ -1130,10 +1213,10 @@ jobs:
         shell: powershell
         run: |
           . .\spike\scripts\win-ui-harness.ps1
-          $exe = (Resolve-Path "out/p9-r11-windows/kordwin.exe").Path
-          $data = "out/p9-r11-smoke/diag-data"
-          $outDir = "out/p9-r11-smoke/diag-out"
-          $extract = "out/p9-r11-smoke/diag-unzip"
+          $exe = (Resolve-Path "out/p9-r14-windows/kordwin.exe").Path
+          $data = "out/p9-r14-smoke/diag-data"
+          $outDir = "out/p9-r14-smoke/diag-out"
+          $extract = "out/p9-r14-smoke/diag-unzip"
           foreach ($d in @($data, $outDir, $extract)) { if (Test-Path $d) { Remove-Item $d -Recurse -Force } }
           New-Item -ItemType Directory -Force -Path (Join-Path $data "logs"), $outDir | Out-Null
           $fixtureUser = "fixtureuser"
@@ -1154,9 +1237,9 @@ jobs:
           try {
             $env:KORDWIN_DATA_DIR = $data
             $env:KORDWIN_DIAG_OUT = $outDir
-            $code = Run-Captured -Exe $exe -ArgumentLine "--diag-smoke" -OutPath "out/p9-r11-windows/diag-smoke.out.log" -ErrPath "out/p9-r11-windows/diag-smoke.err.log" -TimeoutMs 30000
+            $code = Run-Captured -Exe $exe -ArgumentLine "--diag-smoke" -OutPath "out/p9-r14-windows/diag-smoke.out.log" -ErrPath "out/p9-r14-windows/diag-smoke.err.log" -TimeoutMs 30000
             Remove-Item Env:\KORDWIN_DIAG_OUT -ErrorAction SilentlyContinue
-            $out = ((Get-Content "out/p9-r11-windows/diag-smoke.out.log" -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content "out/p9-r11-windows/diag-smoke.err.log" -Raw -ErrorAction SilentlyContinue)).Trim()
+            $out = ((Get-Content "out/p9-r14-windows/diag-smoke.out.log" -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content "out/p9-r14-windows/diag-smoke.err.log" -Raw -ErrorAction SilentlyContinue)).Trim()
             $zip = Get-ChildItem $outDir -Filter "kordwin-diag-*.zip" -ErrorAction SilentlyContinue | Select-Object -First 1
             if ($code -eq 0 -and $out -match "KORDWIN_DIAG_SMOKE ok=true" -and $zip) {
               Expand-Archive -Path $zip.FullName -DestinationPath $extract -Force
@@ -1172,7 +1255,7 @@ jobs:
               $allText = $meta + "`n" + $cur + "`n" + $prev
               $forbidden = @("bridge.log", "cmp-ui.log", "sidecar-stderr.log", "kordwin.db", "proxy.config", "legacy_leak_cookie", "privatequery", "fixture_secret", $fixtureUser, "SAPISID=", "Cookie:", "search_query=")
               $leaks = @($forbidden | Where-Object { $allText -match [regex]::Escape($_) })
-              $metaOk = ($meta -match "app=kordwin") -and ($meta -match "stage=P9-R11") -and ($meta -match "version=") -and ($meta -match "ui_font_family=Microsoft YaHei UI") -and ($meta -match "ui_font_mode=gdi_interop") -and ($meta -match "dpi_scale=1.50") -and ($meta -match "proxy_mode=Direct") -and ($meta -match "log_whitelist=kordwin-gpui.log,kordwin-gpui.log.1")
+              $metaOk = ($meta -match "app=kordwin") -and ($meta -match "stage=P9-R14") -and ($meta -match "version=") -and ($meta -match "ui_font_family=Microsoft YaHei UI") -and ($meta -match "ui_font_mode=gdi_interop") -and ($meta -match "dpi_scale=1.50") -and ($meta -match "proxy_mode=Direct") -and ($meta -match "log_whitelist=kordwin-gpui.log,kordwin-gpui.log.1")
               $curOk = ($cur -match "diag smoke export env=fixture") -and ($cur -match "ui_font_source=system_font") -and ($cur -notmatch [regex]::Escape($fixtureUser)) -and ($cur -notmatch "C:\\Users\\(?!<redacted>)")
               $prevOk = ($prev -match "<redacted>") -and ($prev -notmatch [regex]::Escape($fixtureUser)) -and ($prev -notmatch "C:\\Users\\(?!<redacted>)")
               $sizeOk = $zip.Length -le (5 * 1024 * 1024 + 65536)
@@ -1186,7 +1269,7 @@ jobs:
           }
           $entryList = $rel -join ","
           $zipSize = if ($zip) { $zip.Length } else { 0 }
-          "KORDWIN_DIAG_ASSERT ok=$ok stage=P9-R11 entries=[$entryList] whitelist_only=true redacted=true leaks=$($leaks.Count) size=$zipSize" | Tee-Object -FilePath "out/p9-r11-windows/diag-smoke.log"
+          "KORDWIN_DIAG_ASSERT ok=$ok stage=P9-R14 entries=[$entryList] whitelist_only=true redacted=true leaks=$($leaks.Count) size=$zipSize" | Tee-Object -FilePath "out/p9-r14-windows/diag-smoke.log"
           if (-not $ok) { Write-Host "DIAG_ASSERT_FAIL $why"; exit 1 }
           Write-Host "DIAG_ASSERT_OK"
           exit 0
@@ -1195,19 +1278,19 @@ jobs:
         shell: powershell
         run: |
           $ct = Select-String -Path "vendor/gpui_platform_windows/src/direct_write.rs" -Pattern "ClearType|NATURAL_SYMMETRIC|D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE|GRAYSCALE" -ErrorAction SilentlyContinue
-          $ct | ForEach-Object { $_.Line.Trim() } | Out-File -Encoding utf8 out/p9-r11-windows/cleartype-source-audit.log
+          $ct | ForEach-Object { $_.Line.Trim() } | Out-File -Encoding utf8 out/p9-r14-windows/cleartype-source-audit.log
           $atlas = Select-String -Path "vendor/gpui_renderer_d3d11/src/directx_atlas.rs","vendor/gpui_renderer_d3d11/src/directx_renderer.rs" -Pattern "Subpixel|subpixel|512|Atlas" -ErrorAction SilentlyContinue | Select-Object -First 40
-          $atlas | ForEach-Object { "$($_.Filename):$($_.LineNumber): $($_.Line.Trim())" } | Out-File -Append -Encoding utf8 out/p9-r11-windows/cleartype-source-audit.log
-          if ((Get-Content "out/p9-r11-windows/cleartype-source-audit.log" -Raw) -notmatch "ClearType|CLEARTYPE|Subpixel") { exit 1 }
+          $atlas | ForEach-Object { "$($_.Filename):$($_.LineNumber): $($_.Line.Trim())" } | Out-File -Append -Encoding utf8 out/p9-r14-windows/cleartype-source-audit.log
+          if ((Get-Content "out/p9-r14-windows/cleartype-source-audit.log" -Raw) -notmatch "ClearType|CLEARTYPE|Subpixel") { exit 1 }
           exit 0
 
       - name: Package portable zip and Chinese NSIS installer
         shell: powershell
         run: |
-          $out = "out/p9-r11-windows"
-          $stage = "out/p9-r11-stage"
+          $out = "out/p9-r14-windows"
+          $stage = "out/p9-r14-stage"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "out/p9-r11-windows/kordwin.exe" "$stage/kordwin.exe" -Force
+          Copy-Item "out/p9-r14-windows/kordwin.exe" "$stage/kordwin.exe" -Force
           Copy-Item "packaging/README-P9.txt" "$stage/README.txt" -Force
           Copy-Item "packaging/LICENSE-P9.txt" "$stage/LICENSE.txt" -Force
           Copy-Item "crates/gpui-app/assets/yt_solver_NOTICE.txt" "$stage/yt_solver_NOTICE.txt" -Force
@@ -1225,12 +1308,12 @@ jobs:
             $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
           }
           if (-not (Test-Path $makensis)) { throw "makensis not found after choco install" }
-          & $makensis /V3 /DVERSION=0.1.0 "/DSTAGE=$((Resolve-Path $stage).Path)" "/DOUTFILE=$((Join-Path (Get-Location) 'out\kordwin-setup-p9-r11.exe'))" "packaging\nsis\kordwin-p9.nsi" 2>&1 | Tee-Object -FilePath "$out/nsis-compile.log"
+          & $makensis /V3 /DVERSION=0.1.0 "/DSTAGE=$((Resolve-Path $stage).Path)" "/DOUTFILE=$((Join-Path (Get-Location) 'out\kordwin-setup-p9-r14.exe'))" "packaging\nsis\kordwin-p9.nsi" 2>&1 | Tee-Object -FilePath "$out/nsis-compile.log"
           if ($LASTEXITCODE -ne 0) { throw "makensis failed: $LASTEXITCODE" }
-          Copy-Item "out/kordwin-setup-p9-r11.exe" "$out/kordwin-setup-p9-r11.exe" -Force
-          $isHash = (Get-FileHash "out/kordwin-setup-p9-r11.exe" -Algorithm SHA256).Hash.ToLower()
+          Copy-Item "out/kordwin-setup-p9-r14.exe" "$out/kordwin-setup-p9-r14.exe" -Force
+          $isHash = (Get-FileHash "out/kordwin-setup-p9-r14.exe" -Algorithm SHA256).Hash.ToLower()
           $pHash = (Get-FileHash $portable -Algorithm SHA256).Hash.ToLower()
-          "INSTALLER=kordwin-setup-p9-r11.exe size=$((Get-Item 'out/kordwin-setup-p9-r11.exe').Length) sha256=$isHash" | Tee-Object -FilePath "$out/sha256.log"
+          "INSTALLER=kordwin-setup-p9-r14.exe size=$((Get-Item 'out/kordwin-setup-p9-r14.exe').Length) sha256=$isHash" | Tee-Object -FilePath "$out/sha256.log"
           "PORTABLE=kordwin-p9-portable-win.zip size=$((Get-Item $portable).Length) sha256=$pHash" | Out-File -Append -Encoding utf8 "$out/sha256.log"
           "NSIS_VERSION=$(& $makensis /VERSION)" | Out-File -Append -Encoding utf8 "$out/sha256.log"
           exit 0
@@ -1238,10 +1321,10 @@ jobs:
       - name: Installer silent install/upgrade/uninstall smoke (data preserved)
         shell: powershell
         run: |
-          $setup = (Resolve-Path "out/kordwin-setup-p9-r11.exe").Path
-          $dir = Join-Path (Get-Location) "out/p9-r11-install-test"
+          $setup = (Resolve-Path "out/kordwin-setup-p9-r14.exe").Path
+          $dir = Join-Path (Get-Location) "out/p9-r14-install-test"
           $dataDir = Join-Path $env:LOCALAPPDATA "Kordwin"
-          $log = "out/p9-r11-windows/installer-smoke.log"
+          $log = "out/p9-r14-windows/installer-smoke.log"
           $prevData = $env:KORDWIN_DATA_DIR
           Remove-Item Env:\KORDWIN_DATA_DIR -ErrorAction SilentlyContinue
           "INSTALLER_SMOKE begin data_dir=default_localappdata" | Out-File -Encoding utf8 $log
@@ -1251,13 +1334,13 @@ jobs:
           $exe = Join-Path $dir "kordwin.exe"
           if ($p1.ExitCode -ne 0 -or -not (Test-Path $exe)) { "INSTALL_FAIL code=$($p1.ExitCode)" | Tee-Object -FilePath $log -Append; exit 1 }
           "INSTALL_OK version_dir=$dir exe_bytes=$((Get-Item $exe).Length)" | Out-File -Append -Encoding utf8 $log
-          $vf = Join-Path (Get-Location) "out/p9-r11-windows/installed-version.out.log"
-          $vfe = Join-Path (Get-Location) "out/p9-r11-windows/installed-version.err.log"
+          $vf = Join-Path (Get-Location) "out/p9-r14-windows/installed-version.out.log"
+          $vfe = Join-Path (Get-Location) "out/p9-r14-windows/installed-version.err.log"
           $vp = Start-Process -FilePath $exe -ArgumentList "--version" -RedirectStandardOutput $vf -RedirectStandardError $vfe -Wait -PassThru -NoNewWindow
           $vout = (Get-Content $vf -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content $vfe -Raw -ErrorAction SilentlyContinue)
-          if ($vp.ExitCode -ne 0 -or $vout -notmatch "stage=P9-R11") { "VERSION_FAIL code=$($vp.ExitCode) out=$vout" | Tee-Object -FilePath $log -Append; exit 1 }
+          if ($vp.ExitCode -ne 0 -or $vout -notmatch "stage=P9-R14") { "VERSION_FAIL code=$($vp.ExitCode) out=$vout" | Tee-Object -FilePath $log -Append; exit 1 }
           "VERSION_OK $($vout.Trim())" | Out-File -Append -Encoding utf8 $log
-          $up = Start-Process -FilePath $exe -ArgumentList "--persist-smoke","write" -RedirectStandardOutput "out/p9-r11-windows/installed-write.out.log" -RedirectStandardError "out/p9-r11-windows/installed-write.err.log" -Wait -PassThru -NoNewWindow
+          $up = Start-Process -FilePath $exe -ArgumentList "--persist-smoke","write" -RedirectStandardOutput "out/p9-r14-windows/installed-write.out.log" -RedirectStandardError "out/p9-r14-windows/installed-write.err.log" -Wait -PassThru -NoNewWindow
           if ($up.ExitCode -ne 0 -or -not (Test-Path (Join-Path $dataDir "kordwin.db")) -or -not (Test-Path (Join-Path $dataDir "proxy.config"))) { "USER_DATA_SEED_FAIL code=$($up.ExitCode) data_db=$((Test-Path (Join-Path $dataDir 'kordwin.db'))) data_proxy=$((Test-Path (Join-Path $dataDir 'proxy.config')))" | Tee-Object -FilePath $log -Append; exit 1 }
           "USER_DATA_SEEDED default_localappdata=true db_present=true proxy_present=true" | Out-File -Append -Encoding utf8 $log
           $p2 = Start-Process -FilePath $setup -ArgumentList "/S","/D=$dir" -Wait -PassThru
@@ -1278,8 +1361,8 @@ jobs:
         if: always()
         shell: powershell
         run: |
-          Get-ChildItem "out/p9-r11-windows/data/logs" -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName "out/p9-r11-windows/kordwin-$($_.Name)" -Force }
-          $exe = "out/p9-r11-windows/kordwin.exe"
+          Get-ChildItem "out/p9-r14-windows/data/logs" -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item $_.FullName "out/p9-r14-windows/kordwin-$($_.Name)" -Force }
+          $exe = "out/p9-r14-windows/kordwin.exe"
           $report = @()
           $failed = $false
           if (Test-Path $exe) {
@@ -1292,9 +1375,9 @@ jobs:
               if ($hit -and -not $allowed) { $failed = $true }
             }
           }
-          $allLogs = @(Get-ChildItem "out/p9-r11-windows" -Filter "*.log*" -ErrorAction SilentlyContinue)
-          $shotLogs = @(Get-ChildItem "out/p9-r11-windows/screenshots" -Filter "*.log" -ErrorAction SilentlyContinue)
-          $scanPrefixes = @("audio-log","audio-smoke","coldstart","diag-smoke","font-","installer-smoke","installed-","kordwin-","login-","memory-and-font","motion-smoke","persist-","proxy-smoke","system-font","tray-log","tray-smoke","update-smoke","sha256")
+          $allLogs = @(Get-ChildItem "out/p9-r14-windows" -Filter "*.log*" -ErrorAction SilentlyContinue)
+          $shotLogs = @(Get-ChildItem "out/p9-r14-windows/screenshots" -Filter "*.log" -ErrorAction SilentlyContinue)
+          $scanPrefixes = @("audio-log","audio-smoke","coldstart","diag-smoke","font-","installer-smoke","installed-","kordwin-","login-","memory-and-font","motion-smoke","persist-","proxy-smoke","r14-","system-font","tray-log","tray-smoke","update-smoke","sha256")
           $logFiles = @($allLogs | Where-Object { $n = $_.Name; @($scanPrefixes | Where-Object { $n -like "$_*" }).Count -gt 0 })
           $skippedLogs = @($allLogs | Where-Object { $logFiles -notcontains $_ })
           $report += "LOG_AUDIT_WHITELIST prefixes=$($scanPrefixes -join ',') screenshots_capture_logs=$($shotLogs.Count) files=$($logFiles.Count)"
@@ -1310,7 +1393,7 @@ jobs:
           $bad | Select-Object -First 10 | ForEach-Object { $report += "LOG_HIT $_" }
           if ($bad.Count -gt 0) { $failed = $true }
           # App logs / current logs must not contain real personal profile paths or runner username.
-          $appLogs = @(Get-ChildItem "out/p9-r11-windows" -Filter "*.log*" -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "kordwin-*" -or $_.Name -like "login-helper-app-*" })
+          $appLogs = @(Get-ChildItem "out/p9-r14-windows" -Filter "*.log*" -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "kordwin-*" -or $_.Name -like "login-helper-app-*" })
           $pathBad = @()
           $userNeedle = "C:\Users\$($env:USERNAME)"
           foreach ($lf in $appLogs) {
@@ -1319,28 +1402,28 @@ jobs:
           }
           $report += "APP_LOG_PATH_AUDIT files=$($appLogs.Count) personal_path_hits=$($pathBad.Count)"
           if ($pathBad.Count -gt 0) { $report += "PATH_HIT $($pathBad -join ',')"; $failed = $true }
-          $diagLog = "out/p9-r11-windows/diag-smoke.log"
+          $diagLog = "out/p9-r14-windows/diag-smoke.log"
           $diagOk = (Test-Path $diagLog) -and ((Get-Content $diagLog -Raw) -match "KORDWIN_DIAG_ASSERT ok=True") -and ((Get-Content $diagLog -Raw) -match "whitelist_only=true") -and ((Get-Content $diagLog -Raw) -match "leaks=0")
           $report += "DIAG_AUDIT ok=$diagOk"
           if (-not $diagOk) { $failed = $true }
           $report += "PRIVACY_AUDIT_RESULT ok=$(-not $failed)"
-          $report | Tee-Object -FilePath out/p9-r11-windows/privacy-audit.log
-          $mem = Get-ChildItem "out/p9-r11-windows" -Filter "*.log" -ErrorAction SilentlyContinue | ForEach-Object {
+          $report | Tee-Object -FilePath out/p9-r14-windows/privacy-audit.log
+          $mem = Get-ChildItem "out/p9-r14-windows" -Filter "*.log" -ErrorAction SilentlyContinue | ForEach-Object {
             $lf = $_
             Get-Content $lf.FullName -ErrorAction SilentlyContinue | Select-String -Pattern "KORDWIN_MEM phase=|ui_font_source=|ui_font_source_key=|ui_font_family=|renderer clear_type_subpixel=" | ForEach-Object { "$($lf.Name): $($_.Line)" }
           }
-          $mem | Out-File -Encoding utf8 out/p9-r11-windows/memory-and-font.log
+          $mem | Out-File -Encoding utf8 out/p9-r14-windows/memory-and-font.log
           $phases = $mem | Where-Object { $_ -match "KORDWIN_MEM phase=(after_playing|after_stop|minimized_to_tray|startup)" }
-          $phases | Out-File -Encoding utf8 out/p9-r11-windows/memory-r5-phases.log
+          $phases | Out-File -Encoding utf8 out/p9-r14-windows/memory-r5-phases.log
           if ($failed) { exit 1 }
           exit 0
 
-      - name: Upload P9-R11 artifacts
+      - name: Upload P9-R14 artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: p9-r11-windows
+          name: p9-r14-windows
           path: |
-            out/p9-r11-windows/**
+            out/p9-r14-windows/**
             target/release/kordwin.exe
           if-no-files-found: warn

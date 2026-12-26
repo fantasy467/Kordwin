@@ -508,8 +508,8 @@ impl Services {
         WindowPrefs {
             x: v["x"].as_f64().unwrap_or(0.0) as f32,
             y: v["y"].as_f64().unwrap_or(0.0) as f32,
-            width: v["width"].as_f64().unwrap_or(1280.0) as f32,
-            height: v["height"].as_f64().unwrap_or(800.0) as f32,
+            width: v["width"].as_f64().unwrap_or(1120.0) as f32,
+            height: v["height"].as_f64().unwrap_or(720.0) as f32,
             maximized: v["maximized"].as_bool().unwrap_or(false),
         }
     }
@@ -1270,8 +1270,14 @@ impl Services {
             "spawn_failed" => "登录组件启动失败",
             _ => "其他失败",
         };
+        let theme_preset = self
+            .store
+            .get("theme_preset")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "cloud_blue".into());
         format!(
-            "app=kordwin\nstage={}\nversion={}\nsession_status={:?}\nsession_status_label={}\nlogged_in={}\nengine_session_usable={}\nlast_validation={}\nlast_validation_label={}\nlast_validation_context={}\nlast_validation_unix={}\nproxy_mode={}\nui_font_source={}\nui_font_source_key={}\nui_font_family={}\nui_font_mode={}\nui_font_requested_face={}\nui_font_base_weight={}\nui_font_actual_family={}\nui_font_installed={}\ndpi_scale={:.2}\nlast_crash={}\nlast_play_click_to_audio_ms={}\nlast_play_bytes_before_first_audio={}\nlast_play_underruns_before_first_audio={}\nlast_play_transport={}\nself_check=ok\n",
+            "app=kordwin\nstage={}\nversion={}\nsession_status={:?}\nsession_status_label={}\nlogged_in={}\nengine_session_usable={}\nlast_validation={}\nlast_validation_label={}\nlast_validation_context={}\nlast_validation_unix={}\nproxy_mode={}\ntheme_preset={}\nui_font_source={}\nui_font_source_key={}\nui_font_family={}\nui_font_mode={}\nui_font_requested_face={}\nui_font_base_weight={}\nui_font_actual_family={}\nui_font_installed={}\ndpi_scale={:.2}\nlast_crash={}\nlast_play_click_to_audio_ms={}\nlast_play_bytes_before_first_audio={}\nlast_play_underruns_before_first_audio={}\nlast_play_transport={}\nself_check=ok\n",
             env!("APP_STAGE"),
             env!("CARGO_PKG_VERSION"),
             status,
@@ -1283,6 +1289,7 @@ impl Services {
             last_context,
             last_unix,
             proxy_mode,
+            theme_preset,
             if ui.source.is_empty() { "unknown" } else { &ui.source },
             if ui.source_key.is_empty() { "unknown" } else { &ui.source_key },
             if clean_font.is_empty() { "unknown" } else { &clean_font },

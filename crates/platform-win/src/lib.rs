@@ -113,6 +113,28 @@ pub fn memory_total_mb() -> Option<u64> {
     }
 }
 
+/// R14: Windows 11 native rounded corners (DWMWCP_ROUND) for the main window.
+pub fn apply_window_chrome(hwnd: isize) {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Graphics::Dwm::{
+            DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        };
+        let pref: i32 = DWMWCP_ROUND;
+        let hr = DwmSetWindowAttribute(
+            hwnd as _,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            &pref as *const i32 as *const core::ffi::c_void,
+            core::mem::size_of::<i32>() as u32,
+        );
+        log::info!("window_corner_preference=round hresult={hr}");
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+    }
+}
+
 #[cfg(test)]
 mod memory_tests {
     use super::*;

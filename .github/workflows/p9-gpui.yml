@@ -1095,7 +1095,8 @@ jobs:
           $mot = "out/p9-r14-windows/motion"
           New-Item -ItemType Directory -Force -Path $mot | Out-Null
           Copy-Item "out/p9-r14-windows/motion-smoke.out.log" "$mot/motion-smoke.out.log" -Force -ErrorAction SilentlyContinue
-          $trace = Get-Content "out/p9-r14-windows/motion-smoke.out.log" -Raw -ErrorAction SilentlyContinue
+          Copy-Item "out/p9-r14-windows/motion-smoke.err.log" "$mot/motion-smoke.err.log" -Force -ErrorAction SilentlyContinue
+          $trace = (Get-Content "out/p9-r14-windows/motion-smoke.out.log" -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content "out/p9-r14-windows/motion-smoke.err.log" -Raw -ErrorAction SilentlyContinue)
           $summary = @()
           $ok = $true
           foreach ($sc in @("panel-open","panel-close","nav-switch","card-stagger","theme-switch","rail-toggle","queue-slide","wave-line","reduced-motion","idle")) {

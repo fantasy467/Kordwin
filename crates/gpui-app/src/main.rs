@@ -104,6 +104,7 @@ struct Args {
     account_menu_open: bool,
     motion_capture_dir: Option<String>,
     wide_fixture: bool,
+    library_fixture: bool,
 }
 
 fn parse_args() -> Args {
@@ -149,6 +150,7 @@ fn parse_args() -> Args {
         account_menu_open: false,
         motion_capture_dir: None,
         wide_fixture: false,
+        library_fixture: false,
     };
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -176,6 +178,7 @@ fn parse_args() -> Args {
             "--explore-cover-smoke" => a.explore_cover_smoke = true,
             "--rail-collapsed" => a.rail_collapsed = true,
             "--wide-fixture" => a.wide_fixture = true,
+            "--library-fixture" => a.library_fixture = true,
             "--queue-open" => a.queue_open = true,
             "--theme-preset" => {
                 i += 1;
@@ -477,6 +480,18 @@ fn fx_local(cell: &FxBounds, ev: &MouseDownEvent) -> (f32, f32, f32, f32) {
     )
 }
 
+fn fixture_library() -> LibraryPage {
+    LibraryPage {
+        playlists: Vec::new(),
+        liked_songs: Vec::new(),
+        albums: Vec::new(),
+        artists: Vec::new(),
+        songs: Vec::new(),
+        continuation: None,
+        skipped_renderers: 0,
+    }
+}
+
 struct App {
     svc: Arc<Services>,
     engine: Arc<PlayerEngine>,
@@ -546,6 +561,7 @@ struct App {
     allow_exit: Arc<AtomicBool>,
     test_scale: Option<f32>,
     wide_fixture: bool,
+    library_fixture: bool,
     motion_slow: bool,
     motion_record: Arc<Mutex<MotionRecord>>,
     render_count: Arc<AtomicU64>,
@@ -817,7 +833,11 @@ impl App {
             search_loading: false,
             search_error: None,
             search_seq: 0,
-            library: None,
+            library: if args.library_fixture {
+                Some(fixture_library())
+            } else {
+                None
+            },
             library_loading: false,
             library_error: None,
             detail: None,
@@ -871,6 +891,7 @@ impl App {
             allow_exit,
             test_scale,
             wide_fixture: args.wide_fixture,
+            library_fixture: args.library_fixture,
             motion_slow,
             motion_record: Arc::new(Mutex::new(MotionRecord::default())),
             render_count: Arc::new(AtomicU64::new(0)),
@@ -1671,6 +1692,10 @@ impl App {
                 "segmented" => {
                     this.page = 2;
                     this.library_tab = 1;
+                    this.library_fixture = true;
+                    if this.library.is_none() {
+                        this.library = Some(fixture_library());
+                    }
                 }
                 "hover-ripple" | "ripple-press" => {
                     this.page = 0;
@@ -2482,6 +2507,10 @@ impl App {
                             app.queue_open = false;
                             app.page = 2;
                             app.library_tab = 0;
+                            app.library_fixture = true;
+                            if app.library.is_none() {
+                                app.library = Some(fixture_library());
+                            }
                         }
                         "switch-toggle" => {
                             app.page = 3;
@@ -5651,7 +5680,7 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if !self.svc.is_logged_in() {
+        if !self.svc.is_logged_in() && !self.library_fixture {
             return v_flex()
                 .gap(px(14.))
                 .p(px(20.))

@@ -103,6 +103,7 @@ struct Args {
     keyboard_nav: bool,
     account_menu_open: bool,
     motion_capture_dir: Option<String>,
+    wide_fixture: bool,
 }
 
 fn parse_args() -> Args {
@@ -147,6 +148,7 @@ fn parse_args() -> Args {
         keyboard_nav: false,
         account_menu_open: false,
         motion_capture_dir: None,
+        wide_fixture: false,
     };
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -173,6 +175,7 @@ fn parse_args() -> Args {
             "--viewport-smoke" => a.viewport_smoke = true,
             "--explore-cover-smoke" => a.explore_cover_smoke = true,
             "--rail-collapsed" => a.rail_collapsed = true,
+            "--wide-fixture" => a.wide_fixture = true,
             "--queue-open" => a.queue_open = true,
             "--theme-preset" => {
                 i += 1;
@@ -542,6 +545,7 @@ struct App {
     close_to_tray: Arc<AtomicBool>,
     allow_exit: Arc<AtomicBool>,
     test_scale: Option<f32>,
+    wide_fixture: bool,
     motion_slow: bool,
     motion_record: Arc<Mutex<MotionRecord>>,
     render_count: Arc<AtomicU64>,
@@ -866,6 +870,7 @@ impl App {
             close_to_tray,
             allow_exit,
             test_scale,
+            wide_fixture: args.wide_fixture,
             motion_slow,
             motion_record: Arc::new(Mutex::new(MotionRecord::default())),
             render_count: Arc::new(AtomicU64::new(0)),
@@ -4835,7 +4840,7 @@ impl App {
                 .child("首页暂时没有可显示的内容，请稍后重试")
                 .into_any_element();
         }
-        let wide = window.viewport_size().width.as_f32() > 1280.0;
+        let wide = self.wide_fixture || window.viewport_size().width.as_f32() > 1280.0;
         let cols = if wide { 3usize } else { 2usize };
         let quick_count = cols * 4;
         let quick: Vec<TrackItem> = self

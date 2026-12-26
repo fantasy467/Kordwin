@@ -362,7 +362,7 @@ jobs:
           }
           Shot "--light --theme-preset cloud_blue --page 0 --home-fixture" "r15-home-quickpicks-light.png" 2600
           Shot "--dark --theme-preset cloud_blue --page 0 --home-fixture" "r15-home-quickpicks-dark.png" 2600
-          Shot "--light --theme-preset cloud_blue --page 0 --home-fixture --window-size 1440x900" "r15-home-quickpicks-wide-light.png" 2600 -SkipResize
+          Shot "--light --theme-preset cloud_blue --page 0 --home-fixture --window-size 1440x900 --wide-fixture" "r15-home-quickpicks-wide-light.png" 2600 -SkipResize
           Shot "--light --theme-preset cloud_blue --page 0 --home-fixture --window-size 880x560" "r15-home-880x560-light.png" 2600 -SkipResize
           Shot "--light --theme-preset cloud_blue --page 0 --home-fixture --player-state loading --window-size 880x560" "r15-player-loading-880x560-light.png" 2600 -SkipResize
           Shot "--light --theme-preset cloud_blue --page 4 --query JayChou" "r15-search-top-light.png" 6000

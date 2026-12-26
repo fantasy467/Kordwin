@@ -63,10 +63,10 @@ jobs:
         run: |
           $src = Get-Content "crates/gpui-app/src/main.rs" -Raw
           $theme = Get-Content "crates/gpui-app/src/theme.rs" -Raw
-          $border = ([regex]::Matches($src, "\.border_(?:1|b_1|t_1|l_1|r_1)\(\)")).Count
+          $border = ([regex]::Matches($src, '\.border_(?:1|b_1|t_1|l_1|r_1)\(\)')).Count
           $hardFont = ([regex]::Matches($src, 'font_family\("(?:Microsoft YaHei UI|Segoe UI)"\)')).Count
           $spinner = ([regex]::Matches($src, "Spinner::new|CircularProgressIndicator|SegmentedButton|NavigationDrawer")).Count
-          $presets = ([regex]::Matches($theme, "name_zh:\s*\"")).Count
+          $presets = ([regex]::Matches($theme, 'name_zh:\s*"')).Count
           $mono = ($theme -match '#F4F4F5') -and ($theme -match '#121212') -and ($theme -match '#5B72A4') -and ($theme -match '#BACDF7')
           $ok = ($border -eq 0) -and ($hardFont -eq 0) -and ($spinner -eq 0) -and ($presets -eq 13) -and $mono
           "R14_STATIC_AUDIT border_hits=$border hardcoded_font_hits=$hardFont forbidden_components=$spinner theme_presets=$presets cloud_blue_monochrome=$mono ok=$ok" | Tee-Object -FilePath "out/p9-r14-windows/r14-static-audit.log"

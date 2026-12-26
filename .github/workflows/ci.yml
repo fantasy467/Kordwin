@@ -27,7 +27,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config libssl-dev libsqlite3-dev \
             libgtk-3-dev libsoup-3.0-dev libx11-dev libxkbcommon-dev \
-            libwebkit2gtk-4.1-dev xvfb x11-utils fonts-noto-cjk fonts-noto-core fonts-noto-extra \
+            libwebkit2gtk-4.1-dev libasound2-dev xvfb x11-utils fonts-noto-cjk fonts-noto-core fonts-noto-extra \
             gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 mingw-w64-common \
             nsis p7zip-full
 

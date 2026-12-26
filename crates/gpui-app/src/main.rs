@@ -41,19 +41,20 @@ use gpui_kit::base::{
     StaggerOrigin, Transition,
 };
 use gpui_kit::component::{
-    button::{Button, ButtonGroup, ButtonVariants as _},
+    button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
     slider::{Slider, SliderEvent, SliderState, SliderValue},
-    switch::Switch,
     v_flex, Icon, Sizable as _, Theme, ThemeMode,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::App as GpuiApp;
 use gpui_kit::*;
 use services::{Services, SessionStatus, ThemePref};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -85,6 +86,7 @@ struct Args {
     motion_slow_close: bool,
     open_help: bool,
     scroll_bottom: bool,
+    scroll_y: Option<f32>,
     lyrics_fixture: Option<String>,
     home_layout: Option<String>,
     self_check: bool,
@@ -97,6 +99,10 @@ struct Args {
     rail_collapsed: bool,
     queue_open: bool,
     set_theme_preset: Option<String>,
+    home_fixture: bool,
+    keyboard_nav: bool,
+    account_menu_open: bool,
+    motion_capture_dir: Option<String>,
 }
 
 fn parse_args() -> Args {
@@ -124,6 +130,7 @@ fn parse_args() -> Args {
         motion_slow_close: false,
         open_help: false,
         scroll_bottom: false,
+        scroll_y: None,
         lyrics_fixture: None,
         home_layout: None,
         self_check: false,
@@ -136,6 +143,10 @@ fn parse_args() -> Args {
         rail_collapsed: false,
         queue_open: false,
         set_theme_preset: None,
+        home_fixture: false,
+        keyboard_nav: false,
+        account_menu_open: false,
+        motion_capture_dir: None,
     };
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -151,6 +162,10 @@ fn parse_args() -> Args {
             "--motion-slow-close" => a.motion_slow_close = true,
             "--open-help" => a.open_help = true,
             "--scroll-bottom" => a.scroll_bottom = true,
+            "--scroll-y" => {
+                i += 1;
+                a.scroll_y = raw.get(i).and_then(|s| s.parse::<f32>().ok());
+            }
             "--player-state" => {
                 i += 1;
                 a.player_state_fixture = raw.get(i).cloned();
@@ -166,6 +181,27 @@ fn parse_args() -> Args {
             "--set-theme-preset" => {
                 i += 1;
                 a.set_theme_preset = raw.get(i).cloned();
+            }
+            "--home-fixture" => a.home_fixture = true,
+            "--keyboard-nav" => a.keyboard_nav = true,
+            "--account-menu-open" => a.account_menu_open = true,
+            "--motion-capture-dir" => {
+                i += 1;
+                a.motion_capture_dir = raw.get(i).cloned();
+            }
+            "--motion-freeze" => {
+                i += 1;
+                if let Some(v) = raw.get(i) {
+                    let mut it = v.split(':');
+                    if let (Some(sc), Some(pr)) = (it.next(), it.next()) {
+                        if let Ok(pv) = pr.parse::<f32>() {
+                            // stored in env-like static via thread local below
+                            MOTION_FREEZE.with(|f| {
+                                *f.borrow_mut() = Some((sc.to_string(), pv.clamp(0.0, 1.0)))
+                            });
+                        }
+                    }
+                }
             }
             "--viewport-scroll" => {
                 i += 1;
@@ -366,6 +402,78 @@ struct DetailState {
     error: Option<String>,
 }
 
+#[derive(Clone)]
+struct RippleFx {
+    id: String,
+    origin: (f32, f32),
+    w: f32,
+    h: f32,
+    started: Instant,
+    released: Option<Instant>,
+}
+
+type FxBounds = Rc<RefCell<Bounds<Pixels>>>;
+type SegPick = Rc<dyn Fn(&mut App, usize, &mut Window, &mut Context<App>)>;
+
+thread_local! {
+    static MOTION_FREEZE: RefCell<Option<(String, f32)>> = const { RefCell::new(None) };
+}
+
+fn motion_freeze(scenario: &str) -> Option<f32> {
+    MOTION_FREEZE.with(|f| match f.borrow().as_ref() {
+        Some((sc, p)) if sc == scenario => Some(*p),
+        _ => None,
+    })
+}
+
+fn motion_pose_now() -> Option<(String, f32)> {
+    MOTION_FREEZE.with(|f| f.borrow().clone())
+}
+
+fn motion_pose_any(names: &[&str]) -> Option<f32> {
+    for n in names {
+        if let Some(p) = motion_freeze(n) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn fx_bounds() -> FxBounds {
+    Rc::new(RefCell::new(Bounds::default()))
+}
+
+fn fx_probe(cell: FxBounds) -> AnyElement {
+    canvas(
+        move |bounds, _window, _cx| {
+            if let Ok(mut b) = cell.try_borrow_mut() {
+                *b = bounds;
+            }
+        },
+        |_bounds, _state, _window, _cx| {},
+    )
+    .absolute()
+    .top(px(0.))
+    .left(px(0.))
+    .w_full()
+    .h_full()
+    .into_any_element()
+}
+
+fn fx_local(cell: &FxBounds, ev: &MouseDownEvent) -> (f32, f32, f32, f32) {
+    let b = *cell.borrow();
+    let w: f32 = b.size.width.into();
+    let h: f32 = b.size.height.into();
+    let x: f32 = (ev.position.x - b.origin.x).into();
+    let y: f32 = (ev.position.y - b.origin.y).into();
+    (
+        x.clamp(0.0, w.max(1.0)),
+        y.clamp(0.0, h.max(1.0)),
+        w.max(1.0),
+        h.max(1.0),
+    )
+}
+
 struct App {
     svc: Arc<Services>,
     engine: Arc<PlayerEngine>,
@@ -375,6 +483,13 @@ struct App {
     theme_preset: usize,
     rail_expanded: bool,
     queue_open: bool,
+    hover_id: Option<String>,
+    pressed_id: Option<String>,
+    ripple: Option<RippleFx>,
+    keyboard_mode: bool,
+    account_menu_open: bool,
+    home_fixture_active: bool,
+    motion_capture_dir: Option<PathBuf>,
     play_shape: f32,
     hovered_card: Option<String>,
     library_tab: usize,
@@ -601,7 +716,24 @@ impl App {
         let update_state = update::UpdateUiState::Idle;
         let lyrics_fixture_path = args.lyrics_fixture.clone();
         let player_state_fixture = args.player_state_fixture.clone();
-        let state_fixture_active = player_state_fixture.is_some();
+        let pose_now = motion_pose_now();
+        let home_fixture = args.home_fixture
+            || matches!(
+                pose_now.as_ref().map(|(s, _)| s.as_str()),
+                Some(
+                    "card-stagger"
+                        | "hover-ripple"
+                        | "card-hover"
+                        | "ripple-press"
+                        | "loading"
+                        | "wave-line"
+                        | "play-pause-morph"
+                        | "theme-switch"
+                        | "reduced-motion"
+                )
+            );
+        let state_fixture_active =
+            player_state_fixture.is_some() || args.lyrics_fixture.is_some() || pose_now.is_some();
         let viewport_smoke = args.viewport_smoke;
         let explore_cover_smoke = args.explore_cover_smoke;
         let viewport_scroll = args.viewport_scroll;
@@ -659,6 +791,13 @@ impl App {
             theme_preset,
             rail_expanded,
             queue_open: args.queue_open,
+            hover_id: None,
+            pressed_id: None,
+            ripple: None,
+            keyboard_mode: args.keyboard_nav,
+            account_menu_open: args.account_menu_open,
+            home_fixture_active: home_fixture,
+            motion_capture_dir: args.motion_capture_dir.clone().map(PathBuf::from),
             play_shape: 0.0,
             hovered_card: None,
             library_tab: 0,
@@ -785,9 +924,9 @@ impl App {
                 ..PlaybackSnapshot::default()
             };
             match state {
-                "preparing" => {
+                "preparing" | "loading" => {
                     snap.loading = true;
-                    snap.transport = "preparing".into();
+                    snap.transport = "buffering".into();
                 }
                 "buffering" => {
                     snap.loading = true;
@@ -929,6 +1068,56 @@ impl App {
             })
             .detach();
         }
+        if home_fixture {
+            let port = spawn_cover_fixture_server(false);
+            let mut sections = Vec::new();
+            for si in 0..2 {
+                let items = (0..12)
+                    .map(|ix| {
+                        let n = si * 12 + ix;
+                        TrackItem {
+                            video_id: Some(format!("home-fixture-{n:03}")),
+                            title: if n == 0 {
+                                "晨光里的一段很长的歌曲标题用于验证省略号与两行截断".into()
+                            } else if n == 1 {
+                                "风把云朵推开".into()
+                            } else {
+                                format!("首页夹具歌曲 {:02}", n + 1)
+                            },
+                            artists: vec![if n == 0 {
+                                "首页 Quick Picks 夹具艺人（仅 CI）".into()
+                            } else {
+                                "首页夹具艺人 · 非真实曲目".into()
+                            }],
+                            duration_secs: Some(180 + n as u32),
+                            thumbnails: vec![ytm_api::models::Thumbnail {
+                                url: format!("http://127.0.0.1:{port}/home-{n}.png"),
+                                width: Some(226),
+                                height: Some(226),
+                            }],
+                            subtitle: Some(format!("home fixture item {}", n + 1)),
+                            ..Default::default()
+                        }
+                    })
+                    .collect();
+                sections.push(ytm_api::models::HomeSection {
+                    title: if si == 0 {
+                        "为你推荐".into()
+                    } else {
+                        "精选歌单".into()
+                    },
+                    shelf_kind: Default::default(),
+                    items,
+                });
+            }
+            this.home = Some(HomePage {
+                sections,
+                skipped_renderers: 0,
+            });
+            this.home_loading = false;
+            this.home_error = None;
+            log::info!("home_fixture enabled quick_picks=8 shelves=2 items=24 port={port}");
+        }
         if let Some(path) = lyrics_fixture_path {
             // CI-only visual fixture: data is loaded from an external file and
             // never bundled into the release binary.
@@ -937,13 +1126,27 @@ impl App {
                     let duration = 215.0f64;
                     let lines = lyrics::parse_lyrics(&text, duration);
                     let timed = lines.iter().filter(|l| l.timed).count();
+                    let cover_path = std::path::Path::new(&path).with_file_name("cover-demo.png");
+                    let thumb = if cover_path.exists() {
+                        this.covers.insert("r:fixture-lrc-cover".into(), cover_path);
+                        Some("fixture-lrc-cover".to_string())
+                    } else {
+                        None
+                    };
                     this.snapshot.current = Some(QueueItem {
                         video_id: "fixture-lrc".into(),
-                        title: "歌词时间轴 fixture（测试模式）".into(),
-                        artist: "仅用于 CI 截图 · 非真实曲目".into(),
+                        title: "沿着光向前走".into(),
+                        artist: "歌词页 fixture · 仅用于 CI 截图".into(),
                         duration_secs: Some(duration as u32),
-                        thumbnail_url: None,
+                        thumbnail_url: thumb,
                     });
+                    if let Some(cur) = this.snapshot.current.clone() {
+                        this.snapshot.queue = vec![cur];
+                        this.snapshot.index = 0;
+                    }
+                    this.snapshot.playing = true;
+                    this.snapshot.paused = false;
+                    this.snapshot.transport = "playing".into();
                     this.snapshot.position_secs = 87.5;
                     this.snapshot.duration_secs = duration;
                     this.lyrics_for = Some("fixture-lrc".into());
@@ -1288,13 +1491,19 @@ impl App {
                 .detach();
             }
         }
-        if args.scroll_bottom {
+        if args.scroll_bottom || args.scroll_y.is_some() {
+            let scroll_y = args.scroll_y;
+            let scroll_bottom = args.scroll_bottom;
             cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor()
                     .timer(Duration::from_millis(500))
                     .await;
                 let _ = this.update_in(cx, |app, _window, cx| {
-                    app.main_scroll.scroll_to_bottom();
+                    if let Some(y) = scroll_y {
+                        app.main_scroll.set_offset(point(px(0.), px(-y)));
+                    } else if scroll_bottom {
+                        app.main_scroll.scroll_to_bottom();
+                    }
                     cx.notify();
                 });
             })
@@ -1381,6 +1590,103 @@ impl App {
         if !args.query.trim().is_empty() {
             this.start_search(cx);
         }
+        if let Some((sc, pv)) = pose_now.clone() {
+            match sc.as_str() {
+                "panel-open" | "panel-close" => {
+                    this.panel_open = true;
+                }
+                "nav-switch" => {
+                    this.page = 1;
+                }
+                "card-stagger" | "card-hover" | "theme-switch" => {
+                    this.page = 0;
+                }
+                "rail-toggle" => {
+                    this.rail_expanded = pv >= 0.5;
+                }
+                "queue-slide" | "row-hover-radius" => {
+                    this.queue_open = true;
+                    if this.snapshot.queue.is_empty() {
+                        let items: Vec<QueueItem> = (0..4)
+                            .map(|i| QueueItem {
+                                video_id: format!("pose-queue-{i}"),
+                                title: format!("队列取证曲目 {}", i + 1),
+                                artist: "仅用于动效取证 · 非真实曲目".into(),
+                                duration_secs: Some(180 + i as u32),
+                                thumbnail_url: None,
+                            })
+                            .collect();
+                        this.snapshot.current = Some(items[0].clone());
+                        this.snapshot.queue = items;
+                        this.snapshot.index = 0;
+                        this.snapshot.duration_secs = 180.0;
+                        this.snapshot.position_secs = 30.0;
+                        this.snapshot.playing = true;
+                        this.snapshot.transport = "playing".into();
+                    }
+                    if sc == "row-hover-radius" {
+                        this.hover_id = Some("queue-row-0".into());
+                    }
+                }
+                "wave-line" | "play-pause-morph" | "loading" => {
+                    this.motion_wave_fixture = sc == "wave-line";
+                    if this.snapshot.current.is_none() {
+                        let item = QueueItem {
+                            video_id: "pose-player".into(),
+                            title: "动效取证曲目".into(),
+                            artist: "仅用于 CI 动效取证 · 非真实曲目".into(),
+                            duration_secs: Some(180),
+                            thumbnail_url: None,
+                        };
+                        this.snapshot.current = Some(item.clone());
+                        this.snapshot.queue = vec![item];
+                        this.snapshot.duration_secs = 180.0;
+                        this.snapshot.position_secs = 45.0;
+                    }
+                    if sc == "loading" {
+                        this.snapshot.loading = true;
+                        this.snapshot.playing = false;
+                        this.snapshot.transport = "buffering".into();
+                    } else if sc == "play-pause-morph" {
+                        this.snapshot.playing = pv >= 0.5;
+                        this.snapshot.paused = pv < 0.5;
+                        this.snapshot.transport = if pv >= 0.5 {
+                            "playing".into()
+                        } else {
+                            "paused".into()
+                        };
+                    } else {
+                        this.snapshot.playing = true;
+                        this.snapshot.paused = false;
+                        this.snapshot.transport = "playing".into();
+                    }
+                }
+                "segmented" => {
+                    this.page = 2;
+                    this.library_tab = 1;
+                }
+                "hover-ripple" | "ripple-press" => {
+                    this.page = 0;
+                    this.hover_id = Some("quick-0-0".into());
+                    this.pressed_id = Some("quick-0-0".into());
+                    this.ripple = Some(RippleFx {
+                        id: "quick-0-0".into(),
+                        origin: (120.0, 28.0),
+                        w: 280.0,
+                        h: 56.0,
+                        started: Instant::now(),
+                        released: None,
+                    });
+                }
+                "lyrics-scroll" => {
+                    this.panel_open = true;
+                }
+                "switch-toggle" => {
+                    this.page = 3;
+                }
+                _ => {}
+            }
+        }
         if args.smoke {
             this.start_smoke(window, cx);
         } else {
@@ -1398,6 +1704,12 @@ impl App {
     }
 
     fn start_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.home_fixture_active && self.home.is_some() {
+            self.home_loading = false;
+            self.home_error = None;
+            cx.notify();
+            return;
+        }
         self.reset_cover_view(cx);
         self.home_loading = true;
         self.home_error = None;
@@ -2056,6 +2368,11 @@ impl App {
                 ("rail-toggle", 800),
                 ("queue-slide", 800),
                 ("wave-line", 900),
+                ("play-pause-morph", 600),
+                ("hover-ripple", 500),
+                ("loading", 500),
+                ("segmented", 720),
+                ("switch-toggle", 800),
                 ("reduced-motion", 400),
             ];
             let mut reduced_short_ok = false;
@@ -2109,6 +2426,60 @@ impl App {
                             app.snapshot.duration_secs = 180.0;
                             app.snapshot.position_secs = 30.0;
                         }
+                        "play-pause-morph" => {
+                            app.queue_open = false;
+                            app.snapshot.current = Some(QueueItem {
+                                video_id: "r15-motion-fixture".into(),
+                                title: "动效取证曲目".into(),
+                                artist: "仅用于 CI 动效采样 · 非真实曲目".into(),
+                                duration_secs: Some(180),
+                                thumbnail_url: None,
+                            });
+                            app.snapshot.duration_secs = 180.0;
+                            app.snapshot.position_secs = 30.0;
+                            app.snapshot.playing = true;
+                            app.snapshot.paused = false;
+                            app.snapshot.loading = false;
+                            app.snapshot.transport = "playing".into();
+                        }
+                        "hover-ripple" => {
+                            app.page = 0;
+                            app.hover_id = Some("rail-toggle".into());
+                            app.pressed_id = Some("rail-toggle".into());
+                            app.ripple = Some(RippleFx {
+                                id: "rail-toggle".into(),
+                                origin: (18.0, 18.0),
+                                w: 36.0,
+                                h: 36.0,
+                                started: Instant::now(),
+                                released: None,
+                            });
+                        }
+                        "loading" => {
+                            app.snapshot.current = Some(QueueItem {
+                                video_id: "r15-loading-fixture".into(),
+                                title: "短加载取证曲目".into(),
+                                artist: "仅用于 CI 动效采样 · 非真实曲目".into(),
+                                duration_secs: Some(180),
+                                thumbnail_url: None,
+                            });
+                            app.snapshot.duration_secs = 180.0;
+                            app.snapshot.position_secs = 0.0;
+                            app.snapshot.playing = false;
+                            app.snapshot.paused = false;
+                            app.snapshot.loading = true;
+                            app.snapshot.transport = "buffering".into();
+                        }
+                        "segmented" => {
+                            app.panel_open = false;
+                            app.queue_open = false;
+                            app.page = 2;
+                            app.library_tab = 0;
+                        }
+                        "switch-toggle" => {
+                            app.page = 3;
+                            app.follow_system_font = false;
+                        }
                         "reduced-motion" => {
                             app.reduced_motion = true;
                             cx.set_reduce_motion(true);
@@ -2118,9 +2489,33 @@ impl App {
                     }
                     cx.notify();
                 });
-                cx.background_executor()
-                    .timer(Duration::from_millis(wait_ms))
-                    .await;
+                if scenario == "segmented" {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(220))
+                        .await;
+                    let _ = this.update_in(cx, |app, _window, cx| {
+                        app.library_tab = 1;
+                        cx.notify();
+                    });
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                } else if scenario == "switch-toggle" {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(220))
+                        .await;
+                    let _ = this.update_in(cx, |app, _window, cx| {
+                        app.follow_system_font = true;
+                        cx.notify();
+                    });
+                    cx.background_executor()
+                        .timer(Duration::from_millis(580))
+                        .await;
+                } else {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(wait_ms))
+                        .await;
+                }
                 if scenario == "nav-switch" {
                     // Reverse mid-flight to exercise spring retargeting.
                     let _ = this.update_in(cx, |app, _window, cx| {
@@ -2186,6 +2581,29 @@ impl App {
                         cx.notify();
                     });
                 }
+                if scenario == "hover-ripple" {
+                    let _ = this.update_in(cx, |app, _window, cx| {
+                        app.hover_id = None;
+                        app.pressed_id = None;
+                        app.ripple = None;
+                        cx.notify();
+                    });
+                }
+                if scenario == "loading" {
+                    let _ = this.update_in(cx, |app, _window, cx| {
+                        app.snapshot.loading = false;
+                        app.snapshot.transport = "paused".into();
+                        app.snapshot.paused = true;
+                        cx.notify();
+                    });
+                }
+                if scenario == "switch-toggle" {
+                    let _ = this.update_in(cx, |app, _window, cx| {
+                        app.follow_system_font = false;
+                        cx.notify();
+                    });
+                    cx.background_executor().timer(Duration::from_millis(120)).await;
+                }
                 if scenario == "reduced-motion" {
                     reduced_short_ok = frames <= 12 || trace.iter().all(|v| *v >= 0.99 || *v <= 0.01);
                     let _ = this.update_in(cx, |app, _window, cx| {
@@ -2241,7 +2659,7 @@ impl App {
             let ok = reduced_short_ok && idle_frames_delta == 0;
             let _ = this.update_in(cx, |_app, _window, cx| {
                 eprintln!(
-                    "KORDWIN_MOTION_DONE ok={ok} scenarios=7 reduced_motion_shortened={reduced_short_ok} idle_frames={idle_frames_delta}"
+                    "KORDWIN_MOTION_DONE ok={ok} scenarios=13 reduced_motion_shortened={reduced_short_ok} idle_frames={idle_frames_delta}"
                 );
                 cx.quit();
             });
@@ -2401,11 +2819,555 @@ impl App {
         cx.notify();
     }
 
+    fn fx_hover(&mut self, id: &str, hovered: bool, cx: &mut Context<Self>) {
+        if hovered {
+            if self.hover_id.as_deref() != Some(id) {
+                self.hover_id = Some(id.to_string());
+                log::info!("motion_hover id={id} state=h2");
+                cx.notify();
+            }
+        } else if self.hover_id.as_deref() == Some(id) {
+            self.hover_id = None;
+            cx.notify();
+        }
+    }
+
+    fn fx_press_down(
+        &mut self,
+        id: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if id == "wave-progress" {
+            log::info!("wave_handle_drag pressed=true width=2");
+        }
+        self.pressed_id = Some(id.to_string());
+        if self.reduced_motion {
+            self.ripple = None;
+        } else {
+            self.ripple = Some(RippleFx {
+                id: id.to_string(),
+                origin: (x, y),
+                w,
+                h,
+                started: Instant::now(),
+                released: None,
+            });
+            log::info!(
+                "motion_ripple_start id={id} local_x={x:.1} local_y={y:.1} w={w:.1} h={h:.1} duration_ms=225"
+            );
+            let id_owned = id.to_string();
+            cx.spawn_in(window, async move |this, cx| {
+                for _ in 0..30 {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(16))
+                        .await;
+                    if this
+                        .update(cx, |app, cx| {
+                            app.ripple = app.ripple.clone().filter(|r| r.id == id_owned);
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                let _ = this.update(cx, |app, cx| {
+                    if app
+                        .ripple
+                        .as_ref()
+                        .map(|r| r.id == id_owned)
+                        .unwrap_or(false)
+                    {
+                        app.ripple = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    fn fx_press_up(&mut self, id: &str, cx: &mut Context<Self>) {
+        if id == "wave-progress" {
+            log::info!("wave_handle_drag pressed=false width=4");
+        }
+        if self.pressed_id.as_deref() == Some(id) {
+            self.pressed_id = None;
+        }
+        if let Some(r) = self.ripple.as_mut() {
+            if r.id == id && r.released.is_none() {
+                r.released = Some(Instant::now());
+                log::info!("motion_ripple_release id={id} fade_ms=150");
+            }
+        }
+        cx.notify();
+    }
+
+    fn fx_hover_layer(
+        &self,
+        p: &Palette,
+        id: &str,
+        radius: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let hovered = self.hover_id.as_deref() == Some(id);
+        let hv: f32 = if self.reduced_motion {
+            if hovered {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            spring(
+                format!("hover-layer-{id}"),
+                if hovered { 1.0f32 } else { 0.0f32 },
+                components::FAST_EFFECTS.kit(0.002),
+                window,
+                cx,
+            )
+        };
+        let hv = if let Some(fp) = motion_freeze("hover-ripple")
+            .or_else(|| motion_freeze("ripple-press"))
+            .or_else(|| motion_freeze("card-hover"))
+            .or_else(|| motion_freeze("row-hover-radius"))
+        {
+            if hovered {
+                fp
+            } else {
+                0.0
+            }
+        } else {
+            hv
+        };
+        let a = components::hover_layer_alpha(hovered, hv);
+        div()
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .right(px(0.))
+            .bottom(px(0.))
+            .rounded(px(radius.max(0.0)))
+            .bg(p.fg.opacity(a))
+            .into_any_element()
+    }
+
+    fn fx_press_progress(&self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> f32 {
+        let target = if self.pressed_id.as_deref() == Some(id) {
+            1.0f32
+        } else {
+            0.0f32
+        };
+        if let Some(fp) = motion_freeze("hover-ripple").or_else(|| motion_freeze("ripple-press")) {
+            if self.pressed_id.as_deref() == Some(id) {
+                return fp;
+            }
+        }
+        if self.reduced_motion {
+            target
+        } else {
+            spring(
+                format!("press-spring-{id}"),
+                target,
+                components::EXPRESSIVE_FAST_SPATIAL.kit(0.002),
+                window,
+                cx,
+            )
+        }
+    }
+
+    fn fx_ripple_el(&self, p: &Palette, id: &str) -> AnyElement {
+        if let Some(r) = self.ripple.as_ref() {
+            if r.id == id {
+                let frozen =
+                    motion_freeze("hover-ripple").or_else(|| motion_freeze("ripple-press"));
+                let hold = frozen
+                    .map(|fp| fp * 225.0)
+                    .unwrap_or_else(|| r.started.elapsed().as_secs_f32() * 1000.0);
+                let release = frozen
+                    .map(|_| None)
+                    .unwrap_or_else(|| r.released.map(|t| t.elapsed().as_secs_f32() * 1000.0));
+                if release.map(|x| x < 150.0).unwrap_or(true) {
+                    let radius = components::ripple_radius(r.w, r.h, r.origin.0, r.origin.1, hold);
+                    let alpha = components::ripple_alpha(hold, release);
+                    if alpha > 0.001 {
+                        return div()
+                            .absolute()
+                            .left(px(r.origin.0 - radius))
+                            .top(px(r.origin.1 - radius))
+                            .w(px(radius * 2.0))
+                            .h(px(radius * 2.0))
+                            .rounded(px(radius))
+                            .bg(p.fg.opacity(alpha))
+                            .into_any_element();
+                    }
+                }
+            }
+        }
+        div().into_any_element()
+    }
+
+    /// Custom MD3E icon button with hover StateLayer, lazy Ripple and press bounce.
+    fn fx_icon_button(
+        &self,
+        p: &Palette,
+        id: &str,
+        size: f32,
+        icon: IconName,
+        active: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        let cell = fx_bounds();
+        let id_owned = id.to_string();
+        let press_p = self.fx_press_progress(id, window, cx);
+        let scale = components::press_scale(press_p);
+        let eff = size * scale;
+        let radius = components::press_radius(size, press_p);
+        let id_h = id_owned.clone();
+        let id_d = id_owned.clone();
+        let id_u = id_owned.clone();
+        let id_r = id_owned.clone();
+        let cell_d = cell.clone();
+        let hovered = self.hover_id.as_deref() == Some(id);
+        let bg = if active {
+            p.primary_container
+        } else {
+            Hsla {
+                h: 0.,
+                s: 0.,
+                l: 0.,
+                a: 0.,
+            }
+        };
+        let fg = if active {
+            p.on_primary_container
+        } else {
+            p.muted
+        };
+        div()
+            .id(id_owned.clone())
+            .relative()
+            .w(px(eff))
+            .h(px(eff))
+            .rounded(px(radius))
+            .bg(bg)
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .on_hover(cx.listener(move |this, h: &bool, _w, cx| this.fx_hover(&id_h, *h, cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
+                    let (x, y, ww, hh) = fx_local(&cell_d, ev);
+                    this.fx_press_down(&id_d, x, y, ww, hh, w, cx);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _ev: &MouseUpEvent, _w, cx| this.fx_press_up(&id_u, cx)),
+            )
+            .child(fx_probe(cell))
+            .child(self.fx_hover_layer(p, &id_owned, radius, window, cx))
+            .child(Icon::new(icon).with_size(px(size * 0.45)).text_color(fg))
+            .child(self.fx_ripple_el(p, &id_owned))
+            .on_click(cx.listener(move |this, ev, w, cx| {
+                let _ = &hovered;
+                on_click(this, ev, w, cx);
+                let _ = &id_r;
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    fn fx_pill_button(
+        &self,
+        p: &Palette,
+        id: &str,
+        label: &str,
+        icon: Option<IconName>,
+        primary: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        let cell = fx_bounds();
+        let cell_d = cell.clone();
+        let pid = id.to_string();
+        let pp = self.fx_press_progress(&pid, window, cx);
+        let h = 34.0f32;
+        let eff_h = h * components::press_scale(pp);
+        let radius = h * 0.5 + (8.0 - h * 0.5) * pp.clamp(0.0, 1.0);
+        let (bg, fg) = if primary {
+            (p.accent, p.on_accent)
+        } else {
+            (
+                Hsla {
+                    h: 0.,
+                    s: 0.,
+                    l: 0.,
+                    a: 0.,
+                },
+                p.fg,
+            )
+        };
+        let id_h = pid.clone();
+        let id_d = pid.clone();
+        let id_u = pid.clone();
+        let id_r = pid.clone();
+        h_flex()
+            .id(id.to_string())
+            .relative()
+            .h(px(eff_h))
+            .px(px(14.))
+            .gap(px(6.))
+            .items_center()
+            .justify_center()
+            .rounded(px(radius))
+            .bg(bg)
+            .overflow_hidden()
+            .cursor_pointer()
+            .on_hover(cx.listener(move |this, hov: &bool, _w, cx| this.fx_hover(&id_h, *hov, cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
+                    let (x, y, ww, hh) = fx_local(&cell_d, ev);
+                    this.fx_press_down(&id_d, x, y, ww, hh, w, cx);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _ev: &MouseUpEvent, _w, cx| this.fx_press_up(&id_u, cx)),
+            )
+            .child(fx_probe(cell))
+            .child(self.fx_hover_layer(p, &pid, radius, window, cx))
+            .when_some(icon, |r, ic| {
+                r.child(Icon::new(ic).with_size(px(15.)).text_color(fg))
+            })
+            .child(
+                div()
+                    .text_color(fg)
+                    .text_size(px(12.5))
+                    .child(label.to_string()),
+            )
+            .child(self.fx_ripple_el(p, &pid))
+            .on_click(cx.listener(move |this, _, w, cx| {
+                on_click(this, w, cx);
+                let _ = &id_r;
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    fn fx_switch(
+        &self,
+        p: &Palette,
+        id: &str,
+        checked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_toggle: impl Fn(&mut Self, bool, &mut Window, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        let cell = fx_bounds();
+        let cell_d = cell.clone();
+        let pid = id.to_string();
+        let press_p = self.fx_press_progress(&pid, window, cx);
+        let sc = components::press_scale(press_p);
+        let prog: f32 = if let Some(fp) = motion_freeze("switch-toggle") {
+            fp
+        } else if self.reduced_motion {
+            if checked {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            spring(
+                format!("switch-thumb-{id}"),
+                if checked { 1.0f32 } else { 0.0f32 },
+                components::STANDARD_FAST_SPATIAL.kit(0.002),
+                window,
+                cx,
+            )
+        };
+        let prog = prog.clamp(0.0, 1.0);
+        let track_bg = mix_hsla(p.hover, p.accent, prog);
+        let thumb_bg = mix_hsla(p.muted, p.on_accent, prog);
+        let left = 3.0 + 18.0 * prog;
+        let id_h = pid.clone();
+        let id_d = pid.clone();
+        let id_u = pid.clone();
+        let id_r = pid.clone();
+        div()
+            .id(id.to_string())
+            .relative()
+            .w(px(42. * sc))
+            .h(px(24. * sc))
+            .rounded(px(12. * sc))
+            .bg(track_bg)
+            .overflow_hidden()
+            .cursor_pointer()
+            .on_hover(cx.listener(move |this, h: &bool, _w, cx| this.fx_hover(&id_h, *h, cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
+                    let (x, y, ww, hh) = fx_local(&cell_d, ev);
+                    this.fx_press_down(&id_d, x, y, ww, hh, w, cx);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _ev: &MouseUpEvent, _w, cx| this.fx_press_up(&id_u, cx)),
+            )
+            .child(fx_probe(cell))
+            .child(self.fx_hover_layer(p, &pid, 12., window, cx))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(left * sc))
+                    .top(px(3. * sc))
+                    .w(px(18. * sc))
+                    .h(px(18. * sc))
+                    .rounded(px(9. * sc))
+                    .bg(thumb_bg)
+                    .shadow_sm(),
+            )
+            .child(self.fx_ripple_el(p, &pid))
+            .on_click(cx.listener(move |this, _, w, cx| {
+                on_toggle(this, !checked, w, cx);
+                let _ = &id_r;
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    /// ConnectedButtonGroup-style segmented control with a sliding indicator
+    /// (STANDARD_FAST_SPATIAL) and per-tab hover/ripple/press feedback.
+    fn fx_segmented(
+        &self,
+        p: &Palette,
+        id: &str,
+        labels: &[&'static str],
+        active: usize,
+        tab_w: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_pick: SegPick,
+    ) -> AnyElement {
+        let gap = 2.0f32;
+        let h = 34.0f32;
+        let ind_x: f32 = if let Some(fp) = motion_freeze("segmented") {
+            fp * (tab_w + gap)
+        } else {
+            spring(
+                format!("segmented-{id}"),
+                active as f32 * (tab_w + gap),
+                components::STANDARD_FAST_SPATIAL.kit(0.1),
+                window,
+                cx,
+            )
+        };
+        let mut row = h_flex()
+            .id(format!("segmented-{id}-wrap"))
+            .relative()
+            .h(px(h))
+            .gap(px(gap))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(0.))
+                    .left(px(ind_x))
+                    .w(px(tab_w))
+                    .h(px(h))
+                    .rounded(px(17.))
+                    .bg(p.primary_container),
+            );
+        for (ix, label) in labels.iter().enumerate() {
+            let cell = fx_bounds();
+            let tid = format!("{id}-tab-{ix}");
+            let tid_h = tid.clone();
+            let tid_d = tid.clone();
+            let tid_u = tid.clone();
+            let cell_d = cell.clone();
+            let selected = active == ix;
+            let pick = on_pick.clone();
+            row =
+                row.child(
+                    div()
+                        .id(tid.clone())
+                        .relative()
+                        .w(px(tab_w))
+                        .h(px(h))
+                        .overflow_hidden()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .rounded(px(if selected { 17. } else { 8. }))
+                        .on_hover(cx.listener(move |this, hov: &bool, _w, cx| {
+                            this.fx_hover(&tid_h, *hov, cx)
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
+                                let (x, y, ww, hh) = fx_local(&cell_d, ev);
+                                this.fx_press_down(&tid_d, x, y, ww, hh, w, cx);
+                            }),
+                        )
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev: &MouseUpEvent, _w, cx| {
+                                this.fx_press_up(&tid_u, cx)
+                            }),
+                        )
+                        .child(fx_probe(cell))
+                        .child(self.fx_hover_layer(
+                            p,
+                            &tid,
+                            if selected { 17. } else { 8. },
+                            window,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .text_color(if selected {
+                                    p.on_primary_container
+                                } else {
+                                    p.muted
+                                })
+                                .text_size(px(12.5))
+                                .font_weight(fonts::floor_weight(if selected {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                }))
+                                .child(*label),
+                        )
+                        .child(self.fx_ripple_el(p, &tid))
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            pick(this, ix, w, cx);
+                            cx.notify();
+                        })),
+                );
+        }
+        row.into_any_element()
+    }
+
     fn render_sidebar(
         &mut self,
         p: &Palette,
         rail_p: f32,
         nav_y: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let nav = [
@@ -2467,18 +3429,50 @@ impl App {
                                 )
                             }),
                     )
-                    .child(
+                    .child({
+                        let cell = fx_bounds();
+                        let cell_d = cell.clone();
+                        let tp = spring(
+                            "press-spring-rail-toggle",
+                            if self.pressed_id.as_deref() == Some("rail-toggle") {
+                                1.0f32
+                            } else {
+                                0.0f32
+                            },
+                            components::EXPRESSIVE_FAST_SPATIAL.kit(0.002),
+                            window,
+                            cx,
+                        );
                         div()
                             .id("rail-toggle")
+                            .relative()
                             .w(px(36.))
                             .h(px(36.))
                             .flex_shrink_0()
-                            .rounded(px(18.))
+                            .rounded(px(components::press_radius(36., tp)))
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .hover(|s| s.bg(p.hover))
+                            .on_hover(cx.listener(|this, h: &bool, _w, cx| {
+                                this.fx_hover("rail-toggle", *h, cx)
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
+                                    let (x, y, ww, hh) = fx_local(&cell_d, ev);
+                                    this.fx_press_down("rail-toggle", x, y, ww, hh, w, cx);
+                                }),
+                            )
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
+                                    this.fx_press_up("rail-toggle", cx)
+                                }),
+                            )
+                            .child(fx_probe(cell))
+                            .child(self.fx_hover_layer(p, "rail-toggle", 18., window, cx))
                             .child(
                                 Icon::new(if rail_p > 0.5 {
                                     IconName::PanelLeftClose
@@ -2488,6 +3482,7 @@ impl App {
                                 .with_size(px(18.))
                                 .text_color(p.muted),
                             )
+                            .child(self.fx_ripple_el(p, "rail-toggle"))
                             .on_click(cx.listener(|this, _, _window, cx| {
                                 this.rail_expanded = !this.rail_expanded;
                                 let _ = this.svc.store.set(
@@ -2496,8 +3491,8 @@ impl App {
                                 );
                                 log::info!("rail_toggle expanded={}", this.rail_expanded);
                                 cx.notify();
-                            })),
-                    ),
+                            }))
+                    }),
             )
             .child(
                 div()
@@ -2526,18 +3521,45 @@ impl App {
                             .gap(px(4.))
                             .children(nav.into_iter().map(|(label, icon, idx)| {
                                 let active = self.page == idx;
+                                let nav_id = format!("nav-{idx}");
+                                let cell = fx_bounds();
+                                let cell_d = cell.clone();
+                                let id_h = nav_id.clone();
+                                let id_d = nav_id.clone();
+                                let id_u = nav_id.clone();
+                                let press_p = self.fx_press_progress(&nav_id, window, cx);
+                                let sc = components::press_scale(press_p);
                                 h_flex()
                                     .id(("nav", idx))
-                                    .w(px(item_w))
-                                    .h(px(item_h))
+                                    .relative()
+                                    .w(px(item_w * sc))
+                                    .h(px(item_h * sc))
                                     .flex_shrink_0()
-                                    .rounded(px(item_r))
+                                    .rounded(px(components::press_radius(item_h, press_p)))
+                                    .overflow_hidden()
                                     .flex_col()
                                     .items_center()
                                     .justify_center()
                                     .gap(px(2.))
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(p.hover).rounded(px(item_r)))
+                                    .on_hover(cx.listener(move |this, h: &bool, _w, cx| {
+                                        this.fx_hover(&id_h, *h, cx)
+                                    }))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
+                                            let (x, y, ww, hh) = fx_local(&cell_d, ev);
+                                            this.fx_press_down(&id_d, x, y, ww, hh, w, cx);
+                                        }),
+                                    )
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _ev: &MouseUpEvent, _w, cx| {
+                                            this.fx_press_up(&id_u, cx)
+                                        }),
+                                    )
+                                    .child(fx_probe(cell))
+                                    .child(self.fx_hover_layer(p, &nav_id, item_r, window, cx))
                                     .child(Icon::new(icon).with_size(px(20.)).text_color(
                                         if active {
                                             p.on_primary_container
@@ -2557,6 +3579,7 @@ impl App {
                                             })
                                             .child(label),
                                     )
+                                    .child(self.fx_ripple_el(p, &nav_id))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.page = idx;
                                         this.detail = None;
@@ -2588,8 +3611,71 @@ impl App {
             )
     }
 
-    fn render_topbar(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_topbar(
+        &mut self,
+        p: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let ring_p: f32 = if self.reduced_motion {
+            if self.keyboard_mode {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            transition(
+                "focus-ring",
+                if self.keyboard_mode { 1.0f32 } else { 0.0f32 },
+                Transition::new(Duration::from_millis(100)).easing(Easing::EaseOut),
+                window,
+                cx,
+            )
+        };
+        let acc_cell = fx_bounds();
+        let acc_cell_d = acc_cell.clone();
+        let acc_p = self.fx_press_progress("account-menu", window, cx);
+        let authentic = matches!(self.svc.session_status(), SessionStatus::Authenticated);
+        let status_label = match (self.svc.session_status(), self.test_scale) {
+            (st, Some(sc)) => format!("{} · {:.0}%", st.label(), sc * 100.0),
+            (SessionStatus::Authenticated, None) => "已登录".to_string(),
+            (SessionStatus::LoggingIn, None) => "登录中…".to_string(),
+            (SessionStatus::Expired, None) => "登录已过期".to_string(),
+            (SessionStatus::Anonymous, None) => "登录".to_string(),
+        };
+        let menu_p: f32 = spring(
+            "dropdown-open",
+            if self.account_menu_open {
+                1.0f32
+            } else {
+                0.0f32
+            },
+            components::STANDARD_FAST_SPATIAL.kit(0.1),
+            window,
+            cx,
+        );
+        let menu_op: f32 = if self.reduced_motion {
+            if self.account_menu_open {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            transition(
+                "dropdown-opacity",
+                if self.account_menu_open {
+                    1.0f32
+                } else {
+                    0.0f32
+                },
+                Transition::new(Duration::from_millis(150)).easing(Easing::EaseOut),
+                window,
+                cx,
+            )
+        };
+        let menu_scale = 0.85 + 0.15 * menu_p.clamp(0.0, 1.0);
         h_flex()
+            .relative()
             .h(px(52.))
             .flex_shrink_0()
             .px(px(20.))
@@ -2598,34 +3684,70 @@ impl App {
             .items_center()
             .child(div().flex_1())
             .child(
-                Input::new(&self.search_input)
-                    .w(px(460.))
-                    .max_w(px(460.))
-                    .h(px(36.))
-                    .rounded(px(18.))
-                    .bg(p.card)
-                    .prefix(
-                        Icon::new(IconName::Search)
-                            .with_size(px(18.))
-                            .text_color(p.muted),
+                div()
+                    .relative()
+                    .p(px(2.))
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(0.))
+                            .left(px(0.))
+                            .right(px(0.))
+                            .bottom(px(0.))
+                            .rounded(px(20.))
+                            .bg(p.accent.opacity(0.42 * ring_p)),
                     )
-                    .cleanable(true),
+                    .child(
+                        Input::new(&self.search_input)
+                            .w(px(460.))
+                            .max_w(px(460.))
+                            .h(px(36.))
+                            .rounded(px(18.))
+                            .bg(p.card)
+                            .prefix(
+                                Icon::new(IconName::Search)
+                                    .with_size(px(18.))
+                                    .text_color(p.muted),
+                            )
+                            .cleanable(true),
+                    ),
             )
             .child(div().flex_1())
             .child(
                 h_flex()
+                    .id("account-menu")
+                    .relative()
+                    .overflow_hidden()
+                    .rounded(px(components::press_radius(32., acc_p)))
+                    .on_hover(
+                        cx.listener(|this, h: &bool, _w, cx| this.fx_hover("account-menu", *h, cx)),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
+                            let (x, y, ww, hh) = fx_local(&acc_cell_d, ev);
+                            this.fx_press_down("account-menu", x, y, ww, hh, w, cx);
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _ev: &MouseUpEvent, _w, cx| {
+                            this.fx_press_up("account-menu", cx)
+                        }),
+                    )
                     .gap(px(6.))
                     .px(px(10.))
                     .h(px(32.))
-                    .rounded(px(16.))
-                    .bg(
-                        if matches!(self.svc.session_status(), SessionStatus::Authenticated) {
-                            p.card
-                        } else {
-                            p.primary_container
-                        },
-                    )
+                    .rounded(px(components::press_radius(32., acc_p)))
+                    .bg(if authentic {
+                        p.card
+                    } else {
+                        p.primary_container
+                    })
                     .items_center()
+                    .cursor_pointer()
+                    .child(fx_probe(acc_cell))
+                    .child(self.fx_hover_layer(p, "account-menu", 16., window, cx))
                     .child(
                         Icon::new(IconName::UserRound)
                             .with_size(px(14.))
@@ -2635,16 +3757,13 @@ impl App {
                         div()
                             .text_color(p.on_primary_container)
                             .text_size(px(12.))
-                            .child(match (self.svc.session_status(), self.test_scale) {
-                                (st, Some(sc)) => {
-                                    format!("{} · {:.0}%", st.label(), sc * 100.0)
-                                }
-                                (SessionStatus::Authenticated, None) => "已登录".to_string(),
-                                (SessionStatus::LoggingIn, None) => "登录中…".to_string(),
-                                (SessionStatus::Expired, None) => "登录已过期".to_string(),
-                                (SessionStatus::Anonymous, None) => "登录".to_string(),
-                            }),
-                    ),
+                            .child(status_label),
+                    )
+                    .child(self.fx_ripple_el(p, "account-menu"))
+                    .on_click(cx.listener(|this, _, _w, cx| {
+                        this.account_menu_open = !this.account_menu_open;
+                        cx.notify();
+                    })),
             )
             .child(
                 Button::new("help-open")
@@ -2657,6 +3776,96 @@ impl App {
                         cx.notify();
                     })),
             )
+            .when(self.account_menu_open || menu_p > 0.01, |r| {
+                r.child(
+                    div()
+                        .absolute()
+                        .top(px(48.))
+                        .right(px(56.))
+                        .w(px(220. * menu_scale))
+                        .h(px(164. * menu_scale))
+                        .opacity(menu_op.clamp(0.0, 1.0))
+                        .overflow_hidden()
+                        .rounded(px(16.))
+                        .bg(p.floating)
+                        .shadow_lg()
+                        .p(px(6.))
+                        .child(
+                            v_flex()
+                                .w(px(208.))
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .id("account-menu-settings")
+                                        .w_full()
+                                        .h(px(46.))
+                                        .px(px(12.))
+                                        .rounded(px(10.))
+                                        .flex()
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(p.hover))
+                                        .child(
+                                            div()
+                                                .text_color(p.fg)
+                                                .text_size(px(13.))
+                                                .child("前往设置"),
+                                        )
+                                        .on_click(cx.listener(|this, _, _w, cx| {
+                                            this.page = 3;
+                                            this.account_menu_open = false;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("account-menu-help")
+                                        .w_full()
+                                        .h(px(46.))
+                                        .px(px(12.))
+                                        .rounded(px(10.))
+                                        .flex()
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(p.hover))
+                                        .child(
+                                            div()
+                                                .text_color(p.fg)
+                                                .text_size(px(13.))
+                                                .child("快捷键与帮助"),
+                                        )
+                                        .on_click(cx.listener(|this, _, _w, cx| {
+                                            this.help_open = true;
+                                            this.account_menu_open = false;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("account-menu-home")
+                                        .w_full()
+                                        .h(px(46.))
+                                        .px(px(12.))
+                                        .rounded(px(10.))
+                                        .flex()
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(p.hover))
+                                        .child(
+                                            div()
+                                                .text_color(p.fg)
+                                                .text_size(px(13.))
+                                                .child("返回首页"),
+                                        )
+                                        .on_click(cx.listener(|this, _, _w, cx| {
+                                            this.page = 0;
+                                            this.account_menu_open = false;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+            })
     }
 
     fn cover_path_for_url(&self, url: &str) -> Option<PathBuf> {
@@ -2841,7 +4050,11 @@ impl App {
             .iter()
             .fold(0u64, |a, &b| a.wrapping_mul(31).wrapping_add(b as u64));
         let hover_id = format!("card-{key}-{ix}");
-        let hovered = self.hovered_card.as_deref() == Some(hover_id.as_str());
+        let hover_layer_id = hover_id.clone();
+        let ripple_id = hover_id.clone();
+        let frozen_card_hover = motion_freeze("card-hover").filter(|_| title.starts_with("晨光里"));
+        let hovered =
+            self.hovered_card.as_deref() == Some(hover_id.as_str()) || frozen_card_hover.is_some();
         let hv: f32 = spring(
             format!("card-hover-spring-{key}-{ix}"),
             if hovered { 1.0f32 } else { 0.0f32 },
@@ -2849,7 +4062,21 @@ impl App {
             window,
             cx,
         );
+        let hv = frozen_card_hover.unwrap_or(hv);
         let appear = self.home_card_appear(key, ix, count, window, cx);
+        let card_cell = fx_bounds();
+        let card_cell_d = card_cell.clone();
+        let card_pp = self.fx_press_progress(&hover_id, window, cx);
+        let card_id_h = hover_id.clone();
+        let card_id_d = hover_id.clone();
+        let card_id_u = hover_id.clone();
+        let play_fx_id = format!("card-play-fx-{key}-{ix}");
+        let play_cell = fx_bounds();
+        let play_cell_d = play_cell.clone();
+        let play_pp = self.fx_press_progress(&play_fx_id, window, cx);
+        let play_id_h = play_fx_id.clone();
+        let play_id_d = play_fx_id.clone();
+        let play_id_u = play_fx_id.clone();
         let playing = self
             .snapshot
             .current
@@ -2860,14 +4087,32 @@ impl App {
         v_flex()
             .w(px(168.))
             .flex_shrink_0()
+            .relative()
+            .overflow_hidden()
             .gap(px(8.))
-            .rounded(px(14.))
+            .rounded(px(14.0 - 6.0 * card_pp.clamp(0.0, 1.0)))
             .bg(p.card)
             .opacity(appear.clamp(0.0, 1.0))
             .id(hover_id.clone())
             .aria_label(format!("播放或打开 {} - {}", title, sub))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
+                    let (x, y, ww, hh) = fx_local(&card_cell_d, ev);
+                    this.fx_press_down(&card_id_d, x, y, ww, hh, w, cx);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |this, _ev: &MouseUpEvent, _w, cx| {
+                    this.fx_press_up(&card_id_u, cx)
+                }),
+            )
+            .child(fx_probe(card_cell))
+            .child(self.fx_hover_layer(p, &hover_layer_id, 14., window, cx))
             .on_hover(cx.listener(move |this, hovered: &bool, _w, cx| {
                 let id = hover_id.clone();
+                this.fx_hover(&card_id_h, *hovered, cx);
                 if *hovered {
                     if this.hovered_card.as_deref() != Some(id.as_str()) {
                         this.hovered_card = Some(id);
@@ -2904,8 +4149,9 @@ impl App {
                         )
                     })
                     .when(!is_explore_cat && has_cover_thumb, |r| {
-                        let op = hv.clamp(0.0, 1.0);
-                        let sc = 0.8 + 0.2 * hv.clamp(0.0, 1.0);
+                        let op = hv.clamp(0.0, 1.0) * (1.0 - 0.04 * play_pp);
+                        let sc =
+                            (0.8 + 0.2 * hv.clamp(0.0, 1.0)) * components::press_scale(play_pp);
                         let dy = 6.0 * (1.0 - hv.clamp(0.0, 1.0));
                         let vid_btn = vid.clone();
                         let item_btn = item_for_click.clone();
@@ -2913,22 +4159,43 @@ impl App {
                         r.child(
                             div()
                                 .id(format!("card-play-{key}-{ix}"))
+                                .relative()
+                                .overflow_hidden()
                                 .absolute()
                                 .right(px(10.))
                                 .bottom(px(10.0 + dy))
                                 .w(px(40. * sc))
                                 .h(px(40. * sc))
-                                .rounded(px(20. * sc))
+                                .rounded(px(components::press_radius(40., play_pp) * sc))
                                 .bg(p.accent)
                                 .opacity(op)
                                 .flex()
                                 .items_center()
                                 .justify_center()
+                                .on_hover(cx.listener(move |this, hov: &bool, _w, cx| {
+                                    this.fx_hover(&play_id_h, *hov, cx)
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
+                                        let (x, y, ww, hh) = fx_local(&play_cell_d, ev);
+                                        this.fx_press_down(&play_id_d, x, y, ww, hh, w, cx);
+                                    }),
+                                )
+                                .on_mouse_up(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev: &MouseUpEvent, _w, cx| {
+                                        this.fx_press_up(&play_id_u, cx)
+                                    }),
+                                )
+                                .child(fx_probe(play_cell))
+                                .child(self.fx_hover_layer(p, &play_fx_id, 20., window, cx))
                                 .child(
                                     Icon::new(IconName::Play)
                                         .with_size(px(18.))
                                         .text_color(p.on_accent),
                                 )
+                                .child(self.fx_ripple_el(p, &play_fx_id))
                                 .on_click(cx.listener(move |this, _, _window, cx| {
                                     if let Some(v) = vid_btn.as_ref() {
                                         let list = if list_btn
@@ -2970,11 +4237,11 @@ impl App {
                             .text_color(p.muted)
                             .text_size(px(11.5))
                             .line_height(px(16.))
-                            .whitespace_nowrap()
-                            .overflow_hidden()
+                            .truncate()
                             .child(sub),
                     ),
             )
+            .child(self.fx_ripple_el(p, &ripple_id))
             .on_click(cx.listener(move |this, _, window, cx| {
                 if let Some(v) = vid.as_ref() {
                     let list = this
@@ -3091,9 +4358,11 @@ impl App {
                             .px(px(10.))
                             .gap(px(12.))
                             .items_center()
-                            .rounded(px(11.))
+                            .relative()
+                            .overflow_hidden()
+                            .rounded(px(12.))
                             .when(playing, |r| r.bg(p.hover))
-                            .hover(|s| s.bg(p.hover))
+                            .hover(|s| s.bg(p.hover).rounded(px(12.)))
                             .cursor_pointer()
                             .child(cover)
                             .child(
@@ -3110,9 +4379,16 @@ impl App {
                                             } else {
                                                 FontWeight::NORMAL
                                             }))
+                                            .truncate()
                                             .child(title),
                                     )
-                                    .child(div().text_color(p.muted).text_size(px(11.)).child(sub)),
+                                    .child(
+                                        div()
+                                            .text_color(p.muted)
+                                            .text_size(px(11.))
+                                            .truncate()
+                                            .child(sub),
+                                    ),
                             )
                             .child(div().text_color(p.muted).text_size(px(11.)).child(dur))
                             .on_click(move |_, _window, cx| {
@@ -3575,7 +4851,7 @@ impl App {
             .gap(px(18.))
             .px(px(20.))
             .pt(px(8.))
-            .pb(px(88.))
+            .pb(px(24.))
             .w_full();
         body = body.child(
             v_flex()
@@ -3601,81 +4877,124 @@ impl App {
                             .font_weight(fonts::floor_weight(FontWeight::BOLD))
                             .child("快速播放"),
                     )
-                    .child(v_flex().gap(px(8.)).children(quick.chunks(cols).map(|row| {
-                        let row_items = row.to_vec();
-                        let list_owned = list_all.clone();
-                        h_flex().gap(px(8.)).w_full().children(
-                            row_items.into_iter().enumerate().map(|(ix, it)| {
-                                let title = it.title.clone();
-                                let sub = clean_subtitle(&it);
-                                let vid = it.video_id.clone();
-                                let list_click = list_owned.clone();
-                                let hover_id = format!("quick-{ix}-{}", title.len());
-                                h_flex()
-                                    .id(format!("quick-card-{ix}-{}", title.len()))
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .h(px(56.))
-                                    .rounded(px(12.))
-                                    .bg(p.card)
-                                    .px(px(8.))
-                                    .gap(px(8.))
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .group("quick-card")
-                                    .hover(|s| s.bg(p.hover))
-                                    .child(self.cover_el(p, &it, false, 40., 40.))
-                                    .child(
-                                        v_flex()
+                    .child(
+                        v_flex()
+                            .gap(px(8.))
+                            .children(quick.chunks(cols).enumerate().map(|(rix, row)| {
+                                let row_items = row.to_vec();
+                                let list_owned = list_all.clone();
+                                h_flex().gap(px(8.)).w_full().children(
+                                    row_items.into_iter().enumerate().map(|(ix, it)| {
+                                        let title = it.title.clone();
+                                        let sub = clean_subtitle(&it);
+                                        let vid = it.video_id.clone();
+                                        let list_click = list_owned.clone();
+                                        let qid = format!("quick-{rix}-{ix}");
+                                        let hovered =
+                                            self.hover_id.as_deref() == Some(qid.as_str());
+                                        let hv: f32 = spring(
+                                            format!("quick-hover-{qid}"),
+                                            if hovered { 1.0f32 } else { 0.0f32 },
+                                            components::EXPRESSIVE_DEFAULT_SPATIAL.kit(0.002),
+                                            window,
+                                            cx,
+                                        );
+                                        let pp = self.fx_press_progress(&qid, window, cx);
+                                        let cell = fx_bounds();
+                                        let cell_d = cell.clone();
+                                        let qh = qid.clone();
+                                        let qd = qid.clone();
+                                        let qu = qid.clone();
+                                        h_flex()
+                                            .id(format!("quick-card-{rix}-{ix}"))
+                                            .relative()
                                             .flex_1()
                                             .min_w(px(0.))
-                                            .gap(px(1.))
-                                            .child(
-                                                div()
-                                                    .text_color(p.fg)
-                                                    .text_size(px(13.))
-                                                    .font_weight(fonts::floor_weight(
-                                                        FontWeight::MEDIUM,
-                                                    ))
-                                                    .whitespace_nowrap()
-                                                    .overflow_hidden()
-                                                    .child(title),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_color(p.muted)
-                                                    .text_size(px(11.5))
-                                                    .whitespace_nowrap()
-                                                    .overflow_hidden()
-                                                    .child(sub),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(28.))
-                                            .h(px(28.))
-                                            .rounded(px(14.))
-                                            .bg(p.accent)
-                                            .flex()
+                                            .h(px(56.))
+                                            .rounded(px(components::press_radius(56., pp)))
+                                            .overflow_hidden()
+                                            .bg(p.card)
+                                            .px(px(8.))
+                                            .gap(px(8.))
                                             .items_center()
-                                            .justify_center()
-                                            .opacity(0.0)
-                                            .group_hover("quick-card", |s| s.opacity(1.0))
+                                            .cursor_pointer()
+                                            .on_hover(cx.listener(move |this, h: &bool, _w, cx| {
+                                                this.fx_hover(&qh, *h, cx)
+                                            }))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(
+                                                    move |this, ev: &MouseDownEvent, w, cx| {
+                                                        let (x, y, ww, hh) = fx_local(&cell_d, ev);
+                                                        this.fx_press_down(
+                                                            &qd, x, y, ww, hh, w, cx,
+                                                        );
+                                                    },
+                                                ),
+                                            )
+                                            .on_mouse_up(
+                                                MouseButton::Left,
+                                                cx.listener(
+                                                    move |this, _ev: &MouseUpEvent, _w, cx| {
+                                                        this.fx_press_up(&qu, cx)
+                                                    },
+                                                ),
+                                            )
+                                            .child(fx_probe(cell))
+                                            .child(self.fx_hover_layer(p, &qid, 12., window, cx))
+                                            .child(self.cover_el(p, &it, false, 40., 40.))
                                             .child(
-                                                Icon::new(IconName::Play)
-                                                    .with_size(px(14.))
-                                                    .text_color(p.on_accent),
-                                            ),
-                                    )
-                                    .on_click(cx.listener(move |this, _, _window, cx| {
-                                        if let Some(v) = vid.as_ref() {
-                                            this.play_item_list(&list_click, v);
-                                            cx.notify();
-                                        }
-                                    }))
-                            }),
-                        )
-                    }))),
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w(px(0.))
+                                                    .gap(px(1.))
+                                                    .child(
+                                                        div()
+                                                            .text_color(p.fg)
+                                                            .text_size(px(13.))
+                                                            .font_weight(fonts::floor_weight(
+                                                                FontWeight::MEDIUM,
+                                                            ))
+                                                            .truncate()
+                                                            .child(title),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_color(p.muted)
+                                                            .text_size(px(11.5))
+                                                            .truncate()
+                                                            .child(sub),
+                                                    ),
+                                            )
+                                            .child({
+                                                let sc = 0.8 + 0.2 * hv.clamp(0.0, 1.0);
+                                                div()
+                                                    .w(px(28. * sc))
+                                                    .h(px(28. * sc))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(14. * sc))
+                                                    .bg(p.accent)
+                                                    .opacity(hv.clamp(0.0, 1.0) * (1.0 - 0.04 * pp))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(
+                                                        Icon::new(IconName::Play)
+                                                            .with_size(px(14.))
+                                                            .text_color(p.on_accent),
+                                                    )
+                                            })
+                                            .child(self.fx_ripple_el(p, &qid))
+                                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                                if let Some(v) = vid.as_ref() {
+                                                    this.play_item_list(&list_click, v);
+                                                    cx.notify();
+                                                }
+                                            }))
+                                    }),
+                                )
+                            })),
+                    ),
             );
         }
         for (si, sec) in home.sections.iter().enumerate() {
@@ -4192,6 +5511,7 @@ impl App {
         if songs.is_empty() {
             right = right.child(div().p(px(12.)).text_color(p.muted).child("暂无歌曲结果"));
         }
+        let mut rows = v_flex().w_full().gap(px(2.));
         for (ix, it) in songs.iter().take(6).enumerate() {
             let title = it.title.clone();
             let sub = clean_subtitle(it);
@@ -4201,18 +5521,52 @@ impl App {
                 .duration_secs
                 .map(|s| format!("{:02}:{:02}", s / 60, s % 60))
                 .unwrap_or_default();
-            right = right.child(
+            let rid = format!("search-row-{ix}");
+            let hovered = self.hover_id.as_deref() == Some(rid.as_str());
+            let hv: f32 = spring(
+                format!("search-row-hover-{ix}"),
+                if hovered { 1.0f32 } else { 0.0f32 },
+                components::EXPRESSIVE_FAST_SPATIAL.kit(0.002),
+                window,
+                cx,
+            );
+            let pp = self.fx_press_progress(&rid, window, cx);
+            let cell = fx_bounds();
+            let cell_d = cell.clone();
+            let rh = rid.clone();
+            let rd = rid.clone();
+            let ru = rid.clone();
+            let row_r = 4.0 + 8.0 * hv.clamp(0.0, 1.0);
+            rows = rows.child(
                 h_flex()
                     .id(("search-song-row", ix))
+                    .relative()
+                    .overflow_hidden()
                     .h(px(52.))
                     .w_full()
-                    .rounded(px(4.))
-                    .bg(p.card)
+                    .rounded(px(components::press_radius(52., pp)
+                        .max(8.)
+                        .min(row_r.max(8.))))
                     .px(px(10.))
                     .gap(px(10.))
                     .items_center()
                     .cursor_pointer()
-                    .hover(|s| s.bg(p.hover))
+                    .on_hover(cx.listener(move |this, h: &bool, _w, cx| this.fx_hover(&rh, *h, cx)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
+                            let (x, y, ww, hh) = fx_local(&cell_d, ev);
+                            this.fx_press_down(&rd, x, y, ww, hh, w, cx);
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev: &MouseUpEvent, _w, cx| {
+                            this.fx_press_up(&ru, cx)
+                        }),
+                    )
+                    .child(fx_probe(cell))
+                    .child(self.fx_hover_layer(p, &rid, 12., window, cx))
                     .child(self.cover_el(p, it, true, 40., 40.))
                     .child(
                         v_flex()
@@ -4224,20 +5578,19 @@ impl App {
                                     .text_color(p.fg)
                                     .text_size(px(13.))
                                     .font_weight(fonts::floor_weight(FontWeight::MEDIUM))
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
+                                    .truncate()
                                     .child(title),
                             )
                             .child(
                                 div()
                                     .text_color(p.muted)
                                     .text_size(px(11.))
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
+                                    .truncate()
                                     .child(sub),
                             ),
                     )
                     .child(div().text_color(p.muted).text_size(px(11.)).child(dur))
+                    .child(self.fx_ripple_el(p, &rid))
                     .on_click(cx.listener(move |this, _, _w, cx| {
                         if let Some(v) = vid.as_ref() {
                             this.play_item_list(&list_owned, v);
@@ -4246,6 +5599,14 @@ impl App {
                     })),
             );
         }
+        right = right.child(
+            v_flex()
+                .w_full()
+                .p(px(6.))
+                .rounded(px(16.))
+                .bg(p.card)
+                .child(rows),
+        );
         root = root.child(top.child(right));
         for (title, key, items) in [
             ("专辑", "search:albums", &res.albums),
@@ -4367,23 +5728,20 @@ impl App {
         );
         let tabs = ["歌单", "喜欢", "专辑", "歌手"];
         let tab = self.library_tab.min(3);
-        root = root.child(
-            div().w_full().child(
-                ButtonGroup::new("library-connected-group")
-                    .small()
-                    .rounded(px(17.))
-                    .child(Button::new("lib-tab-0").label(tabs[0]).selected(tab == 0))
-                    .child(Button::new("lib-tab-1").label(tabs[1]).selected(tab == 1))
-                    .child(Button::new("lib-tab-2").label(tabs[2]).selected(tab == 2))
-                    .child(Button::new("lib-tab-3").label(tabs[3]).selected(tab == 3))
-                    .on_click(cx.listener(|this, clicks: &Vec<usize>, _w, cx| {
-                        if let Some(ix) = clicks.last() {
-                            this.library_tab = (*ix).min(3);
-                            cx.notify();
-                        }
-                    })),
-            ),
-        );
+        root = root.child(div().w_full().child(self.fx_segmented(
+            p,
+            "library",
+            &tabs,
+            tab,
+            86.0,
+            window,
+            cx,
+            Rc::new(|this, ix, _w, cx| {
+                this.library_tab = ix.min(3);
+                log::info!("library_tab tab={ix}");
+                cx.notify();
+            }),
+        )));
         let render_shelf = |key: &str, items: &[TrackItem], root: &mut AnyElement, this: &Self| {
             let _ = (key, items, root, this);
         };
@@ -4641,9 +5999,11 @@ impl App {
                                 .px(px(8.))
                                 .gap(px(12.))
                                 .items_center()
-                                .rounded(px(8.))
+                                .relative()
+                                .overflow_hidden()
+                                .rounded(px(12.))
                                 .when(playing, |r| r.bg(p.hover))
-                                .hover(|s| s.bg(p.hover))
+                                .hover(|s| s.bg(p.hover).rounded(px(12.)))
                                 .cursor_pointer()
                                 .child(cover)
                                 .child(
@@ -4694,7 +6054,7 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut root = v_flex().gap(px(14.)).p(px(20.)).w_full().max_w(px(980.));
+        let mut root = v_flex().gap(px(12.)).p(px(20.)).w_full().max_w(px(980.));
         root = root.child(
             v_flex()
                 .gap(px(3.))
@@ -4719,14 +6079,12 @@ impl App {
             ThemePref::Light => 1,
             ThemePref::Dark => 2,
         };
-        let app_entity = cx.entity();
-        let app_close = cx.entity();
         root = root.child(
             v_flex()
-                .gap(px(14.))
-                .p(px(18.))
+                .gap(px(2.))
+                .p(px(6.))
                 .w_full()
-                .rounded(px(16.))
+                .rounded(px(12.))
                 .bg(p.card)
 
 
@@ -4740,6 +6098,11 @@ impl App {
                     h_flex()
                         .justify_between()
                         .items_center()
+                        .min_h(px(52.))
+                        .w_full()
+                        .px(px(12.))
+                        .rounded(px(4.))
+                        .hover(|s| s.bg(p.hover))
                         .child(
                             v_flex()
                                 .gap(px(2.))
@@ -4752,35 +6115,23 @@ impl App {
                                 ),
                         )
                         .child(
-                            ButtonGroup::new("theme-group")
-                                .small()
-                                .outline()
-                                .child(
-                                    Button::new("theme-system")
-                                        .label("跟随系统")
-                                        .selected(theme_idx == 0),
-                                )
-                                .child(
-                                    Button::new("theme-light")
-                                        .label("浅色")
-                                        .selected(theme_idx == 1),
-                                )
-                                .child(
-                                    Button::new("theme-dark")
-                                        .label("深色")
-                                        .selected(theme_idx == 2),
-                                )
-                                .on_click(cx.listener(|this, clicks: &Vec<usize>, window, cx| {
-                                    let pref = if clicks.contains(&0) {
-                                        ThemePref::System
-                                    } else if clicks.contains(&1) {
-                                        ThemePref::Light
-                                    } else {
-                                        ThemePref::Dark
+                            self.fx_segmented(
+                                p,
+                                "theme-mode",
+                                &["跟随系统", "浅色", "深色"],
+                                theme_idx,
+                                86.0,
+                                window,
+                                cx,
+                                Rc::new(|this, ix, window, cx| {
+                                    let pref = match ix {
+                                        0 => ThemePref::System,
+                                        1 => ThemePref::Light,
+                                        _ => ThemePref::Dark,
                                     };
                                     this.apply_theme_pref(pref, window, cx);
-                                })),
-                        ),
+                                }),
+                            )                        ),
                 )
                 .child(
                     v_flex()
@@ -4802,36 +6153,64 @@ impl App {
                                     let selected = self.theme_preset == idx;
                                     let color = theme::swatch(idx, self.dark);
                                     let check_color: Hsla = if self.dark { gpui_kit::rgb(0x1D1B20).into() } else { gpui_kit::rgb(0xFFFFFF).into() };
-                                    div()
-                                        .id(("theme-preset", idx))
-                                        .w(px(36.))
-                                        .h(px(36.))
-                                        .rounded(px(18.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .when(selected, |r| r.bg(color.opacity(0.18)))
-                                        .hover(|s| s.bg(p.hover))
-                                        .aria_label(theme::PRESETS[idx].name_zh)
-                                        .child(
-                                            div()
-                                                .w(px(28.))
-                                                .h(px(28.))
-                                                .rounded(px(14.))
-                                                .bg(color)
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .when(selected, |r| r.child(
-                                                    Icon::new(IconName::Check)
-                                                        .with_size(px(14.))
-                                                        .text_color(check_color),
-                                                )),
-                                        )
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.apply_theme_preset(idx, window, cx);
-                                        }))
+                                    {
+                                        let pid = format!("theme-preset-{idx}");
+                                        let pp = self.fx_press_progress(&pid, window, cx);
+                                        let ph = self.hover_id.as_deref() == Some(pid.as_str());
+                                        let hv: f32 = spring(
+                                            format!("theme-swatch-hover-{idx}"),
+                                            if ph { 1.0f32 } else { 0.0f32 },
+                                            components::EXPRESSIVE_FAST_SPATIAL.kit(0.002),
+                                            window,
+                                            cx,
+                                        );
+                                        let sc = components::press_scale(pp) * (1.0 + 0.08 * hv.clamp(0.0, 1.0));
+                                        let cell = fx_bounds();
+                                        let cell_d = cell.clone();
+                                        let ph_id = pid.clone();
+                                        let pd_id = pid.clone();
+                                        let pu_id = pid.clone();
+                                        div()
+                                            .id(format!("theme-preset-{idx}"))
+                                            .relative()
+                                            .overflow_hidden()
+                                            .w(px(36.))
+                                            .h(px(36.))
+                                            .rounded(px(18.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .when(selected, |r| r.bg(color.opacity(0.18)))
+                                            .on_hover(cx.listener(move |this, h: &bool, _w, cx| this.fx_hover(&ph_id, *h, cx)))
+                                            .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
+                                                let (x, y, ww, hh) = fx_local(&cell_d, ev);
+                                                this.fx_press_down(&pd_id, x, y, ww, hh, w, cx);
+                                            }))
+                                            .on_mouse_up(MouseButton::Left, cx.listener(move |this, _ev: &MouseUpEvent, _w, cx| this.fx_press_up(&pu_id, cx)))
+                                            .child(fx_probe(cell))
+                                            .child(self.fx_hover_layer(p, &pid, 18., window, cx))
+                                            .aria_label(theme::PRESETS[idx].name_zh)
+                                            .child(
+                                                div()
+                                                    .w(px(28. * sc))
+                                                    .h(px(28. * sc))
+                                                    .rounded(px(14. * sc))
+                                                    .bg(color)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .when(selected, |r| r.child(
+                                                        Icon::new(IconName::Check)
+                                                            .with_size(px(14.))
+                                                            .text_color(check_color),
+                                                    )),
+                                            )
+                                            .child(self.fx_ripple_el(p, &pid))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.apply_theme_preset(idx, window, cx);
+                                            }))
+                                    }
                                 })),
                         ),
                 )
@@ -4839,66 +6218,11 @@ impl App {
                     h_flex()
                         .justify_between()
                         .items_center()
-                        .child(
-                            v_flex()
-                                .gap(px(2.))
-                                .child(div().text_color(p.fg).text_size(px(13.)).child("减弱动效"))
-                                .child(
-                                    div()
-                                        .text_color(p.muted)
-                                        .text_size(px(11.))
-                                        .child("缩短页面切换、面板与悬停动画，保留必要状态反馈"),
-                                ),
-                        )
-                        .child(
-                            Switch::new("reduced-motion")
-                                .checked(self.reduced_motion)
-                                .on_click(move |checked: &bool, _window, cx: &mut GpuiApp| {
-                                    let v = *checked;
-                                    app_entity.update(cx, |this, cx| {
-                                        this.reduced_motion = v;
-                                        cx.set_reduce_motion(v);
-                                        let _ = this
-                                            .svc
-                                            .store
-                                            .set("reduced_motion", if v { "1" } else { "0" });
-                                        cx.notify();
-                                    });
-                                }),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .child(
-                            v_flex()
-                                .gap(px(2.))
-                                .child(div().text_color(p.fg).text_size(px(13.)).child("关闭窗口时隐藏到托盘"))
-                                .child(
-                                    div()
-                                        .text_color(p.muted)
-                                        .text_size(px(11.))
-                                        .child("默认开启；点击关闭只隐藏窗口，托盘菜单选择「退出」才真正结束进程并释放音频"),
-                                ),
-                        )
-                        .child(
-                            Switch::new("close-to-tray")
-                                .checked(self.close_to_tray.load(Ordering::Relaxed))
-                                .on_click(move |checked: &bool, _window, cx: &mut GpuiApp| {
-                                    let v = *checked;
-                                    app_close.update(cx, |this, cx| {
-                                        this.close_to_tray.store(v, Ordering::SeqCst);
-                                        let _ = this.svc.store.set("close_to_tray", if v { "1" } else { "0" });
-                                        cx.notify();
-                                    });
-                                }),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
+                        .min_h(px(52.))
+                        .w_full()
+                        .px(px(12.))
+                        .rounded(px(4.))
+                        .hover(|s| s.bg(p.hover))
                         .child(
                             v_flex()
                                 .gap(px(2.))
@@ -4911,41 +6235,28 @@ impl App {
                                 ),
                         )
                         .child(
-                            ButtonGroup::new("home-layout-group")
-                                .small()
-                                .outline()
-                                .child(
-                                    Button::new("home-layout-default")
-                                        .label("默认")
-                                        .selected(self.home_layout == "default"),
-                                )
-                                .child(
-                                    Button::new("home-layout-a")
-                                        .label("编辑精选")
-                                        .selected(self.home_layout == "a"),
-                                )
-                                .child(
-                                    Button::new("home-layout-b")
-                                        .label("大封面")
-                                        .selected(self.home_layout == "b"),
-                                )
-                                .on_click(cx.listener(|this, clicks: &Vec<usize>, _window, cx| {
-                                    let next = if clicks.contains(&1) {
-                                        "a"
-                                    } else if clicks.contains(&2) {
-                                        "b"
-                                    } else {
-                                        "default"
+                            self.fx_segmented(
+                                p,
+                                "home-layout",
+                                &["默认", "编辑精选", "大封面"],
+                                if self.home_layout == "a" { 1 } else if self.home_layout == "b" { 2 } else { 0 },
+                                86.0,
+                                window,
+                                cx,
+                                Rc::new(|this, ix, _w, cx| {
+                                    let next = match ix {
+                                        1 => "a",
+                                        2 => "b",
+                                        _ => "default",
                                     };
                                     this.home_layout = next.to_string();
                                     let _ = this.svc.store.set("home_layout", next);
                                     log::info!("home layout variant={} changed_by=settings", next);
                                     cx.notify();
-                                })),
-                        ),
+                                }),
+                            )                        ),
                 )
                 .when(cfg!(windows), |r| {
-                    let app_follow = cx.entity().downgrade();
                     r.child(
                         v_flex()
                             .gap(px(10.))
@@ -4956,6 +6267,11 @@ impl App {
                                 h_flex()
                                     .justify_between()
                                     .items_center()
+                                    .min_h(px(52.))
+                                    .w_full()
+                                    .px(px(12.))
+                                    .rounded(px(4.))
+                                    .hover(|s| s.bg(p.hover))
                                     .child(
                                         v_flex()
                                             .gap(px(2.))
@@ -4968,17 +6284,19 @@ impl App {
                                             ),
                                     )
                                     .child(
-                                        Switch::new("follow-system-font")
-                                            .checked(self.follow_system_font)
-                                            .on_click(move |checked: &bool, _window, cx: &mut GpuiApp| {
-                                                let v = *checked;
-                                                let _ = app_follow.update(cx, |this, cx| {
-                                                    this.follow_system_font = v;
-                                                    let saved = fonts::write_follow_system_font_setting(&this.svc.store, v);
-                                                    log::info!("follow_system_font changed value={v} saved={saved} restart_required=true");
-                                                    cx.notify();
-                                                });
-                                            }),
+                                        self.fx_switch(
+                                            p,
+                                            "follow-system-font",
+                                            self.follow_system_font,
+                                            window,
+                                            cx,
+                                            |this, v, _w, cx| {
+                                                this.follow_system_font = v;
+                                                let saved = fonts::write_follow_system_font_setting(&this.svc.store, v);
+                                                log::info!("follow_system_font changed value={v} saved={saved} restart_required=true");
+                                                cx.notify();
+                                            },
+                                        ),
                                     ),
                             )
                             .child(
@@ -4990,6 +6308,146 @@ impl App {
                     )
                 }),
         );
+        let mut sys_card = v_flex()
+            .gap(px(2.))
+            .p(px(6.))
+            .w_full()
+            .rounded(px(12.))
+            .bg(p.card)
+            .child(section_header(
+                p,
+                IconName::Settings,
+                "系统与快捷键",
+                "动效偏好、关闭行为与 Windows 系统界面字体",
+            ))
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .min_h(px(52.))
+                        .w_full()
+                        .px(px(12.))
+                        .rounded(px(4.))
+                        .hover(|s| s.bg(p.hover))
+                        .child(
+                            v_flex()
+                                .gap(px(2.))
+                                .child(div().text_color(p.fg).text_size(px(13.)).child("减弱动效"))
+                                .child(
+                                    div()
+                                        .text_color(p.muted)
+                                        .text_size(px(11.))
+                                        .child("缩短页面切换、面板与悬停动画，保留必要状态反馈"),
+                                ),
+                        )
+                        .child(
+                            self.fx_switch(
+                                p,
+                                "reduced-motion",
+                                self.reduced_motion,
+                                window,
+                                cx,
+                                |this, v, _w, cx| {
+                                    this.reduced_motion = v;
+                                    cx.set_reduce_motion(v);
+                                    let _ = this
+                                        .svc
+                                        .store
+                                        .set("reduced_motion", if v { "1" } else { "0" });
+                                    log::info!("reduced_motion enabled={v}");
+                                    cx.notify();
+                                },
+                            ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .min_h(px(52.))
+                        .w_full()
+                        .px(px(12.))
+                        .rounded(px(4.))
+                        .hover(|s| s.bg(p.hover))
+                        .child(
+                            v_flex()
+                                .gap(px(2.))
+                                .child(div().text_color(p.fg).text_size(px(13.)).child("关闭窗口时隐藏到托盘"))
+                                .child(
+                                    div()
+                                        .text_color(p.muted)
+                                        .text_size(px(11.))
+                                        .child("默认开启；点击关闭只隐藏窗口，托盘菜单选择「退出」才真正结束进程并释放音频"),
+                                ),
+                        )
+                        .child(
+                            self.fx_switch(
+                                p,
+                                "close-to-tray",
+                                self.close_to_tray.load(Ordering::Relaxed),
+                                window,
+                                cx,
+                                |this, v, _w, cx| {
+                                    this.close_to_tray.store(v, Ordering::SeqCst);
+                                    let _ = this
+                                        .svc
+                                        .store
+                                        .set("close_to_tray", if v { "1" } else { "0" });
+                                    cx.notify();
+                                },
+                            ),
+                        ),
+                )
+;
+        if cfg!(windows) {
+            sys_card = sys_card
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .min_h(px(52.))
+                        .w_full()
+                        .px(px(12.))
+                        .rounded(px(4.))
+                        .hover(|s| s.bg(p.hover))
+                        .child(
+                            v_flex()
+                                .gap(px(2.))
+                                .child(div().text_color(p.fg).text_size(px(13.)).child("跟随系统界面字体（兼容 noMeiryoUI）"))
+                                .child(
+                                    div()
+                                        .text_color(p.muted)
+                                        .text_size(px(11.))
+                                        .child("开启后读取 Windows 系统消息字体，重启应用生效；图标字体与等宽字体不受影响。"),
+                                ),
+                        )
+                        .child(
+                            self.fx_switch(
+                                p,
+                                "follow-system-font",
+                                self.follow_system_font,
+                                window,
+                                cx,
+                                |this, v, _w, cx| {
+                                    this.follow_system_font = v;
+                                    let saved = fonts::write_follow_system_font_setting(&this.svc.store, v);
+                                    log::info!("follow_system_font changed value={v} saved={saved} restart_required=true");
+                                    cx.notify();
+                                },
+                            ),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(12.))
+                        .pb(px(8.))
+                        .text_color(p.muted)
+                        .text_size(px(11.))
+                        .child(format!("当前状态（只读，重启生效）：{}", fonts::status_summary(&self.system_font_res))),
+                );
+        }
+        root = root.child(sys_card);
         // Playback & audio card (R14)
         let cache_used = self.cover_cache.read(cx).bytes_used();
         let cache_peak = self.cover_cache.read(cx).peak_bytes();
@@ -5007,8 +6465,11 @@ impl App {
             _ => 0usize,
         };
         let audio_card = v_flex()
-            .gap(px(10.))
+            .gap(px(2.))
+            .p(px(6.))
             .w_full()
+            .rounded(px(12.))
+            .bg(p.card)
             .child(section_header(
                 p,
                 IconName::Volume2,
@@ -5023,6 +6484,11 @@ impl App {
                         h_flex()
                             .justify_between()
                             .items_center()
+                            .min_h(px(52.))
+                            .w_full()
+                            .px(px(12.))
+                            .rounded(px(4.))
+                            .hover(|s| s.bg(p.hover))
                             .h(px(52.))
                             .px(px(14.))
                             .child(
@@ -5038,43 +6504,36 @@ impl App {
                                             .child("影响流式音频码率选择，重启后仍保留"),
                                     ),
                             )
-                            .child(
-                                ButtonGroup::new("audio-quality-group")
-                                    .small()
-                                    .child(
-                                        Button::new("aq-auto")
-                                            .label("自动")
-                                            .selected(quality_idx == 0),
-                                    )
-                                    .child(
-                                        Button::new("aq-std")
-                                            .label("标准")
-                                            .selected(quality_idx == 1),
-                                    )
-                                    .child(
-                                        Button::new("aq-saver")
-                                            .label("省流")
-                                            .selected(quality_idx == 2),
-                                    )
-                                    .on_click(cx.listener(|this, clicks: &Vec<usize>, _w, cx| {
-                                        let (val, label) = if clicks.contains(&2) {
-                                            ("saver", "省流")
-                                        } else if clicks.contains(&1) {
-                                            ("standard", "标准")
-                                        } else {
-                                            ("auto", "自动")
-                                        };
-                                        let _ = this.svc.store.set("audio_quality", val);
-                                        log::info!("audio_quality={} changed_by=settings", val);
-                                        this.diag_msg = Some(format!("音质偏好已切换为：{label}"));
-                                        cx.notify();
-                                    })),
-                            ),
+                            .child(self.fx_segmented(
+                                p,
+                                "audio-quality",
+                                &["自动", "标准", "省流"],
+                                quality_idx,
+                                70.0,
+                                window,
+                                cx,
+                                Rc::new(|this, ix, _w, cx| {
+                                    let (val, label) = match ix {
+                                        2 => ("saver", "省流"),
+                                        1 => ("standard", "标准"),
+                                        _ => ("auto", "自动"),
+                                    };
+                                    let _ = this.svc.store.set("audio_quality", val);
+                                    log::info!("audio_quality={} changed_by=settings", val);
+                                    this.diag_msg = Some(format!("音质偏好已切换为：{label}"));
+                                    cx.notify();
+                                }),
+                            )),
                     )
                     .child(
                         h_flex()
                             .justify_between()
                             .items_center()
+                            .min_h(px(52.))
+                            .w_full()
+                            .px(px(12.))
+                            .rounded(px(4.))
+                            .hover(|s| s.bg(p.hover))
                             .h(px(52.))
                             .px(px(14.))
                             .child(
@@ -5103,6 +6562,11 @@ impl App {
                         h_flex()
                             .justify_between()
                             .items_center()
+                            .min_h(px(52.))
+                            .w_full()
+                            .px(px(12.))
+                            .rounded(px(4.))
+                            .hover(|s| s.bg(p.hover))
                             .h(px(52.))
                             .px(px(14.))
                             .child(
@@ -5129,39 +6593,34 @@ impl App {
                             ))),
                     ),
             );
-        root = root.child(
-            audio_card.child(
-                v_flex()
-                    .gap(px(2.))
-                    .p(px(4.))
-                    .w_full()
-                    .rounded(px(12.))
-                    .bg(p.card)
-                    .child(
-                        h_flex()
-                            .h(px(52.))
-                            .px(px(14.))
-                            .items_center()
-                            .text_color(p.muted)
-                            .text_size(px(11.))
-                            .child("缓存预算硬上限 12 MB；当前实际占用随封面加载实时更新。"),
-                    ),
-            ),
+        let audio_card = audio_card.child(
+            div()
+                .px(px(12.))
+                .py(px(8.))
+                .text_color(p.muted)
+                .text_size(px(11.))
+                .child("缓存预算硬上限 12 MB；当前实际占用随封面加载实时更新。"),
         );
+        root = root.child(audio_card);
         // Account card
         let mut acct = v_flex()
-            .gap(px(14.))
-            .p(px(18.))
+            .gap(px(2.))
+            .p(px(6.))
             .w_full()
-            .rounded(px(16.))
+            .rounded(px(12.))
             .bg(p.card)
 
 
-            .child(section_header(p, IconName::CircleUserRound, "账号与登录", "曲库与个性化推荐来自你的账号，凭据仅保存在本机"))
+            .child(section_header(p, IconName::CircleUserRound, "账号与代理", "登录状态、网络代理与分流规则；凭据仅保存在本机"))
             .child(
                 h_flex()
                     .justify_between()
                     .items_center()
+                    .min_h(px(52.))
+                    .w_full()
+                    .px(px(12.))
+                    .rounded(px(4.))
+                    .hover(|s| s.bg(p.hover))
                     .child(
                         v_flex().gap(px(2.))
                             .child(div().text_color(p.fg).text_size(px(13.)).child(self.svc.session_summary()))
@@ -5170,18 +6629,21 @@ impl App {
                     .child(
                         h_flex().gap(px(8.))
                             .child(
-                                Button::new("login")
-                                    .primary()
-                                    .rounded(px(18.))
-                                    .icon(Icon::new(IconName::LogIn).with_size(px(15.)))
-                                    .label(if self.svc.is_logging_in() {
+                                self.fx_pill_button(
+                                    p,
+                                    "login",
+                                    if self.svc.is_logging_in() {
                                         "登录中…"
                                     } else if self.svc.is_logged_in() {
                                         "重新登录"
                                     } else {
                                         "登录"
-                                    })
-                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                    },
+                                    Some(IconName::LogIn),
+                                    true,
+                                    window,
+                                    cx,
+                                    |this, _w, cx| {
                                         #[cfg(windows)]
                                         {
                                             match this.svc.start_login_helper() {
@@ -5197,7 +6659,8 @@ impl App {
                                             this.login_msg = Some("当前系统暂不支持应用内登录窗口，请在 Windows 版本使用。".into());
                                         }
                                         cx.notify();
-                                    })),
+                                    },
+                                ),
                             )
                             .when(self.svc.is_logged_in(), |r| {
                                 r.child(
@@ -5227,7 +6690,7 @@ impl App {
         if let Some(m) = self.login_msg.clone().or_else(|| self.svc.login_message()) {
             acct = acct.child(div().text_color(p.muted).text_size(px(12.)).child(m));
         }
-        root = root.child(acct);
+        // Network/proxy contents are merged into the account card below
         // Network/proxy card
         let mode_idx = match self.proxy_mode {
             kordwin_proxy::ProxyMode::Direct => 0usize,
@@ -5235,21 +6698,37 @@ impl App {
             kordwin_proxy::ProxyMode::Manual => 2,
         };
         let mut net = v_flex()
-            .gap(px(14.))
-            .p(px(18.))
+            .gap(px(2.))
             .w_full()
-            .rounded(px(16.))
-            .bg(p.card)
-            .child(section_header(
-                p,
-                IconName::Globe,
-                "网络与代理",
-                "浏览请求与音频取流共用同一套代理配置",
-            ))
+            .child(
+                div()
+                    .w_full()
+                    .px(px(12.))
+                    .pt(px(10.))
+                    .pb(px(4.))
+                    .text_color(p.fg)
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("网络与代理"),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .px(px(12.))
+                    .pb(px(4.))
+                    .text_color(p.muted)
+                    .text_size(px(11.))
+                    .child("浏览请求与音频取流共用同一套代理配置"),
+            )
             .child(
                 h_flex()
                     .justify_between()
                     .items_center()
+                    .min_h(px(52.))
+                    .w_full()
+                    .px(px(12.))
+                    .rounded(px(4.))
+                    .hover(|s| s.bg(p.hover))
                     .child(
                         v_flex()
                             .gap(px(2.))
@@ -5261,37 +6740,24 @@ impl App {
                                     .child("直连不经过代理；跟随系统读取 Windows 代理设置"),
                             ),
                     )
-                    .child(
-                        ButtonGroup::new("proxy-mode-group")
-                            .small()
-                            .outline()
-                            .child(
-                                Button::new("proxy-direct")
-                                    .label("直连")
-                                    .selected(mode_idx == 0),
-                            )
-                            .child(
-                                Button::new("proxy-system")
-                                    .label("跟随系统")
-                                    .selected(mode_idx == 1),
-                            )
-                            .child(
-                                Button::new("proxy-manual")
-                                    .label("手动代理")
-                                    .selected(mode_idx == 2),
-                            )
-                            .on_click(cx.listener(|this, clicks: &Vec<usize>, _window, cx| {
-                                this.proxy_mode = if clicks.contains(&0) {
-                                    kordwin_proxy::ProxyMode::Direct
-                                } else if clicks.contains(&1) {
-                                    kordwin_proxy::ProxyMode::System
-                                } else {
-                                    kordwin_proxy::ProxyMode::Manual
-                                };
-                                this.proxy_msg = None;
-                                cx.notify();
-                            })),
-                    ),
+                    .child(self.fx_segmented(
+                        p,
+                        "proxy-mode",
+                        &["直连", "跟随系统", "手动代理"],
+                        mode_idx,
+                        86.0,
+                        window,
+                        cx,
+                        Rc::new(|this, ix, _w, cx| {
+                            this.proxy_mode = match ix {
+                                0 => kordwin_proxy::ProxyMode::Direct,
+                                1 => kordwin_proxy::ProxyMode::System,
+                                _ => kordwin_proxy::ProxyMode::Manual,
+                            };
+                            this.proxy_msg = None;
+                            cx.notify();
+                        }),
+                    )),
             );
         if self.proxy_mode == kordwin_proxy::ProxyMode::Manual {
             let scheme_http = self.proxy_scheme == "http";
@@ -5312,31 +6778,23 @@ impl App {
                                     .child(
                                         div().text_color(p.muted).text_size(px(11.)).child("协议"),
                                     )
-                                    .child(
-                                        ButtonGroup::new("proxy-scheme-group")
-                                            .small()
-                                            .outline()
-                                            .child(
-                                                Button::new("scheme-http")
-                                                    .label("HTTP")
-                                                    .selected(scheme_http),
-                                            )
-                                            .child(
-                                                Button::new("scheme-socks5")
-                                                    .label("SOCKS5")
-                                                    .selected(!scheme_http),
-                                            )
-                                            .on_click(cx.listener(
-                                                |this, clicks: &Vec<usize>, _window, cx| {
-                                                    this.proxy_scheme = if clicks.contains(&0) {
-                                                        "http".into()
-                                                    } else {
-                                                        "socks5".into()
-                                                    };
-                                                    cx.notify();
-                                                },
-                                            )),
-                                    ),
+                                    .child(self.fx_segmented(
+                                        p,
+                                        "proxy-scheme",
+                                        &["HTTP", "SOCKS5"],
+                                        if scheme_http { 0 } else { 1 },
+                                        68.0,
+                                        window,
+                                        cx,
+                                        Rc::new(|this, ix, _w, cx| {
+                                            this.proxy_scheme = if ix == 0 {
+                                                "http".into()
+                                            } else {
+                                                "socks5".into()
+                                            };
+                                            cx.notify();
+                                        }),
+                                    )),
                             )
                             .child(
                                 v_flex()
@@ -5411,6 +6869,11 @@ impl App {
         let rules_heading = h_flex()
             .justify_between()
             .items_center()
+            .min_h(px(52.))
+            .w_full()
+            .px(px(12.))
+            .rounded(px(4.))
+            .hover(|s| s.bg(p.hover))
             .child(div().text_color(p.fg).text_size(px(13.)).child("分流规则"))
             .child(
                 div()
@@ -5478,29 +6941,23 @@ impl App {
                 .gap(px(8.))
                 .items_center()
                 .child(Input::new(&self.new_rule_pattern).flex_1().h(px(34.)))
-                .child(
-                    ButtonGroup::new("rule-action-group")
-                        .small()
-                        .outline()
-                        .child(
-                            Button::new("rule-proxy")
-                                .label("走代理")
-                                .selected(self.new_rule_action),
-                        )
-                        .child(
-                            Button::new("rule-direct")
-                                .label("直连")
-                                .selected(!self.new_rule_action),
-                        )
-                        .on_click(cx.listener(|this, clicks: &Vec<usize>, _window, cx| {
-                            this.new_rule_action = clicks.contains(&0);
-                            cx.notify();
-                        })),
-                )
+                .child(self.fx_segmented(
+                    p,
+                    "rule-action",
+                    &["走代理", "直连"],
+                    if self.new_rule_action { 0 } else { 1 },
+                    70.0,
+                    window,
+                    cx,
+                    Rc::new(|this, ix, _w, cx| {
+                        this.new_rule_action = ix == 0;
+                        cx.notify();
+                    }),
+                ))
                 .child(
                     Button::new("rule-add")
                         .small()
-                        .rounded(px(16.))
+                        .rounded(px(12.))
                         .icon(Icon::new(IconName::Plus).with_size(px(14.)))
                         .label("添加规则")
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -5583,13 +7040,13 @@ impl App {
                     )
                 }),
         );
-        root = root.child(net);
+        root = root.child(acct.child(net));
         // Diagnostics card
         let mut diag = v_flex()
-            .gap(px(12.))
-            .p(px(18.))
+            .gap(px(8.))
+            .p(px(6.))
             .w_full()
-            .rounded(px(16.))
+            .rounded(px(12.))
             .bg(p.card)
             .child(section_header(
                 p,
@@ -5677,7 +7134,7 @@ impl App {
                         .child(
                             Button::new("diag-copy")
                                 .small()
-                                .rounded(px(16.))
+                                .rounded(px(12.))
                                 .icon(Icon::new(IconName::Copy).with_size(px(13.)))
                                 .label("复制路径")
                                 .on_click(cx.listener(|this, _, _window, cx| {
@@ -5691,7 +7148,7 @@ impl App {
                         .child(
                             Button::new("diag-open")
                                 .small()
-                                .rounded(px(16.))
+                                .rounded(px(12.))
                                 .icon(Icon::new(IconName::FolderOpen).with_size(px(13.)))
                                 .label("打开所在文件夹")
                                 .on_click(cx.listener(|this, _, _window, cx| {
@@ -5751,7 +7208,6 @@ impl App {
         root = root.child(diag);
         // About card
         let app_update = cx.entity();
-        let app_auto = cx.entity();
         let feed_resolved = update::resolve_feed_url(
             self.svc
                 .store
@@ -5791,9 +7247,9 @@ impl App {
         root = root.child(
             v_flex()
                 .gap(px(8.))
-                .p(px(18.))
+                .p(px(6.))
                 .w_full()
-                .rounded(px(16.))
+                .rounded(px(12.))
                 .bg(p.card)
 
 
@@ -5811,16 +7267,21 @@ impl App {
                             .child(div().text_color(p.muted).text_size(px(11.)).child(update_status.clone())))
                         .child(h_flex().gap(px(8.)).items_center()
                             .child(
-                                Switch::new("update-auto-check")
-                                    .checked(self.update_auto)
-                                    .on_click(move |checked: &bool, _window, cx: &mut GpuiApp| {
-                                        let v = *checked;
-                                        app_auto.update(cx, |this, cx| {
-                                            this.update_auto = v;
-                                            let _ = this.svc.store.set(update::KV_AUTO_CHECK, if v { "1" } else { "0" });
-                                            cx.notify();
-                                        });
-                                    }),
+                                self.fx_switch(
+                                    p,
+                                    "update-auto-check",
+                                    self.update_auto,
+                                    window,
+                                    cx,
+                                    |this, v, _w, cx| {
+                                        this.update_auto = v;
+                                        let _ = this
+                                            .svc
+                                            .store
+                                            .set(update::KV_AUTO_CHECK, if v { "1" } else { "0" });
+                                        cx.notify();
+                                    },
+                                ),
                             )
                             .child(div().text_color(p.muted).text_size(px(11.)).child("启动时自动检查（默认关闭）"))
                             .when(available_manifest.is_some(), |r| {
@@ -5893,7 +7354,7 @@ impl App {
         let title = cur
             .as_ref()
             .map(|q| q.title.clone())
-            .unwrap_or_else(|| "还没有正在播放的歌曲".into());
+            .unwrap_or_else(|| "未在播放".into());
         let loading = snap.loading || (!snap.playing && snap.transport == "buffering");
         let artist = if loading {
             if snap.transport == "buffering" {
@@ -5904,7 +7365,7 @@ impl App {
         } else {
             cur.as_ref()
                 .map(|q| q.artist.clone())
-                .unwrap_or_else(|| "从首页、搜索或曲库选择一首歌开始".into())
+                .unwrap_or_else(|| "从首页、搜索或曲库选择歌曲".into())
         };
         let playing = snap.playing && !snap.paused && !loading;
         let pos = if loading { 0.0 } else { snap.position_secs };
@@ -5939,6 +7400,7 @@ impl App {
             window,
             cx,
         );
+        let shape_p = motion_freeze("play-pause-morph").unwrap_or(shape_p);
         let play_radius = components::play_radius(playing, shape_p);
         let narrow = window.viewport_size().width.as_f32() < 1000.0;
         let left_w = if narrow { 200.0 } else { 240.0 };
@@ -5960,14 +7422,27 @@ impl App {
             .bg(p.card)
             .shadow_sm()
             .rounded(px(16.))
-            .child(
+            .child({
+                let info_cell = fx_bounds();
+                let info_cell_d = info_cell.clone();
                 h_flex()
                     .id("player-info")
+                    .relative()
+                    .overflow_hidden()
                     .w(px(left_w))
                     .flex_shrink_0()
                     .gap(px(8.))
                     .items_center()
+                    .rounded(px(12.))
                     .cursor_pointer()
+                    .on_hover(cx.listener(|this, h: &bool, _w, cx| this.fx_hover("player-info", *h, cx)))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
+                        let (x, y, ww, hh) = fx_local(&info_cell_d, ev);
+                        this.fx_press_down("player-info", x, y, ww, hh, w, cx);
+                    }))
+                    .on_mouse_up(MouseButton::Left, cx.listener(|this, _ev: &MouseUpEvent, _w, cx| this.fx_press_up("player-info", cx)))
+                    .child(fx_probe(info_cell))
+                    .child(self.fx_hover_layer(p, "player-info", 12., window, cx))
                     .child(cur_cover_el)
                     .child(
                         v_flex()
@@ -5979,20 +7454,18 @@ impl App {
                                     .text_color(p.fg)
                                     .text_size(px(13.))
                                     .font_weight(fonts::floor_weight(FontWeight::MEDIUM))
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
+                                    .truncate()
                                     .child(title),
                             )
                             .child(
                                 div()
                                     .text_color(p.muted)
                                     .text_size(px(11.5))
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
+                                    .truncate()
                                     .child(artist),
                             )
                             .when_some(snap.error.clone(), |r, e| {
-                                r.child(div().text_color(p.danger).text_size(px(10.)).child(e))
+                                r.child(div().text_color(p.danger).text_size(px(10.)).truncate().child(e))
                             }),
                     )
                     .child(
@@ -6016,8 +7489,9 @@ impl App {
                         this.panel_open = !this.panel_open;
                         this.queue_open = false;
                         cx.notify();
-                    })),
-            )
+                    }))
+                    .child(self.fx_ripple_el(p, "player-info"))
+            })
             .child(
                 v_flex()
                     .flex_1()
@@ -6030,35 +7504,103 @@ impl App {
                             .items_center()
                             .justify_center()
                             .child(
-                                Button::new("shuffle")
-                                    .ghost()
-                                    .rounded(px(14.))
-                                    .icon(Icon::new(IconName::Shuffle).with_size(px(15.)))
-                                    .tooltip("随机播放")
-                                    .on_click(cx.listener(|_this, _, _w, cx| cx.notify())),
+                                self.fx_icon_button(
+                                    p,
+                                    "shuffle",
+                                    30.,
+                                    IconName::Shuffle,
+                                    false,
+                                    window,
+                                    cx,
+                                    |_this, _, _w, cx| cx.notify(),
+                                )
                             )
                             .child(
-                                Button::new("prev")
-                                    .ghost()
-                                    .rounded(px(16.))
-                                    .icon(Icon::new(IconName::SkipBack).with_size(px(17.)))
-                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                self.fx_icon_button(
+                                    p,
+                                    "prev",
+                                    32.,
+                                    IconName::SkipBack,
+                                    false,
+                                    window,
+                                    cx,
+                                    |this, _, _w, cx| {
                                         this.engine.prev();
                                         cx.notify();
-                                    })),
+                                    },
+                                )
                             )
-                            .child(
-                                Button::new("play-pause")
-                                    .primary()
-                                    .rounded(px(play_radius))
-                                    .w(px(40.))
-                                    .h(px(40.))
-                                    .when(loading, |b| {
-                                        b.child(self.render_loading_indicator(p, 28.))
+                            .child({
+                                let cell = fx_bounds();
+                                let cell_d = cell.clone();
+                                let pp = self.fx_press_progress("play-pause", window, cx);
+                                let sc = components::press_scale(pp);
+                                let base_r = components::play_radius(playing, shape_p);
+                                let br = base_r + (8.0 - base_r) * pp.clamp(0.0, 1.0);
+                                let load_p = if loading { 1.0f32 } else { 0.0f32 };
+                                let play_op = (1.0 - shape_p.clamp(0.0, 1.0)) * (1.0 - load_p);
+                                let pause_op = shape_p.clamp(0.0, 1.0) * (1.0 - load_p);
+                                let ph = self.hover_id.as_deref() == Some("play-pause");
+                                let hv: f32 = spring(
+                                    "play-hover",
+                                    if ph { 1.0f32 } else { 0.0f32 },
+                                    components::FAST_EFFECTS.kit(0.002),
+                                    window,
+                                    cx,
+                                );
+                                let hm = 1.0 + 0.04 * hv.clamp(0.0, 1.0);
+                                div()
+                                    .id("play-pause")
+                                    .relative()
+                                    .w(px(40. * sc * hm))
+                                    .h(px(40. * sc * hm))
+                                    .rounded(px(br * sc * hm))
+                                    .overflow_hidden()
+                                    .bg(p.accent)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_hover(cx.listener(|this, h: &bool, _w, cx| this.fx_hover("play-pause", *h, cx)))
+                                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
+                                        let (x, y, ww, hh) = fx_local(&cell_d, ev);
+                                        this.fx_press_down("play-pause", x, y, ww, hh, w, cx);
+                                    }))
+                                    .on_mouse_up(MouseButton::Left, cx.listener(|this, _ev: &MouseUpEvent, _w, cx| this.fx_press_up("play-pause", cx)))
+                                    .child(fx_probe(cell))
+                                    .child(self.fx_hover_layer(p, "play-pause", 20., window, cx))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .inset_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .opacity(play_op)
+                                            .child(Icon::new(IconName::Play).with_size(px(19.)).text_color(p.on_accent)),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .inset_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .opacity(pause_op)
+                                            .child(Icon::new(IconName::Pause).with_size(px(19.)).text_color(p.on_accent)),
+                                    )
+                                    .when(loading, |r| {
+                                        r.child(
+                                            div()
+                                                .absolute()
+                                                .inset_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(self.render_loading_indicator_colored(p, 28., p.on_accent)),
+                                        )
                                     })
-                                    .when(!loading, |b| {
-                                        b.icon(Icon::new(icon_play).with_size(px(19.)))
-                                    })
+                                    .child(self.fx_ripple_el(p, "play-pause"))
                                     .on_click(cx.listener(|this, _, _window, cx| {
                                         if this.snapshot.loading {
                                             this.engine.stop();
@@ -6076,25 +7618,34 @@ impl App {
                                             this.engine.toggle_pause();
                                         }
                                         cx.notify();
-                                    })),
-                            )
+                                    }))
+                            })
                             .child(
-                                Button::new("next")
-                                    .ghost()
-                                    .rounded(px(16.))
-                                    .icon(Icon::new(IconName::SkipForward).with_size(px(17.)))
-                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                self.fx_icon_button(
+                                    p,
+                                    "next",
+                                    32.,
+                                    IconName::SkipForward,
+                                    false,
+                                    window,
+                                    cx,
+                                    |this, _, _w, cx| {
                                         this.engine.next();
                                         cx.notify();
-                                    })),
+                                    },
+                                )
                             )
                             .child(
-                                Button::new("repeat")
-                                    .ghost()
-                                    .rounded(px(14.))
-                                    .icon(Icon::new(IconName::Repeat).with_size(px(15.)))
-                                    .tooltip("循环播放")
-                                    .on_click(cx.listener(|_this, _, _w, cx| cx.notify())),
+                                self.fx_icon_button(
+                                    p,
+                                    "repeat",
+                                    30.,
+                                    IconName::Repeat,
+                                    false,
+                                    window,
+                                    cx,
+                                    |_this, _, _w, cx| cx.notify(),
+                                )
                             )
                             .when(snap.error.is_some() && !playing, |r| {
                                 r.child(Button::new("retry-play").ghost().label("重试").on_click(
@@ -6117,24 +7668,64 @@ impl App {
                                     .text_size(px(11.))
                                     .child(pos_s),
                             )
-                            .child(
+                            .child({
+                                let wave_cell = fx_bounds();
+                                let wave_cell_d = wave_cell.clone();
+                                let wave_cell_m = wave_cell.clone();
+                                let wave_pressed = self.pressed_id.as_deref() == Some("wave-progress");
+                                let handle_w = if wave_pressed { 2.0 } else { 4.0 };
                                 div()
+                                    .id("wave-progress")
                                     .relative()
                                     .flex_1()
                                     .min_w(px(0.))
                                     .h(px(18.))
                                     .flex()
                                     .items_center()
+                                    .cursor_pointer()
+                                    .on_hover(cx.listener(|this, h: &bool, _w, cx| this.fx_hover("wave-progress", *h, cx)))
+                                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
+                                        let (x, y, ww, hh) = fx_local(&wave_cell_d, ev);
+                                        if ww > 0.0 && dur > 0.0 {
+                                            let target = ((x / ww).clamp(0.0, 1.0) as f64) * dur;
+                                            this.engine.seek(target);
+                                            this.snapshot.position_secs = target;
+                                            log::info!("wave_seek target_secs={target:.1} source=pointer_down");
+                                        }
+                                        this.fx_press_down("wave-progress", x, y, ww, hh, w, cx);
+                                    }))
+                                    .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, w, cx| {
+                                        if this.pressed_id.as_deref() == Some("wave-progress") {
+                                            let (x, ww) = {
+                                                let b = wave_cell_m.borrow();
+                                                (
+                                                    ev.position.x.as_f32() - b.origin.x.as_f32(),
+                                                    b.size.width.as_f32(),
+                                                )
+                                            };
+                                            if ww > 0.0 && dur > 0.0 {
+                                                let target = ((x / ww).clamp(0.0, 1.0) as f64) * dur;
+                                                this.engine.seek(target);
+                                                this.snapshot.position_secs = target;
+                                                log::info!("wave_seek target_secs={target:.1} source=pointer_drag");
+                                            }
+                                            let _ = w;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .on_mouse_up(MouseButton::Left, cx.listener(|this, _ev: &MouseUpEvent, _w, cx| this.fx_press_up("wave-progress", cx)))
+                                    .child(fx_probe(wave_cell))
+                                    .child(self.fx_hover_layer(p, "wave-progress", 9., window, cx))
                                     .child(if loading {
                                         div()
                                             .w_full()
-                                            .h(px(2.))
+                                            .h(px(if wave_pressed { 2. } else { 4. }))
                                             .rounded(px(1.))
                                             .bg(p.primary_container)
                                             .child(
                                                 div()
                                                     .w(px(96.))
-                                                    .h(px(2.))
+                                                    .h(px(if wave_pressed { 2. } else { 4. }))
                                                     .rounded(px(1.))
                                                     .bg(p.accent),
                                             )
@@ -6148,14 +7739,17 @@ impl App {
                                     .child(
                                         div()
                                             .absolute()
-                                            .top(px(0.))
-                                            .left(px(0.))
-                                            .right(px(0.))
-                                            .bottom(px(0.))
-                                            .opacity(0.01)
-                                            .child(Slider::new(&self.progress_slider).w_full()),
-                                    ),
-                            )
+                                            .left(relative((pct / 100.0).clamp(0.0, 1.0)))
+                                            .top(px(-1.))
+                                            .ml(px(-handle_w * 0.5))
+                                            .w(px(handle_w))
+                                            .h(px(20.))
+                                            .rounded(px(2.))
+                                            .bg(p.accent)
+                                            .shadow_sm(),
+                                    )
+                                    .child(self.fx_ripple_el(p, "wave-progress"))
+                            })
                             .child(
                                 div()
                                     .w(px(34.))
@@ -6173,60 +7767,67 @@ impl App {
                     .items_center()
                     .justify_end()
                     .child(
-                        Button::new("open-lyrics")
-                            .ghost()
-                            .rounded(px(15.))
-                            .icon(Icon::new(IconName::MicVocal).with_size(px(16.)))
-                            .tooltip("全屏歌词")
-                            .on_click(cx.listener(|this, _, _window, cx| {
+                        self.fx_icon_button(
+                            p,
+                            "open-lyrics",
+                            32.,
+                            IconName::MicVocal,
+                            false,
+                            window,
+                            cx,
+                            |this, _, _w, cx| {
                                 this.panel_open = !this.panel_open;
                                 this.queue_open = false;
                                 cx.notify();
-                            })),
+                            },
+                        )
                     )
-                    .child(
-                        Button::new("queue")
-                            .ghost()
-                            .rounded(px(15.))
-                            .icon(Icon::new(IconName::ListMusic).with_size(px(16.)))
-                            .tooltip("播放队列")
-                            .when(self.queue_open, |b| b.selected(true))
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.queue_open = !this.queue_open;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("mute")
-                            .ghost()
-                            .rounded(px(14.))
-                            .icon(
-                                Icon::new(if snap.muted {
-                                    IconName::VolumeX
-                                } else {
-                                    IconName::Volume2
-                                })
-                                .with_size(px(17.)),
-                            )
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.engine.set_muted(!this.snapshot.muted);
-                                cx.notify();
-                            })),
-                    )
+                    .child(self.fx_icon_button(
+                        p,
+                        "queue",
+                        32.,
+                        IconName::ListMusic,
+                        self.queue_open,
+                        window,
+                        cx,
+                        |this, _, _w, cx| {
+                            this.queue_open = !this.queue_open;
+                            cx.notify();
+                        },
+                    ))
+                    .child(self.fx_icon_button(
+                        p,
+                        "mute",
+                        30.,
+                        if snap.muted { IconName::VolumeX } else { IconName::Volume2 },
+                        snap.muted,
+                        window,
+                        cx,
+                        |this, _, _w, cx| {
+                            this.engine.set_muted(!this.snapshot.muted);
+                            cx.notify();
+                        },
+                    ))
                     .child(Slider::new(&self.volume_slider).w(px(84.))),
             )
     }
 
     fn render_loading_indicator(&self, p: &Palette, size: f32) -> AnyElement {
+        self.render_loading_indicator_colored(p, size, p.accent)
+    }
+
+    fn render_loading_indicator_colored(&self, p: &Palette, size: f32, color: Hsla) -> AnyElement {
         if self.reduced_motion {
             return div()
                 .w(px(size))
                 .h(px(size))
                 .rounded(px(size * 0.25))
-                .bg(p.primary_container)
+                .bg(color)
                 .into_any_element();
         }
-        let t_ms = self.wave_start.elapsed().as_secs_f32() * 1000.0;
+        let t_ms = motion_freeze("loading")
+            .map(|p| p * 650.0)
+            .unwrap_or_else(|| self.wave_start.elapsed().as_secs_f32() * 1000.0);
         let (a, b, mix) = components::loading_shape_mix(t_ms);
         let radius_for = |shape: usize| -> f32 {
             match shape {
@@ -6242,7 +7843,7 @@ impl App {
             .w(px(s))
             .h(px(s))
             .rounded(px(s * r))
-            .bg(p.on_accent)
+            .bg(color)
             .into_any_element()
     }
 
@@ -6250,6 +7851,7 @@ impl App {
         &self,
         p: &Palette,
         progress: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let snap = self.snapshot.clone();
@@ -6277,19 +7879,62 @@ impl App {
             let active = ix == cur_idx;
             let q_click = q.clone();
             let q_all = queue.clone();
+            let qid = format!("queue-row-{ix}");
+            let hovered = self.hover_id.as_deref() == Some(qid.as_str());
+            let hv: f32 = spring(
+                format!("queue-row-hover-{ix}"),
+                if hovered { 1.0f32 } else { 0.0f32 },
+                components::EXPRESSIVE_DEFAULT_SPATIAL.kit(0.002),
+                window,
+                cx,
+            );
+            let hv = if ix == 0 {
+                motion_freeze("row-hover-radius").unwrap_or(hv)
+            } else {
+                hv
+            };
+            let pp = self.fx_press_progress(&qid, window, cx);
+            let base_r = if active {
+                12.0
+            } else {
+                4.0 + 8.0 * hv.clamp(0.0, 1.0)
+            };
+            let row_r = base_r + (8.0 - base_r) * pp.clamp(0.0, 1.0);
+            let cell = fx_bounds();
+            let cell_d = cell.clone();
+            let qh = qid.clone();
+            let qd = qid.clone();
+            let qu = qid.clone();
             list = list.child(
                 h_flex()
                     .id(("queue-row", ix))
+                    .relative()
+                    .overflow_hidden()
                     .h(px(52.))
                     .w_full()
                     .flex_shrink_0()
-                    .rounded(px(if active { 12. } else { 4. }))
+                    .rounded(px(row_r))
                     .px(px(10.))
                     .gap(px(8.))
                     .items_center()
                     .cursor_pointer()
                     .when(active, |r| r.bg(p.primary_container))
-                    .hover(|s| s.bg(p.hover))
+                    .on_hover(cx.listener(move |this, h: &bool, _w, cx| this.fx_hover(&qh, *h, cx)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
+                            let (x, y, ww, hh) = fx_local(&cell_d, ev);
+                            this.fx_press_down(&qd, x, y, ww, hh, w, cx);
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(move |this, _ev: &MouseUpEvent, _w, cx| {
+                            this.fx_press_up(&qu, cx)
+                        }),
+                    )
+                    .child(fx_probe(cell))
+                    .child(self.fx_hover_layer(p, &qid, 12., window, cx))
                     .child(
                         v_flex()
                             .flex_1()
@@ -6300,16 +7945,14 @@ impl App {
                                     .text_color(if active { p.on_primary_container } else { p.fg })
                                     .text_size(px(12.5))
                                     .font_weight(fonts::floor_weight(FontWeight::MEDIUM))
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
+                                    .truncate()
                                     .child(q.title.clone()),
                             )
                             .child(
                                 div()
                                     .text_color(p.muted)
                                     .text_size(px(11.))
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
+                                    .truncate()
                                     .child(q.artist.clone()),
                             ),
                     )
@@ -6351,6 +7994,7 @@ impl App {
                                 ),
                         )
                     })
+                    .child(self.fx_ripple_el(p, &qid))
                     .on_click(cx.listener(move |this, _, _window, cx| {
                         this.engine.play_queue(q_all.clone(), ix);
                         cx.notify();
@@ -6463,8 +8107,11 @@ impl App {
         let title = cur
             .as_ref()
             .map(|q| q.title.clone())
-            .unwrap_or_else(|| "队列为空".into());
-        let artist = cur.as_ref().map(|q| q.artist.clone()).unwrap_or_default();
+            .unwrap_or_else(|| "未在播放".into());
+        let artist = cur
+            .as_ref()
+            .map(|q| q.artist.clone())
+            .unwrap_or_else(|| "从首页、搜索或曲库选择一首歌".into());
         let pos = snap.position_secs;
         let dur = snap.duration_secs.max(1.0);
         let cover = cur
@@ -6501,22 +8148,26 @@ impl App {
                 h_flex()
                     .gap(px(8.))
                     .items_center()
-                    .child(
-                        Button::new("lyrics-like")
-                            .ghost()
-                            .rounded(px(16.))
-                            .icon(Icon::new(IconName::Heart).with_size(px(18.)))
-                            .tooltip("喜欢")
-                            .on_click(cx.listener(|_t, _, _, cx| cx.notify())),
-                    )
-                    .child(
-                        Button::new("lyrics-more")
-                            .ghost()
-                            .rounded(px(16.))
-                            .icon(Icon::new(IconName::Ellipsis).with_size(px(18.)))
-                            .tooltip("更多")
-                            .on_click(cx.listener(|_t, _, _, cx| cx.notify())),
-                    ),
+                    .child(self.fx_icon_button(
+                        p,
+                        "lyrics-like",
+                        36.,
+                        IconName::Heart,
+                        false,
+                        window,
+                        cx,
+                        |_this, _, _w, cx| cx.notify(),
+                    ))
+                    .child(self.fx_icon_button(
+                        p,
+                        "lyrics-more",
+                        36.,
+                        IconName::Ellipsis,
+                        false,
+                        window,
+                        cx,
+                        |_this, _, _w, cx| cx.notify(),
+                    )),
             );
         // Right 62%: immersive timeline lyrics.
         let mut right = v_flex().flex_1().min_w(px(0.)).h_full().gap(px(6.)).child(
@@ -6525,17 +8176,19 @@ impl App {
                 .items_center()
                 .justify_between()
                 .child(div().text_color(p.muted).text_size(px(12.)).child("歌词"))
-                .child(
-                    Button::new("lyrics-close")
-                        .ghost()
-                        .rounded(px(16.))
-                        .icon(Icon::new(IconName::X).with_size(px(18.)))
-                        .tooltip("返回")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.panel_open = false;
-                            cx.notify();
-                        })),
-                ),
+                .child(self.fx_icon_button(
+                    p,
+                    "lyrics-close",
+                    32.,
+                    IconName::X,
+                    false,
+                    window,
+                    cx,
+                    |this, _, _, cx| {
+                        this.panel_open = false;
+                        cx.notify();
+                    },
+                )),
         );
         if self.lyrics_loading {
             right = right.child(
@@ -6587,8 +8240,13 @@ impl App {
                         .child("这首歌暂时没有歌词"),
                 );
             } else {
-                let active_line = lyrics::active_line_index(&self.lyrics_lines, pos, dur)
-                    .min(self.lyrics_lines.len().saturating_sub(1));
+                let active_line = if let Some(fp) = motion_freeze("lyrics-scroll") {
+                    let last = self.lyrics_lines.len().saturating_sub(1);
+                    (last as f32 * fp).round() as usize
+                } else {
+                    lyrics::active_line_index(&self.lyrics_lines, pos, dur)
+                        .min(self.lyrics_lines.len().saturating_sub(1))
+                };
                 let exact_timed = self.lyrics_lines.iter().any(|l| l.timed);
                 if active_line != self.lyrics_active_line
                     || self.lyrics_scroll.bounds_for_item(active_line).is_none()
@@ -6609,51 +8267,80 @@ impl App {
                     self.lyrics_scroll.scroll_to_item(active_line);
                 }
                 let highlight_ms = if self.reduced_motion { 1 } else { 180 };
-                let lines_el = v_flex()
-                    .id("lyrics-scroll")
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.lyrics_scroll)
-                    .gap(px(10.))
-                    .py(px(120.))
-                    .children(self.lyrics_lines.iter().enumerate().map(|(ix, line)| {
-                        let is_active = ix == active_line;
-                        let hl = transition(
-                            format!("lyric-highlight-{ix}"),
-                            if is_active { 1.0f32 } else { 0.0f32 },
-                            Transition::new(Duration::from_millis(highlight_ms))
-                                .easing(Easing::EaseOut),
-                            window,
-                            cx,
-                        );
-                        let (opacity, size) = components::lyric_highlight(hl);
-                        let secs = line.time_secs;
-                        div()
-                            .id(("lyric-line", ix))
-                            .w_full()
-                            .px(px(8.))
-                            .py(px(2.))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(p.hover).rounded(px(8.)))
-                            .text_color(if is_active { p.accent } else { p.fg })
-                            .opacity(opacity)
-                            .text_size(px(size))
-                            .line_height(px(size + 10.0))
-                            .font_weight(fonts::floor_weight(if is_active {
-                                FontWeight::BOLD
-                            } else {
-                                FontWeight::NORMAL
-                            }))
-                            .whitespace_normal()
-                            .child(line.text.clone())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.engine.seek(secs);
-                                this.snapshot.position_secs = secs;
-                                log::info!("lyrics click_seek={:.1}", secs);
-                                cx.notify();
-                            }))
-                    }));
+                let lines_el =
+                    v_flex()
+                        .id("lyrics-scroll")
+                        .flex_1()
+                        .min_h(px(0.))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.lyrics_scroll)
+                        .gap(px(10.))
+                        .py(px(120.))
+                        .children(self.lyrics_lines.iter().enumerate().map(|(ix, line)| {
+                            let is_active = ix == active_line;
+                            let hl = transition(
+                                format!("lyric-highlight-{ix}"),
+                                if is_active { 1.0f32 } else { 0.0f32 },
+                                Transition::new(Duration::from_millis(highlight_ms))
+                                    .easing(Easing::EaseOut),
+                                window,
+                                cx,
+                            );
+                            let (opacity, size) = components::lyric_highlight(hl);
+                            let secs = line.time_secs;
+                            let lid = format!("lyric-{ix}");
+                            let pp = self.fx_press_progress(&lid, window, cx);
+                            let cell = fx_bounds();
+                            let cell_d = cell.clone();
+                            let lh = lid.clone();
+                            let ld = lid.clone();
+                            let lu = lid.clone();
+                            div()
+                                .id(("lyric-line", ix))
+                                .relative()
+                                .overflow_hidden()
+                                .w_full()
+                                .px(px(8.))
+                                .py(px(2.))
+                                .rounded(px(components::press_radius(36., pp)))
+                                .cursor_pointer()
+                                .on_hover(cx.listener(move |this, h: &bool, _w, cx| {
+                                    this.fx_hover(&lh, *h, cx)
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &MouseDownEvent, w, cx| {
+                                        let (x, y, ww, hh) = fx_local(&cell_d, ev);
+                                        this.fx_press_down(&ld, x, y, ww, hh, w, cx);
+                                    }),
+                                )
+                                .on_mouse_up(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _ev: &MouseUpEvent, _w, cx| {
+                                        this.fx_press_up(&lu, cx)
+                                    }),
+                                )
+                                .child(fx_probe(cell))
+                                .child(self.fx_hover_layer(p, &lid, 8., window, cx))
+                                .text_color(if is_active { p.accent } else { p.fg })
+                                .opacity(opacity)
+                                .text_size(px(size))
+                                .line_height(px(size + 10.0))
+                                .font_weight(fonts::floor_weight(if is_active {
+                                    FontWeight::BOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                }))
+                                .whitespace_normal()
+                                .child(line.text.clone())
+                                .child(self.fx_ripple_el(p, &lid))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.engine.seek(secs);
+                                    this.snapshot.position_secs = secs;
+                                    log::info!("lyrics click_seek={:.1}", secs);
+                                    cx.notify();
+                                }))
+                        }));
                 right = right.child(lines_el).child(
                     div()
                         .text_color(p.muted)
@@ -6698,6 +8385,8 @@ impl Render for App {
         let presence = Presence::new("now-playing-panel", self.panel_open)
             .transition(Transition::new(Duration::from_millis(panel_ms)).easing(Easing::EaseOut));
         let sample = presence.sample(window, cx);
+        let frozen_panel = motion_pose_any(&["panel-open", "panel-close"]);
+        let panel_p = frozen_panel.unwrap_or(sample.progress);
         let rail_p: f32 = spring(
             "rail-expanded",
             if self.rail_expanded { 1.0f32 } else { 0.0f32 },
@@ -6705,6 +8394,7 @@ impl Render for App {
             window,
             cx,
         );
+        let rail_p = motion_freeze("rail-toggle").unwrap_or(rail_p);
         let item_h = 52.0 + (44.0 - 52.0) * rail_p.clamp(0.0, 1.0);
         let step = item_h + 4.0;
         let nav_y: f32 = spring(
@@ -6714,6 +8404,9 @@ impl Render for App {
             window,
             cx,
         );
+        let nav_y = motion_freeze("nav-switch")
+            .map(|p| p * step)
+            .unwrap_or(nav_y);
         let theme_ms = if self.reduced_motion {
             1
         } else {
@@ -6727,6 +8420,7 @@ impl Render for App {
             window,
             cx,
         );
+        let theme_fade = motion_freeze("theme-switch").unwrap_or(theme_fade);
         let queue_p: f32 = spring(
             "queue-slide",
             if self.queue_open { 1.0f32 } else { 0.0f32 },
@@ -6734,6 +8428,7 @@ impl Render for App {
             window,
             cx,
         );
+        let queue_p = motion_freeze("queue-slide").unwrap_or(queue_p);
         let playing_motion =
             (self.snapshot.playing && !self.snapshot.paused && !self.snapshot.loading)
                 || self.motion_wave_fixture;
@@ -6744,7 +8439,22 @@ impl Render for App {
             window,
             cx,
         );
-        if playing_motion || wave_amp.abs() > 0.002 {
+        let wave_amp = motion_freeze("wave-line").unwrap_or(wave_amp);
+        let pose_mode = motion_pose_now().is_some();
+        if !pose_mode && (playing_motion || wave_amp.abs() > 0.002) {
+            window.request_animation_frame();
+        }
+        let loading_motion = self.snapshot.loading
+            || self.snapshot.transport == "buffering"
+            || self.home_loading
+            || self.search_loading
+            || self.library_loading
+            || self.lyrics_loading
+            || self.detail.as_ref().map(|d| d.loading).unwrap_or(false);
+        if loading_motion && !pose_mode {
+            window.request_animation_frame();
+        }
+        if !pose_mode && (self.ripple.is_some() || self.pressed_id.is_some()) {
             window.request_animation_frame();
         }
         let wave_t = if playing_motion {
@@ -6752,12 +8462,12 @@ impl Render for App {
         } else {
             0.0
         };
-        let panel = if sample.phase != PresencePhase::Absent {
+        let panel = if sample.phase != PresencePhase::Absent || frozen_panel.is_some() {
             Some(
                 div()
                     .size_full()
-                    .opacity(sample.progress.clamp(0.0, 1.0))
-                    .child(self.render_now_playing(&p, sample.progress, window, cx))
+                    .opacity(panel_p.clamp(0.0, 1.0))
+                    .child(self.render_now_playing(&p, panel_p, window, cx))
                     .into_any_element(),
             )
         } else {
@@ -6782,14 +8492,65 @@ impl Render for App {
                 if let Some(start) = rec.start {
                     let t_ms = start.elapsed().as_secs_f64() * 1000.0;
                     let value = match rec.scenario.as_str() {
-                        "panel-open" | "panel-close" => sample.progress,
+                        "panel-open" | "panel-close" => panel_p,
                         "nav-switch" => (nav_y / step).clamp(0.0, 4.0),
                         "card-stagger" => rec.card_latest,
                         "theme-switch" => theme_fade,
-                        "reduced-motion" => sample.progress,
+                        "reduced-motion" => panel_p,
                         "rail-toggle" => rail_p,
                         "queue-slide" => queue_p,
                         "wave-line" => wave_amp,
+                        "play-pause-morph" => {
+                            let target = if self.snapshot.playing
+                                && !self.snapshot.paused
+                                && !self.snapshot.loading
+                            {
+                                1.0f32
+                            } else {
+                                0.0f32
+                            };
+                            spring(
+                                "play-shape",
+                                target,
+                                components::EXPRESSIVE_FAST_SPATIAL.kit(0.002),
+                                window,
+                                cx,
+                            )
+                        }
+                        "hover-ripple" => self
+                            .ripple
+                            .as_ref()
+                            .map(|r| {
+                                (r.started.elapsed().as_secs_f32() * 1000.0 / 225.0).clamp(0.0, 1.0)
+                            })
+                            .unwrap_or(0.0),
+                        "loading" => {
+                            let (_, _, mix) = components::loading_shape_mix(
+                                self.wave_start.elapsed().as_secs_f32() * 1000.0,
+                            );
+                            mix
+                        }
+                        "segmented" => {
+                            let v: f32 = spring(
+                                "segmented-library",
+                                app_seg_target(self.library_tab),
+                                components::STANDARD_FAST_SPATIAL.kit(0.1),
+                                window,
+                                cx,
+                            );
+                            (v / 88.0).clamp(0.0, 1.0)
+                        }
+                        "switch-toggle" => spring(
+                            "switch-thumb-follow-system-font",
+                            if self.follow_system_font {
+                                1.0f32
+                            } else {
+                                0.0f32
+                            },
+                            components::STANDARD_FAST_SPATIAL.kit(0.002),
+                            window,
+                            cx,
+                        ),
                         _ => 0.0,
                     };
                     if rec.samples.len() < 240 {
@@ -6799,7 +8560,7 @@ impl Render for App {
             }
         }
         let queue_pop = if queue_p > 0.001 || self.queue_open {
-            Some(self.render_queue_popover(&p, queue_p, cx))
+            Some(self.render_queue_popover(&p, queue_p, window, cx))
         } else {
             None
         };
@@ -6869,14 +8630,14 @@ impl Render for App {
                     .min_h(px(0.))
                     .w_full()
                     .min_w(px(0.))
-                    .child(self.render_sidebar(&p, rail_p, nav_y, cx))
+                    .child(self.render_sidebar(&p, rail_p, nav_y, window, cx))
                     .child(
                         v_flex()
                             .flex_1()
                             .h_full()
                             .min_w(px(0.))
                             .min_h(px(0.))
-                            .child(self.render_topbar(&p, cx))
+                            .child(self.render_topbar(&p, window, cx))
                             .child(
                                 div()
                                     .relative()
@@ -6981,10 +8742,28 @@ fn clean_subtitle(item: &TrackItem) -> String {
     }
 }
 
+fn app_seg_target(tab: usize) -> f32 {
+    tab.min(3) as f32 * 88.0
+}
+
+fn mix_hsla(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    let t = t.clamp(0.0, 1.0);
+    Hsla {
+        h: a.h + (b.h - a.h) * t,
+        s: a.s + (b.s - a.s) * t,
+        l: a.l + (b.l - a.l) * t,
+        a: a.a + (b.a - a.a) * t,
+    }
+}
+
 fn section_header(p: &Palette, icon: IconName, title: &str, desc: &str) -> impl IntoElement {
     h_flex()
         .gap(px(10.))
         .items_center()
+        .w_full()
+        .px(px(12.))
+        .pt(px(10.))
+        .pb(px(4.))
         .child(
             div()
                 .w(px(32.))
@@ -7940,7 +9719,107 @@ fn run_update_smoke(data_dir: &std::path::Path) {
     }
 }
 
+fn compose_motion_cli() -> bool {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.is_empty() {
+        return false;
+    }
+    if argv[0] == "--compose-strip" && argv.len() >= 4 {
+        let out = &argv[1];
+        let frames = &argv[3..];
+        let target_w = 560u32;
+        let target_h = 360u32;
+        let mut loaded: Vec<image::RgbaImage> = Vec::new();
+        for f in frames {
+            match image::open(f) {
+                Ok(img) => loaded.push(image::imageops::resize(
+                    &img.to_rgba8(),
+                    target_w,
+                    target_h,
+                    image::imageops::FilterType::Triangle,
+                )),
+                Err(e) => {
+                    eprintln!("compose-strip read failed {f}: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        let mut strip = image::RgbaImage::from_pixel(
+            target_w * loaded.len() as u32,
+            target_h,
+            image::Rgba([16, 18, 24, 255]),
+        );
+        for (i, img) in loaded.iter().enumerate() {
+            image::imageops::overlay(&mut strip, img, (i as i64) * target_w as i64, 0);
+        }
+        if let Some(parent) = std::path::Path::new(out).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match strip.save(out) {
+            Ok(_) => {
+                println!(
+                    "KORDWIN_MOTION_STRIP ok=true out={out} frames={} size={}x{}",
+                    loaded.len(),
+                    target_w * loaded.len() as u32,
+                    target_h
+                );
+                return true;
+            }
+            Err(e) => {
+                eprintln!("compose-strip save failed: {e}");
+                std::process::exit(3);
+            }
+        }
+    }
+    if argv[0] == "--compose-gif" && argv.len() >= 5 {
+        let out = &argv[1];
+        let delay_ms: u32 = argv[2].parse().unwrap_or(80);
+        let frames = &argv[4..];
+        if let Some(parent) = std::path::Path::new(out).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let file = match std::fs::File::create(out) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("compose-gif create failed: {e}");
+                std::process::exit(2);
+            }
+        };
+        let mut enc = image::codecs::gif::GifEncoder::new_with_speed(file, 10);
+        let _ = enc.set_repeat(image::codecs::gif::Repeat::Infinite);
+        let mut count = 0usize;
+        for f in frames {
+            match image::open(f) {
+                Ok(img) => {
+                    let small = image::imageops::resize(
+                        &img.to_rgba8(),
+                        560,
+                        360,
+                        image::imageops::FilterType::Triangle,
+                    );
+                    let frame = image::Frame::from_parts(
+                        small,
+                        0,
+                        0,
+                        image::Delay::from_numer_denom_ms(delay_ms, 1),
+                    );
+                    let _ = enc.encode_frame(frame);
+                    count += 1;
+                }
+                Err(e) => eprintln!("compose-gif skip {f}: {e}"),
+            }
+        }
+        drop(enc);
+        println!("KORDWIN_MOTION_GIF ok=true out={out} frames={count} delay_ms={delay_ms}");
+        return true;
+    }
+    false
+}
+
 fn main() {
+    if compose_motion_cli() {
+        return;
+    }
     let args = parse_args();
     if args.version {
         println!(

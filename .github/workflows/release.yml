@@ -1,0 +1,134 @@
+name: Auto Release Windows
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[skip release]')
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Prepare Rust 1.100.1
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          rustup default 1.100.1
+          rustc --version
+          cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows
+          workspaces: |
+            . -> target
+
+      - name: Resolve next version (+0.01)
+        id: ver
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tags = @(& gh release list --limit 100 --json tagName --jq '.[].tagName' 2>$null)
+          $best = 0.0
+          foreach ($t in $tags) {
+            if ($t -match '^v(\d+\.\d{2})$') {
+              $v = [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture)
+              if ($v -gt $best) { $best = $v }
+            }
+          }
+          if ($best -le 0.0) { $next = 0.01 } else { $next = [Math]::Round($best + 0.01, 2) }
+          $ver = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0:0.00}', $next)
+          $tag = "v$ver"
+          Write-Host "Resolved next release: $tag (previous max=$best)"
+          "ver=$ver" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
+      - name: Build release kordwin.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --manifest-path Cargo.toml
+          $exe = (Resolve-Path "target/release/kordwin.exe").Path
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          Copy-Item $exe "out/kordwin.exe" -Force
+          "EXE_BYTES=$((Get-Item out/kordwin.exe).Length) EXE=$exe"
+
+      - name: Package portable zip and NSIS installer
+        shell: pwsh
+        env:
+          VER: ${{ steps.ver.outputs.ver }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:VER
+          $stage = "out/stage-$ver"
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "out/kordwin.exe" "$stage/kordwin.exe" -Force
+          Copy-Item "packaging/README-P9.txt" "$stage/README.txt" -Force
+          Copy-Item "packaging/LICENSE-P9.txt" "$stage/LICENSE.txt" -Force
+          Copy-Item "ATTRIBUTION.md" "$stage/ATTRIBUTION.md" -Force
+          New-Item -ItemType Directory -Force -Path "$stage/LICENSES" | Out-Null
+          Copy-Item "LICENSES/CirrusMusic-MIT.txt" "$stage/LICENSES/CirrusMusic-MIT.txt" -Force
+          Copy-Item "LICENSES/m3shapes-Apache-2.0.txt" "$stage/LICENSES/m3shapes-Apache-2.0.txt" -Force
+          Copy-Item "crates/gpui-app/assets/yt_solver_NOTICE.txt" "$stage/yt_solver_NOTICE.txt" -Force
+          Copy-Item "crates/gpui-app/assets/yt_solver_UNLICENSE.txt" "$stage/yt_solver_UNLICENSE.txt" -Force
+          $hash = (Get-FileHash "$stage/kordwin.exe" -Algorithm SHA256).Hash.ToLower()
+          @("$hash  kordwin.exe", "$((Get-FileHash "$stage/README.txt" -Algorithm SHA256).Hash.ToLower())  README.txt", "$((Get-FileHash "$stage/LICENSE.txt" -Algorithm SHA256).Hash.ToLower())  LICENSE.txt") | Set-Content -Encoding ascii "$stage/SHA256SUMS.txt"
+          $portable = "out/kordwin-portable-$ver.zip"
+          if (Test-Path $portable) { Remove-Item $portable -Force }
+          Compress-Archive -Path "$stage/kordwin.exe","$stage/README.txt","$stage/LICENSE.txt","$stage/ATTRIBUTION.md","$stage/LICENSES","$stage/yt_solver_NOTICE.txt","$stage/yt_solver_UNLICENSE.txt","$stage/SHA256SUMS.txt" -DestinationPath $portable -CompressionLevel Optimal
+          $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          if (-not (Test-Path $makensis)) { $makensis = "C:\Program Files\NSIS\makensis.exe" }
+          if (-not (Test-Path $makensis)) { choco install nsis -y --no-progress | Out-Host }
+          if (-not (Test-Path $makensis)) { $makensis = "C:\Program Files (x86)\NSIS\makensis.exe" }
+          if (-not (Test-Path $makensis)) { $makensis = "C:\Program Files\NSIS\makensis.exe" }
+          if (-not (Test-Path $makensis)) { throw "makensis not found" }
+          $setup = "out/kordwin-setup-$ver.exe"
+          if (Test-Path $setup) { Remove-Item $setup -Force }
+          $outFile = Join-Path (Get-Location).Path "out\kordwin-setup-$ver.exe"
+          & $makensis /V3 "/DVERSION=$ver" "/DSTAGE=$((Resolve-Path $stage).Path)" "/DOUTFILE=$outFile" "packaging\nsis\kordwin-p9.nsi" 2>&1 | Out-Host
+          if ($LASTEXITCODE -ne 0) { throw "makensis failed: $LASTEXITCODE" }
+          if (-not (Test-Path $setup)) { throw "setup exe missing: $setup" }
+          $sHash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
+          $pHash = (Get-FileHash $portable -Algorithm SHA256).Hash.ToLower()
+          @("$sHash  kordwin-setup-$ver.exe", "$pHash  kordwin-portable-$ver.zip") | Set-Content -Encoding ascii "out/SHA256SUMS-$ver.txt"
+          Get-Content "out/SHA256SUMS-$ver.txt"
+
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VER: ${{ steps.ver.outputs.ver }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:VER
+          $tag = $env:TAG
+          $sha = $env:GITHUB_SHA
+          $notes = @"
+          Kordwin $tag
+
+          - 自动构建提交：$sha
+          - 每次修改版本号自动 +0.01
+          - 包含 Windows 安装包、便携包与 SHA256SUMS
+          "@
+          $notesFile = "out/release-notes-$ver.md"
+          $notes | Set-Content -Encoding utf8 $notesFile
+          & gh release create $tag --target $sha --title "Kordwin $tag" --notes-file $notesFile "out/kordwin-setup-$ver.exe" "out/kordwin-portable-$ver.zip" "out/SHA256SUMS-$ver.txt"
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed: $LASTEXITCODE" }

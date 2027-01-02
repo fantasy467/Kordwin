@@ -1,0 +1,50 @@
+[package]
+name = "kordwin-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+kordwin-core = { path = "../core" }
+kordwin-audio = { path = "../audio" }
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+# wry/tao are heavy; gate the bridge window behind a feature so the default
+# workspace gate stays lean (same pattern as kordwin-ytm-auth login-window).
+[features]
+default = []
+bridge = ["dep:wry", "dep:tao", "dep:gtk"]
+# Dev-only fixture pages/CLI (never enabled in release builds).
+dev-fixtures = []
+
+[dependencies.wry]
+workspace = true
+optional = true
+
+[dependencies.tao]
+workspace = true
+optional = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = { version = "0.19", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
+
+# Integration test needs the wry stack (hidden bridge window) + tokio dev-dep.
+[[test]]
+name = "bridge_integration"
+required-features = ["bridge", "dev-fixtures"]
+
+# Temp diagnostic binary needs the wry stack (D20-3).
+[[example]]
+name = "video_diag"
+required-features = ["bridge"]
+
+[dev-dependencies]
+url.workspace = true
+tokio.workspace = true
+kordwin-proxy = { path = "../proxy" }

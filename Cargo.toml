@@ -1,0 +1,61 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/proxy",
+    "crates/store",
+    "crates/platform-win",
+    "crates/ytm-api",
+    "crates/ytm-auth",
+    "crates/engine",
+    "crates/audio",
+    "xtask",
+    "crates/gpui-app",
+]
+default-members = ["crates/gpui-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = { version = "0.4", features = ["std"] }
+url = "2"
+base64 = "0.22"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = "0.26"
+rustls-native-certs = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "socks", "json"] }
+# P9-R20: legacy egui/eframe/wgpu workspace dependencies removed with ui-kit/app.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+sha2 = "0.10"
+sha1 = "0.10"
+symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4", "ogg", "wav", "flac", "pcm"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+fs2 = "0.4"
+flate2 = "1"
+wry = "0.58"
+tao = "0.38"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_System_Memory", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+
+# P5-A: release size budget (D22-4 allowed list only: LTO fat + panic=abort +
+# opt-level=s + codegen-units=1 + strip). No TLS convergence, no renderer swap.
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+debug = "line-tables-only"
+strip = "debuginfo"
+
+[patch.crates-io]
+gpui-macros = { path = "vendor/gpui-macros" }
+gpui = { path = "vendor/gpui" }
+gpui_platform_windows = { path = "vendor/gpui_platform_windows" }
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }

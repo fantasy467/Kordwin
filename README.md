@@ -1,15 +1,15 @@
 # Kordwin
 
-Kordwin 是一个第三方、非官方的 YouTube Music 桌面音乐客户端（原生 Rust / GPUI，Windows 优先）：Material 3 Expressive 设计语言、CirrusMusic 组件与动效对齐、单进程音频、代理与零遥测。
+Kordwin 是一个第三方、非官方的 YouTube Music 桌面音乐客户端（原生 Rust / GPUI，Windows 优先）。
 
 > 当前版本：0.01。之后每次修改由 GitHub Actions 自动构建 Windows 安装包/便携包并发布 Release，版本号每次 +0.01。
 
 ## 功能
 
-- **CirrusMusic 对齐的 M3E 界面**：左侧 NavigationRail、居中搜索顶栏、4 列推荐歌单大卡、3 列 Top3 榜单卡、底部胶囊 MiniPlayer。
-- **全屏播放页与真实歌词**：双栏封面/歌词布局、氛围背景、LRCLIB/YouTube Music/NetEase 多源歌词、点击歌词跳转与滚动跟随、mini 封面 flight 与面板裁剪放大开合动画。
-- **M3E 组件**：ConnectedButtonGroup、Button、Switch、SearchField、NavigationRail、LoadingIndicator、WavySeek、VolumeSlider、Menu、Dialog、Snackbar、ToolTip、CheckBox、RadioButton、TextField、CoverFlight、Reveal 等由 `atoms::m3e` canonical 层统一提供。
-- **首页、探索、搜索、曲库、歌单/专辑详情、队列、设置**：搜索封面、歌曲/专辑/艺人/歌单分类、亮暗主题、减弱动效、界面字体跟随系统。
+- **界面**：左侧导航、顶栏搜索、推荐歌单与榜单卡片、底部播放条；支持亮色与深色主题。
+- **全屏播放页**：双栏封面与歌词布局、多源歌词获取、点击歌词跳转与滚动跟随、展开/收起动画。
+- **组件**：按钮、分段选择、开关、搜索框、导航栏、加载指示、波浪进度条、音量条、菜单、对话框、提示条、输入框等采用 Material 3 Expressive 风格。
+- **页面**：首页、探索、搜索、曲库、歌单/专辑详情、队列、歌词、设置。
 - **系统集成**：托盘、Windows SMTC 媒体控件、全局媒体键、代理与本地中继、诊断包导出（脱敏白名单）、自动更新（验签）。
 
 ## 下载

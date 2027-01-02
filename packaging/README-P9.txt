@@ -4,7 +4,7 @@ Kordwin Windows 便携版 / 安装包说明
 Kordwin 是一款第三方、非官方的 YouTube Music 桌面音乐播放器（原生 Rust / GPUI 单进程桌面应用）。
 
 一、功能
-- CirrusMusic 对齐的 M3E 界面：左侧导航、居中搜索顶栏、推荐歌单与 Top3 榜单、底部胶囊 MiniPlayer
+- 界面：左侧导航、顶栏搜索、推荐歌单与榜单、底部播放条；支持亮色与深色主题
 - 全屏播放页：双栏封面/歌词、氛围背景、LRCLIB/YouTube Music/NetEase 多源歌词、点击跳转与滚动跟随
 - 封面 flight 与面板裁剪放大展开/收起动画（可中断）
 - 首页推荐、探索分类、搜索、曲库、歌单/专辑详情、队列、歌词、设置
